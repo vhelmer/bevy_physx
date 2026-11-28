@@ -1,0 +1,65 @@
+//! Surface materials.
+
+use bevy::prelude::*;
+
+/// Friction and restitution of a collider's surface.
+///
+/// A collider uses its own material, otherwise the material of its rigid body's
+/// entity, otherwise [`DefaultMaterial`]. Equal materials share one PhysX material.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq)]
+#[component(on_discard = crate::sync::mark_material)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct PhysicsMaterial {
+    /// Friction coefficient against starting to slide (`>= 0`).
+    pub static_friction: f32,
+    /// Friction coefficient while sliding (`>= 0`).
+    pub dynamic_friction: f32,
+    /// Bounciness: `0` absorbs the impact, `1` keeps all energy.
+    pub restitution: f32,
+    /// How the friction of two touching materials is combined.
+    pub friction_combine: CombineMode,
+    /// How the restitution of two touching materials is combined.
+    pub restitution_combine: CombineMode,
+}
+
+impl Default for PhysicsMaterial {
+    fn default() -> Self {
+        Self {
+            static_friction: 0.5,
+            dynamic_friction: 0.5,
+            restitution: 0.0,
+            friction_combine: CombineMode::Average,
+            restitution_combine: CombineMode::Average,
+        }
+    }
+}
+
+impl PhysicsMaterial {
+    /// A material with the same static and dynamic friction.
+    pub fn new(friction: f32, restitution: f32) -> Self {
+        Self {
+            static_friction: friction,
+            dynamic_friction: friction,
+            restitution,
+            ..default()
+        }
+    }
+}
+
+/// How a property of two touching materials is combined. When the two materials use
+/// different modes, PhysX uses the one listed later here.
+#[derive(Reflect, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[reflect(Default, Debug, PartialEq, Hash)]
+pub enum CombineMode {
+    #[default]
+    Average,
+    Min,
+    Multiply,
+    Max,
+}
+
+/// Material of colliders that neither have a [`PhysicsMaterial`] nor belong to a body
+/// with one.
+#[derive(Resource, Reflect, Debug, Clone, Copy, Default, PartialEq, Deref, DerefMut)]
+#[reflect(Resource, Default, Debug, PartialEq)]
+pub struct DefaultMaterial(pub PhysicsMaterial);

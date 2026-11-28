@@ -5,10 +5,10 @@
 Avian and Rapier that uses PhysX fully, including GPU-accelerated simulation.
 
 > [!WARNING]
-> **Early development.** Phase 0 of the [roadmap](docs/roadmap.md) is complete: the
-> PhysX 5.13 SDK is vendored and built from source, a C++ bridge exposes it to Rust,
-> and the plugin steps a PhysX scene on Bevy 0.20's fixed timestep. Rigid bodies and
-> colliders are the next phase. The API will change.
+> **Early development.** The PhysX 5.13 SDK is vendored and built from source, and
+> the plugin simulates rigid bodies with primitive and compound colliders, materials
+> and scale on Bevy 0.20's fixed timestep. Phase 1 of the [roadmap](docs/roadmap.md)
+> is in progress. The API will change.
 
 ## Repository layout
 

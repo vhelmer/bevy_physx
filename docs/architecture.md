@@ -39,7 +39,7 @@ the document in the same change.
 │   diagnostics                                                │
 │   ───────────────────────────────────────────────────────    │
 │   backend: safe, owned wrappers over the -sys crate          │
-│            (arenas of actors/shapes/joints, buffers)         │
+│            (objects keyed by Entity, read-back buffers)      │
 ├──────────────────────────────────────────────────────────────┤
 │ bevy_physx5_sys  (the only crate whose purpose is unsafe)    │
 │   build.rs: CMake build of vendored PhysX (+ CUDA if `gpu`)  │
@@ -72,10 +72,10 @@ the document in the same change.
 
 ### `backend` module (inside the plugin crate)
 
-- Owns every PhysX object. It uses **generational arenas** (`ActorId`, `ShapeId`,
-  `JointId`, ...) that map to raw pointers. ECS components store only IDs.
-- `PxActor::userData` stores `Entity::to_bits()`. Events and queries resolve entities
-  without dereferencing anything except arena entries.
+- Owns every PhysX object in maps keyed by the `Entity` it represents (ADR 0005). ECS
+  components store no PhysX handles or IDs.
+- `PxActor::userData` and `PxShape::userData` store `Entity::to_bits()`. Events and
+  queries resolve entities without dereferencing anything the backend does not own.
 - **Release is explicit.** Removal requests go into a queue that is drained only while
   the scene is not simulating. `Drop` of the backend performs an ordered shutdown:
   joints, then articulations, then actors, then shapes, materials and meshes, then the
@@ -104,25 +104,41 @@ components fill in defaults.
 
 Rules:
 
-- A collider attaches to the body on its own entity or on its nearest ancestor. The
-  link is kept as a relationship (`ColliderOf`), so compound colliders follow the Bevy
-  hierarchy.
+- A collider attaches to the body on its own entity or on its nearest ancestor, so
+  compound colliders follow the Bevy hierarchy. Physics records the link in the
+  read-only `ColliderOf` component. A collider with no body above it gets its own
+  implicit static body. Adding a body above it later takes the collider over.
 - Changing `RigidBody` variant, `Collider` or `PhysicsMaterial` rebuilds only what is
   affected.
 - **Scale is supported.** Entity scale is baked into the shape geometry, using mesh
   scale for meshes. A non-uniform scale that a primitive cannot represent produces a
-  warning once per entity.
+  warning whenever the shape is built.
+- **Transforms.** A body's pose is its world transform, computed from its own and its
+  ancestors' `Transform`s at the time it is needed. This is correct for entities
+  spawned earlier in the same frame, before `GlobalTransform` is propagated. Read-back
+  writes the body's local `Transform` (relative to its parent) and keeps its scale.
+  Changes to the `Transform` of intermediate entities between a body and its colliders
+  are not tracked.
+- **Invalid input** (non-positive sizes, non-finite transforms, a half-space on a
+  moving body) never panics. The entity gets a `PhysicsError` component with the
+  reason, and the component is removed once the input is valid.
+- **Defaults.** Density is 1. Bodies start with no linear or angular damping (PhysX's
+  own default angular damping of 0.05 is overridden). Colliders use their own
+  `PhysicsMaterial`, then their body's, then the `DefaultMaterial` resource.
 - PhysX types never appear in the public API. Raw access is available through an
   explicitly unsafe `backend::raw` escape hatch for advanced users.
 
 ## Lifecycle
 
-Component hooks (`on_add`, `on_replace`, `on_remove`) on `RigidBody`, `Collider` and
-the joint components do no FFI work. They push requests into a `PendingChanges`
-resource. Systems in `PhysicsSystems::Prepare` drain the queue in a deterministic
-order: release, then create bodies, then attach shapes, then joints, then
-articulations. Despawn, component removal and type changes all go through the same
-path. This decouples FFI timing from ECS storage timing.
+Lifecycle is reconciliation of dirty entities (ADR 0005). Component hooks
+(`on_discard` on `RigidBody`, `Collider`, `ColliderDensity`, `PhysicsMaterial`, and
+later the joint components), observers on `ChildOf`, and change filters do no FFI
+work. They only mark entities in a `PendingChanges` resource. `PhysicsSystems::Prepare`
+then compares the ECS state of each dirty entity with the backend, in a fixed order:
+bodies (release, create, change type), then colliders (detach, re-resolve the body,
+attach), then mass, and later joints and articulations. Despawn, component removal,
+type changes and re-parenting all go through the same path. This decouples FFI timing
+from ECS storage timing.
 
 ## Schedule
 
@@ -130,8 +146,8 @@ Everything runs inside `PhysicsSchedule`. By default it is driven from
 `FixedPostUpdate`, and the parent schedule is configurable. The system sets run in
 this order:
 
-1. **`Prepare`**: drain lifecycle requests and propagate transforms of affected
-   hierarchies.
+1. **`Prepare`**: reconcile dirty entities, computing world transforms of affected
+   hierarchies on demand.
 2. **`WriteBackend`**: push changed components to PhysX. Use `Changed<T>` filters that
    ignore the changes physics made itself (see the next section).
 3. **`Step`**: `simulate(dt)` and then `fetchResults`, with optional substeps. A

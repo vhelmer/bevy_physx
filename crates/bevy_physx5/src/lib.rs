@@ -1,8 +1,7 @@
 //! NVIDIA PhysX 5 physics for the [Bevy](https://bevy.org) game engine.
 //!
-//! **Status:** early development (roadmap Phase 0). The plugin creates a PhysX scene
-//! and steps it on Bevy's fixed timestep; rigid bodies and colliders arrive in Phase 1.
-//! See `docs/roadmap.md` in the repository.
+//! **Status:** early development (roadmap Phase 1). See `docs/roadmap.md` in the
+//! repository.
 //!
 //! ```no_run
 //! use bevy::prelude::*;
@@ -10,9 +9,22 @@
 //!
 //! App::new()
 //!     .add_plugins((MinimalPlugins, PhysicsPlugin::default()))
-//!     .insert_resource(Gravity(Vec3::new(0.0, -3.7, 0.0))) // Mars
+//!     .add_systems(Startup, |mut commands: Commands| {
+//!         // A collider without a rigid body is static ground.
+//!         commands.spawn(Collider::half_space(Dir3::Y));
+//!         commands.spawn((
+//!             RigidBody::Dynamic,
+//!             Collider::sphere(0.5),
+//!             Transform::from_xyz(0.0, 4.0, 0.0),
+//!         ));
+//!     })
 //!     .run();
 //! ```
+//!
+//! Physics runs in [`PhysicsSchedule`], driven by [`FixedPostUpdate`]. Bodies spawned
+//! or changed in a frame are created or updated at the start of the next physics step,
+//! and their [`Transform`] is updated after it. [`GlobalTransform`] follows in
+//! `PostUpdate`, as for any other entity.
 #![deny(unsafe_code)]
 
 use std::num::NonZero;
@@ -22,15 +34,24 @@ use bevy::ecs::schedule::{InternedScheduleLabel, ScheduleLabel};
 use bevy::prelude::*;
 
 mod backend;
+mod body;
+mod collider;
+mod material;
 mod schedule;
+mod sync;
 
 pub use backend::{BroadPhase, Solver};
+pub use body::{AngularVelocity, LinearVelocity, RigidBody};
+pub use collider::{Collider, ColliderDensity, ColliderOf, PhysicsError};
+pub use material::{CombineMode, DefaultMaterial, PhysicsMaterial};
 pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
 
 /// Commonly used types.
 pub mod prelude {
     pub use crate::{
-        BroadPhase, Gravity, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems, Solver,
+        AngularVelocity, BroadPhase, Collider, ColliderDensity, ColliderOf, CombineMode,
+        DefaultMaterial, Gravity, LinearVelocity, PhysicsError, PhysicsMaterial, PhysicsPlugin,
+        PhysicsSchedule, PhysicsStats, PhysicsSystems, RigidBody, Solver,
     };
 }
 
@@ -126,17 +147,33 @@ impl Plugin for PhysicsPlugin {
 
         app.register_type::<Gravity>()
             .register_type::<PhysicsStats>()
+            .register_type::<DefaultMaterial>()
+            .register_type::<RigidBody>()
+            .register_type::<LinearVelocity>()
+            .register_type::<AngularVelocity>()
+            .register_type::<Collider>()
+            .register_type::<ColliderDensity>()
+            .register_type::<ColliderOf>()
+            .register_type::<PhysicsMaterial>()
+            .register_type::<PhysicsError>()
             .insert_resource(gravity)
+            .init_resource::<DefaultMaterial>()
             .init_resource::<PhysicsStats>()
-            .insert_resource(PhysicsBackend { scene });
+            .init_resource::<sync::PendingChanges>()
+            .init_resource::<sync::LastReadback>()
+            .insert_resource(PhysicsBackend { scene })
+            .add_observer(sync::on_parent_inserted)
+            .add_observer(sync::on_parent_discarded);
 
         schedule::configure(app, self.schedule);
 
         app.add_systems(
             PhysicsSchedule,
             (
-                sync_gravity.in_set(PhysicsSystems::WriteBackend),
+                sync::apply_pending_changes.in_set(PhysicsSystems::Prepare),
+                (sync_gravity, sync::write_user_changes).in_set(PhysicsSystems::WriteBackend),
                 step_simulation.in_set(PhysicsSystems::Step),
+                sync::read_active_bodies.in_set(PhysicsSystems::ReadBackend),
                 report_physx_errors.in_set(PhysicsSystems::Events),
             ),
         );
@@ -164,6 +201,8 @@ pub struct PhysicsStats {
     pub simulated_seconds: f64,
     /// Static and dynamic rigid actors in the scene after the last step.
     pub rigid_actors: u32,
+    /// Bodies that moved during the last step.
+    pub active_bodies: u32,
     /// Error and warning reports received from PhysX.
     pub physx_reports: u64,
 }

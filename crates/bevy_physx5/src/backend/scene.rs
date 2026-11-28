@@ -1,0 +1,661 @@
+//! The PhysX scene and every object in it.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::ptr::{self, NonNull};
+use std::sync::Arc;
+
+use bevy::ecs::entity::{Entity, EntityHashMap};
+use bevy::math::{Isometry3d, Vec3};
+
+use super::convert;
+use super::{BackendError, BroadPhase, Physics, Solver};
+use crate::{CombineMode, PhysicsMaterial, RigidBody};
+use bevy_physx5_sys as sys;
+
+/// Parameters for [`Scene::new`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SceneDesc {
+    pub gravity: Vec3,
+    pub worker_threads: u32,
+    pub solver: Solver,
+    pub broad_phase: BroadPhase,
+    pub enhanced_determinism: bool,
+    pub ccd: bool,
+    /// Simulation scratch memory in 16 KiB blocks.
+    pub scratch_blocks: u32,
+}
+
+/// Shape geometry in PhysX conventions (capsules along X, planes `x = 0` with normal
+/// +X), already scaled.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Geometry {
+    Sphere { radius: f32 },
+    Box { half_extents: Vec3 },
+    Capsule { radius: f32, half_height: f32 },
+    Plane,
+}
+
+/// Everything needed to attach a shape to a body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeDesc {
+    pub geometry: Geometry,
+    /// Pose of the shape in the body's frame.
+    pub local_pose: Isometry3d,
+    pub material: PhysicsMaterial,
+    pub density: f32,
+}
+
+/// A body that moved during the last step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveBody {
+    pub entity: Entity,
+    pub pose: Isometry3d,
+    pub linear_velocity: Vec3,
+    pub angular_velocity: Vec3,
+}
+
+#[derive(Debug)]
+struct Body {
+    raw: NonNull<sys::BpxActor>,
+    kind: RigidBody,
+    /// Created for a collider without a rigid body; owned by that collider entity.
+    implicit: bool,
+    colliders: Vec<Entity>,
+}
+
+#[derive(Debug)]
+struct Shape {
+    raw: NonNull<sys::BpxShape>,
+    body: Entity,
+    density: f32,
+    material: MaterialKey,
+}
+
+/// Materials are shared by value: equal [`PhysicsMaterial`]s use one PhysX material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MaterialKey([u32; 5]);
+
+impl MaterialKey {
+    fn of(m: &PhysicsMaterial) -> Self {
+        Self([
+            m.static_friction.to_bits(),
+            m.dynamic_friction.to_bits(),
+            m.restitution.to_bits(),
+            combine(m.friction_combine),
+            combine(m.restitution_combine),
+        ])
+    }
+}
+
+#[derive(Debug)]
+struct Material {
+    raw: NonNull<sys::BpxMaterial>,
+    users: u32,
+}
+
+fn combine(mode: CombineMode) -> u32 {
+    match mode {
+        CombineMode::Average => sys::BPX_COMBINE_AVERAGE,
+        CombineMode::Min => sys::BPX_COMBINE_MIN,
+        CombineMode::Multiply => sys::BPX_COMBINE_MULTIPLY,
+        CombineMode::Max => sys::BPX_COMBINE_MAX,
+    }
+}
+
+fn body_type(kind: RigidBody) -> u32 {
+    match kind {
+        RigidBody::Static => sys::BPX_BODY_STATIC,
+        RigidBody::Dynamic => sys::BPX_BODY_DYNAMIC,
+        RigidBody::Kinematic => sys::BPX_BODY_KINEMATIC,
+    }
+}
+
+/// A PhysX scene with its own CPU dispatcher, and the owner of every actor, shape and
+/// material in it. Bodies and shapes are keyed by the entity they represent.
+pub struct Scene {
+    raw: NonNull<sys::BpxScene>,
+    bodies: EntityHashMap<Body>,
+    shapes: EntityHashMap<Shape>,
+    materials: HashMap<MaterialKey, Material>,
+    active_raw: Vec<sys::BpxActiveActor>,
+    active: Vec<ActiveBody>,
+    // Declared last so it is dropped after `Drop::drop` released everything above.
+    physics: Arc<Physics>,
+}
+
+// SAFETY: the bridge allows a scene and its objects to be used from any thread as long
+// as mutation is exclusive; every mutating method here takes `&mut self`, and the raw
+// pointers are owned by this struct alone.
+unsafe impl Send for Scene {}
+// SAFETY: `&self` methods only perform reads, which PhysX allows concurrently while no
+// write is in progress, and `&mut self` excludes concurrent writes.
+unsafe impl Sync for Scene {}
+
+impl Scene {
+    pub fn new(physics: Arc<Physics>, desc: &SceneDesc) -> Result<Self, BackendError> {
+        let mut flags = 0;
+        if desc.enhanced_determinism {
+            flags |= sys::BPX_SCENE_FLAG_ENHANCED_DETERMINISM;
+        }
+        if desc.ccd {
+            flags |= sys::BPX_SCENE_FLAG_ENABLE_CCD;
+        }
+        let raw_desc = sys::BpxSceneDesc {
+            gravity: convert::vec3(desc.gravity),
+            worker_threads: desc.worker_threads,
+            solver: match desc.solver {
+                Solver::Pgs => sys::BPX_SOLVER_PGS,
+                Solver::Tgs => sys::BPX_SOLVER_TGS,
+            },
+            broad_phase: match desc.broad_phase {
+                BroadPhase::Pabp => sys::BPX_BROAD_PHASE_PABP,
+                BroadPhase::Abp => sys::BPX_BROAD_PHASE_ABP,
+                BroadPhase::Sap => sys::BPX_BROAD_PHASE_SAP,
+            },
+            flags,
+            scratch_blocks: desc.scratch_blocks,
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: `physics.raw` is live (kept alive by the Arc); `raw_desc` and `raw`
+        // are valid for the duration of the call.
+        BackendError::check(unsafe {
+            sys::bpx_scene_create(physics.raw.as_ptr(), &raw_desc, &mut raw)
+        })?;
+        let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
+        Ok(Self {
+            raw,
+            bodies: EntityHashMap::default(),
+            shapes: EntityHashMap::default(),
+            materials: HashMap::new(),
+            active_raw: Vec::new(),
+            active: Vec::new(),
+            physics,
+        })
+    }
+
+    pub fn physics(&self) -> &Arc<Physics> {
+        &self.physics
+    }
+
+    /// Advances the simulation by `dt` seconds and waits for the results.
+    pub fn step(&mut self, dt: f32) -> Result<(), BackendError> {
+        // SAFETY: `self.raw` is live and `&mut self` guarantees exclusive access.
+        BackendError::check(unsafe { sys::bpx_scene_step(self.raw.as_ptr(), dt) })
+    }
+
+    pub fn set_gravity(&mut self, gravity: Vec3) {
+        // SAFETY: `self.raw` is live and `&mut self` guarantees exclusive access.
+        unsafe { sys::bpx_scene_set_gravity(self.raw.as_ptr(), convert::vec3(gravity)) };
+    }
+
+    #[cfg(test)]
+    pub fn gravity(&self) -> Vec3 {
+        // SAFETY: `self.raw` is live; this is a read.
+        convert::to_vec3(unsafe { sys::bpx_scene_get_gravity(self.raw.as_ptr()) })
+    }
+
+    pub fn rigid_actor_count(&self) -> u32 {
+        // SAFETY: `self.raw` is live; this is a read.
+        unsafe { sys::bpx_scene_rigid_actor_count(self.raw.as_ptr()) }
+    }
+
+    // --- Bodies -------------------------------------------------------------------
+
+    pub fn body_kind(&self, entity: Entity) -> Option<RigidBody> {
+        self.bodies.get(&entity).map(|b| b.kind)
+    }
+
+    pub fn is_implicit(&self, entity: Entity) -> bool {
+        self.bodies.get(&entity).is_some_and(|b| b.implicit)
+    }
+
+    pub fn colliders_of(&self, body: Entity) -> &[Entity] {
+        self.bodies.get(&body).map_or(&[], |b| &b.colliders)
+    }
+
+    /// Creates a body for `entity`, which must not have one yet.
+    pub fn create_body(
+        &mut self,
+        entity: Entity,
+        kind: RigidBody,
+        pose: Isometry3d,
+        implicit: bool,
+    ) -> Result<(), BackendError> {
+        if self.bodies.contains_key(&entity) {
+            return Err(BackendError::InvalidArgument);
+        }
+        let desc = sys::BpxActorDesc {
+            body_type: body_type(kind),
+            pose: convert::pose(pose),
+            user_data: entity.to_bits(),
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: `self.raw` is live and exclusively borrowed; `desc` and `raw` are
+        // valid for the duration of the call.
+        BackendError::check(unsafe { sys::bpx_actor_create(self.raw.as_ptr(), &desc, &mut raw) })?;
+        let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
+        self.bodies.insert(
+            entity,
+            Body {
+                raw,
+                kind,
+                implicit,
+                colliders: Vec::new(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Releases the body of `entity` and its shapes. Returns the colliders that were
+    /// attached to it, so the caller can attach them elsewhere.
+    pub fn release_body(&mut self, entity: Entity) -> Vec<Entity> {
+        let Some(body) = self.bodies.remove(&entity) else {
+            return Vec::new();
+        };
+        for collider in &body.colliders {
+            if let Some(shape) = self.shapes.remove(collider) {
+                self.release_material_use(shape.material);
+            }
+        }
+        // SAFETY: the actor was created by this scene and is released exactly once,
+        // here; its shapes go with it and were just removed from `self.shapes`.
+        unsafe { sys::bpx_actor_release(body.raw.as_ptr()) };
+        body.colliders
+    }
+
+    /// Changes the body type. Between dynamic and kinematic this only flips a flag;
+    /// to or from static the actor is recreated at its current pose, and the colliders
+    /// that were attached are returned for re-attachment.
+    pub fn set_body_kind(
+        &mut self,
+        entity: Entity,
+        kind: RigidBody,
+    ) -> Result<Vec<Entity>, BackendError> {
+        let body = self
+            .bodies
+            .get_mut(&entity)
+            .ok_or(BackendError::InvalidArgument)?;
+        if body.kind == kind {
+            return Ok(Vec::new());
+        }
+        if body.kind != RigidBody::Static && kind != RigidBody::Static {
+            // SAFETY: `body.raw` is a live dynamic actor of this exclusively borrowed scene.
+            BackendError::check(unsafe {
+                sys::bpx_actor_set_body_type(body.raw.as_ptr(), body_type(kind))
+            })?;
+            body.kind = kind;
+            return Ok(Vec::new());
+        }
+        // SAFETY: `body.raw` is live; this is a read.
+        let pose = convert::isometry(unsafe { sys::bpx_actor_get_pose(body.raw.as_ptr()) });
+        let implicit = body.implicit;
+        let colliders = self.release_body(entity);
+        self.create_body(entity, kind, pose, implicit)?;
+        Ok(colliders)
+    }
+
+    /// Teleports a static or dynamic body, or sets the target of a kinematic one.
+    pub fn set_pose(&mut self, entity: Entity, pose: Isometry3d) -> Result<(), BackendError> {
+        let body = self
+            .bodies
+            .get(&entity)
+            .ok_or(BackendError::InvalidArgument)?;
+        let pose = convert::pose(pose);
+        // SAFETY: `body.raw` is live and the scene is exclusively borrowed.
+        BackendError::check(unsafe {
+            if body.kind == RigidBody::Kinematic {
+                sys::bpx_actor_set_kinematic_target(body.raw.as_ptr(), pose)
+            } else {
+                sys::bpx_actor_set_global_pose(body.raw.as_ptr(), pose, true)
+            }
+        })
+    }
+
+    /// Sets the velocities of a dynamic body.
+    pub fn set_velocities(
+        &mut self,
+        entity: Entity,
+        linear: Vec3,
+        angular: Vec3,
+    ) -> Result<(), BackendError> {
+        let body = self
+            .bodies
+            .get(&entity)
+            .ok_or(BackendError::InvalidArgument)?;
+        // SAFETY: `body.raw` is live and the scene is exclusively borrowed.
+        BackendError::check(unsafe {
+            sys::bpx_actor_set_velocities(
+                body.raw.as_ptr(),
+                convert::vec3(linear),
+                convert::vec3(angular),
+                true,
+            )
+        })
+    }
+
+    /// Recomputes mass and inertia of a dynamic or kinematic body from its shapes.
+    pub fn update_mass(&mut self, entity: Entity) -> Result<(), BackendError> {
+        let body = self
+            .bodies
+            .get(&entity)
+            .ok_or(BackendError::InvalidArgument)?;
+        if body.kind == RigidBody::Static {
+            return Ok(());
+        }
+        let (shapes, densities): (Vec<_>, Vec<_>) = body
+            .colliders
+            .iter()
+            .filter_map(|c| self.shapes.get(c))
+            .map(|s| (s.raw.as_ptr().cast_const(), s.density))
+            .unzip();
+        // SAFETY: `body.raw` is live; `shapes` and `densities` have `len()` elements
+        // each and point to shapes attached to this body.
+        BackendError::check(unsafe {
+            sys::bpx_actor_update_mass(
+                body.raw.as_ptr(),
+                shapes.as_ptr(),
+                densities.as_ptr(),
+                shapes.len() as u32,
+            )
+        })
+    }
+
+    /// Mass of a dynamic or kinematic body.
+    #[cfg(test)]
+    pub fn mass(&self, entity: Entity) -> Option<f32> {
+        let body = self.bodies.get(&entity)?;
+        let mut mass = 0.0;
+        // SAFETY: `body.raw` is live; `mass` is a valid out-pointer.
+        let status = unsafe { sys::bpx_actor_get_mass(body.raw.as_ptr(), &mut mass) };
+        BackendError::check(status).ok().map(|()| mass)
+    }
+
+    /// The bodies that moved during the last step, with their new state.
+    pub fn active_bodies(&mut self) -> &[ActiveBody] {
+        loop {
+            let capacity = self.active_raw.len() as u32;
+            // SAFETY: `self.raw` is live; `active_raw` has `capacity` elements.
+            let total = unsafe {
+                sys::bpx_scene_active_actors(
+                    self.raw.as_ptr(),
+                    self.active_raw.as_mut_ptr(),
+                    capacity,
+                )
+            };
+            if total <= capacity {
+                self.active.clear();
+                self.active
+                    .extend(self.active_raw[..total as usize].iter().filter_map(|a| {
+                        Some(ActiveBody {
+                            entity: Entity::try_from_bits(a.user_data)?,
+                            pose: convert::isometry(a.pose),
+                            linear_velocity: convert::to_vec3(a.linear_velocity),
+                            angular_velocity: convert::to_vec3(a.angular_velocity),
+                        })
+                    }));
+                return &self.active;
+            }
+            self.active_raw
+                .resize(total as usize * 2, sys::BpxActiveActor::default());
+        }
+    }
+
+    // --- Shapes -------------------------------------------------------------------
+
+    /// The body `collider`'s shape is attached to.
+    pub fn shape_body(&self, collider: Entity) -> Option<Entity> {
+        self.shapes.get(&collider).map(|s| s.body)
+    }
+
+    /// Attaches a shape for `collider` to `body`. An existing shape of `collider` is
+    /// detached first. Mass is not recomputed.
+    pub fn attach_shape(
+        &mut self,
+        collider: Entity,
+        body: Entity,
+        desc: &ShapeDesc,
+    ) -> Result<(), BackendError> {
+        self.detach_shape(collider);
+        let actor = self
+            .bodies
+            .get(&body)
+            .ok_or(BackendError::InvalidArgument)?
+            .raw;
+        if !(desc.density.is_finite() && desc.density > 0.0) {
+            return Err(BackendError::InvalidArgument);
+        }
+        let key = self.acquire_material(&desc.material)?;
+        let material = self.materials[&key].raw;
+
+        let (kind, params) = match desc.geometry {
+            Geometry::Sphere { radius } => (sys::BPX_GEOMETRY_SPHERE, [radius, 0.0, 0.0]),
+            Geometry::Box { half_extents: h } => (sys::BPX_GEOMETRY_BOX, [h.x, h.y, h.z]),
+            Geometry::Capsule {
+                radius,
+                half_height,
+            } => (sys::BPX_GEOMETRY_CAPSULE, [radius, half_height, 0.0]),
+            Geometry::Plane => (sys::BPX_GEOMETRY_PLANE, [0.0; 3]),
+        };
+        let raw_desc = sys::BpxShapeDesc {
+            geometry: sys::BpxGeometry { kind, params },
+            local_pose: convert::pose(desc.local_pose),
+            material: material.as_ptr(),
+            flags: sys::BPX_SHAPE_FLAG_SIMULATION
+                | sys::BPX_SHAPE_FLAG_SCENE_QUERY
+                | sys::BPX_SHAPE_FLAG_VISUALIZATION,
+            user_data: collider.to_bits(),
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: `actor` and `material` are live objects of this exclusively borrowed
+        // scene; `raw_desc` and `raw` are valid for the duration of the call.
+        let status = unsafe { sys::bpx_actor_attach_shape(actor.as_ptr(), &raw_desc, &mut raw) };
+        let raw = match BackendError::check(status)
+            .and_then(|()| NonNull::new(raw).ok_or(BackendError::CreationFailed))
+        {
+            Ok(raw) => raw,
+            Err(e) => {
+                self.release_material_use(key);
+                return Err(e);
+            }
+        };
+        self.shapes.insert(
+            collider,
+            Shape {
+                raw,
+                body,
+                density: desc.density,
+                material: key,
+            },
+        );
+        self.bodies
+            .get_mut(&body)
+            .expect("checked above")
+            .colliders
+            .push(collider);
+        Ok(())
+    }
+
+    /// Detaches and releases the shape of `collider`. Returns the body it was attached
+    /// to. Mass is not recomputed.
+    pub fn detach_shape(&mut self, collider: Entity) -> Option<Entity> {
+        let shape = self.shapes.remove(&collider)?;
+        let body = self
+            .bodies
+            .get_mut(&shape.body)
+            .expect("a shape is always attached to a live body");
+        body.colliders.retain(|&c| c != collider);
+        // SAFETY: `shape.raw` is attached to `body.raw`, both live; the shape record
+        // was removed above, so the shape is detached exactly once.
+        unsafe { sys::bpx_actor_detach_shape(body.raw.as_ptr(), shape.raw.as_ptr()) };
+        self.release_material_use(shape.material);
+        Some(shape.body)
+    }
+
+    fn acquire_material(&mut self, m: &PhysicsMaterial) -> Result<MaterialKey, BackendError> {
+        let key = MaterialKey::of(m);
+        if let Some(entry) = self.materials.get_mut(&key) {
+            entry.users += 1;
+            return Ok(key);
+        }
+        let desc = sys::BpxMaterialDesc {
+            static_friction: m.static_friction,
+            dynamic_friction: m.dynamic_friction,
+            restitution: m.restitution,
+            friction_combine: key.0[3],
+            restitution_combine: key.0[4],
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: `self.physics.raw` is live; `desc` and `raw` are valid for the call.
+        BackendError::check(unsafe {
+            sys::bpx_material_create(self.physics.raw.as_ptr(), &desc, &mut raw)
+        })?;
+        let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
+        self.materials.insert(key, Material { raw, users: 1 });
+        Ok(key)
+    }
+
+    fn release_material_use(&mut self, key: MaterialKey) {
+        let entry = self
+            .materials
+            .get_mut(&key)
+            .expect("every shape holds a counted material use");
+        entry.users -= 1;
+        if entry.users == 0 {
+            let raw = entry.raw;
+            self.materials.remove(&key);
+            // SAFETY: our own reference, released once; shapes that still use the
+            // material (none, since `users` is 0) would keep it alive inside PhysX.
+            unsafe { sys::bpx_material_release(raw.as_ptr()) };
+        }
+    }
+}
+
+impl Drop for Scene {
+    fn drop(&mut self) {
+        // Release order: actors (with their shapes), materials, the scene; `physics`
+        // is dropped afterwards as the last field.
+        let bodies: Vec<Entity> = self.bodies.keys().copied().collect();
+        for entity in bodies {
+            self.release_body(entity);
+        }
+        debug_assert!(self.shapes.is_empty() && self.materials.is_empty());
+        for (_, material) in self.materials.drain() {
+            // SAFETY: our own reference, released once.
+            unsafe { sys::bpx_material_release(material.raw.as_ptr()) };
+        }
+        // SAFETY: `self.raw` came from `bpx_scene_create` and is released exactly once,
+        // after every actor in it.
+        unsafe { sys::bpx_scene_release(self.raw.as_ptr()) };
+    }
+}
+
+impl fmt::Debug for Scene {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scene")
+            .field("bodies", &self.bodies.len())
+            .field("shapes", &self.shapes.len())
+            .field("materials", &self.materials.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Tolerances;
+
+    fn scene() -> Scene {
+        let physics = Physics::acquire(Tolerances {
+            length: 1.0,
+            speed: 10.0,
+        })
+        .unwrap();
+        Scene::new(
+            physics,
+            &SceneDesc {
+                gravity: Vec3::new(0.0, -9.81, 0.0),
+                worker_threads: 0,
+                solver: Solver::Pgs,
+                broad_phase: BroadPhase::Pabp,
+                enhanced_determinism: false,
+                ccd: false,
+                scratch_blocks: 0,
+            },
+        )
+        .unwrap()
+    }
+
+    fn sphere(radius: f32, density: f32) -> ShapeDesc {
+        ShapeDesc {
+            geometry: Geometry::Sphere { radius },
+            local_pose: Isometry3d::IDENTITY,
+            material: PhysicsMaterial::default(),
+            density,
+        }
+    }
+
+    const BODY: Entity = Entity::from_raw_u32(1).unwrap();
+    const A: Entity = Entity::from_raw_u32(2).unwrap();
+    const B: Entity = Entity::from_raw_u32(3).unwrap();
+
+    #[test]
+    fn shapes_attach_detach_and_share_materials() {
+        let mut scene = scene();
+        scene
+            .create_body(BODY, RigidBody::Dynamic, Isometry3d::IDENTITY, false)
+            .unwrap();
+        assert_eq!(
+            scene.create_body(BODY, RigidBody::Dynamic, Isometry3d::IDENTITY, false),
+            Err(BackendError::InvalidArgument)
+        );
+        scene.attach_shape(A, BODY, &sphere(1.0, 2.0)).unwrap();
+        scene.attach_shape(B, BODY, &sphere(1.0, 1.0)).unwrap();
+        assert_eq!(scene.materials.len(), 1);
+        scene.update_mass(BODY).unwrap();
+        let unit_sphere = 4.0 / 3.0 * std::f32::consts::PI;
+        assert!((scene.mass(BODY).unwrap() - 3.0 * unit_sphere).abs() < 1e-3);
+
+        assert_eq!(scene.detach_shape(A), Some(BODY));
+        assert_eq!(scene.detach_shape(A), None);
+        scene.update_mass(BODY).unwrap();
+        assert!((scene.mass(BODY).unwrap() - unit_sphere).abs() < 1e-3);
+
+        assert_eq!(scene.release_body(BODY), vec![B]);
+        assert!(scene.shapes.is_empty() && scene.materials.is_empty());
+    }
+
+    #[test]
+    fn static_type_changes_recreate_the_actor() {
+        let mut scene = scene();
+        let pose = Isometry3d::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        scene
+            .create_body(BODY, RigidBody::Dynamic, pose, false)
+            .unwrap();
+        scene.attach_shape(A, BODY, &sphere(1.0, 1.0)).unwrap();
+
+        assert_eq!(scene.set_body_kind(BODY, RigidBody::Kinematic), Ok(vec![]));
+        assert_eq!(scene.set_body_kind(BODY, RigidBody::Static), Ok(vec![A]));
+        assert_eq!(scene.body_kind(BODY), Some(RigidBody::Static));
+        assert_eq!(scene.shape_body(A), None);
+        assert_eq!(scene.rigid_actor_count(), 1);
+    }
+
+    #[test]
+    fn invalid_shapes_leave_no_trace() {
+        let mut scene = scene();
+        scene
+            .create_body(BODY, RigidBody::Dynamic, Isometry3d::IDENTITY, false)
+            .unwrap();
+        let plane = ShapeDesc {
+            geometry: Geometry::Plane,
+            ..sphere(1.0, 1.0)
+        };
+        assert!(scene.attach_shape(A, BODY, &plane).is_err());
+        assert!(scene.attach_shape(A, BODY, &sphere(-1.0, 1.0)).is_err());
+        assert!(scene.attach_shape(A, BODY, &sphere(1.0, 0.0)).is_err());
+        assert!(scene.attach_shape(A, B, &sphere(1.0, 1.0)).is_err());
+        assert!(scene.shapes.is_empty() && scene.materials.is_empty());
+        assert!(scene.colliders_of(BODY).is_empty());
+    }
+}

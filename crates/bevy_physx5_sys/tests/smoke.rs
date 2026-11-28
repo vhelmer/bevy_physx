@@ -96,6 +96,8 @@ fn bridge_end_to_end() {
         static_friction: 0.5,
         dynamic_friction: 0.5,
         restitution: 0.0,
+        friction_combine: BPX_COMBINE_AVERAGE,
+        restitution_combine: BPX_COMBINE_MAX,
     };
     // SAFETY: valid handle, descriptor and out-pointer.
     let status = unsafe { bpx_material_create(physics, &material_desc, &mut material) };
@@ -133,8 +135,9 @@ fn bridge_end_to_end() {
             bpx_actor_attach_shape(ball, &sphere, &mut shape),
             "ball shape",
         );
+        let shapes = [shape.cast_const()];
         assert_ok(
-            bpx_actor_update_mass_from_density(ball, 1000.0),
+            bpx_actor_update_mass(ball, shapes.as_ptr(), [1000.0].as_ptr(), 1),
             "ball mass",
         );
     }
@@ -184,28 +187,99 @@ fn bridge_end_to_end() {
         pose.translation.y
     );
 
-    let mut velocity = BpxVec3 {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-    };
-    // SAFETY: valid actor and out-pointer.
-    let status = unsafe { bpx_actor_get_linear_velocity(ball, &mut velocity) };
+    let mut velocity = BpxVec3::default();
+    let mut angular = BpxVec3::default();
+    // SAFETY: valid actor and out-pointers.
+    let status = unsafe { bpx_actor_get_velocities(ball, &mut velocity, &mut angular) };
     assert_ok(status, "velocity");
     assert!((velocity.y + 9.81).abs() < 1e-2, "vy {}", velocity.y);
 
-    // The falling ball is reported as active, with its user data and current pose.
-    let mut active = [BpxActiveActor {
-        user_data: 0,
-        pose: IDENTITY,
-    }; 4];
+    // The falling ball is reported as active, with its user data, pose and velocity.
+    let mut active = [BpxActiveActor::default(); 4];
     // SAFETY: valid scene; buffer of the stated capacity.
     let count = unsafe { bpx_scene_active_actors(scene, active.as_mut_ptr(), active.len() as u32) };
     assert_eq!(count, 1);
     assert_eq!(active[0].user_data, 42);
     assert_eq!(active[0].pose.translation.y, pose.translation.y);
+    assert_eq!(active[0].linear_velocity.y, velocity.y);
     // SAFETY: `ball` is live.
     assert_eq!(unsafe { bpx_actor_get_user_data(ball) }, 42);
+
+    // Kinematic bodies move to their target and reject teleports and velocities.
+    let target = BpxTransform {
+        translation: BpxVec3 {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        },
+        ..IDENTITY
+    };
+    let zero = BpxVec3::default();
+    // SAFETY: `ball` is live and the scene is idle.
+    unsafe {
+        assert_ok(
+            bpx_actor_set_body_type(ball, BPX_BODY_KINEMATIC),
+            "to kinematic",
+        );
+        assert_eq!(
+            bpx_actor_set_global_pose(ball, target, true),
+            BPX_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            bpx_actor_set_velocities(ball, zero, zero, true),
+            BPX_ERR_INVALID_ARGUMENT
+        );
+        assert_ok(bpx_actor_set_kinematic_target(ball, target), "target");
+        assert_ok(bpx_scene_step(scene, dt), "kinematic step");
+        let moved = bpx_actor_get_pose(ball);
+        assert!(
+            (moved.translation.x - 1.0).abs() < 1e-5,
+            "{:?}",
+            moved.translation
+        );
+        assert!(
+            (moved.translation.z - 3.0).abs() < 1e-5,
+            "{:?}",
+            moved.translation
+        );
+        assert_ok(
+            bpx_actor_set_body_type(ball, BPX_BODY_DYNAMIC),
+            "to dynamic",
+        );
+        assert_ok(
+            bpx_actor_set_velocities(ball, zero, zero, true),
+            "velocities",
+        );
+    }
+
+    // Unnormalized rotations are rejected.
+    let skewed = BpxTransform {
+        rotation: BpxQuat {
+            x: 1.0,
+            y: 1.0,
+            z: 0.0,
+            w: 1.0,
+        },
+        ..IDENTITY
+    };
+    // SAFETY: `ball` is live.
+    let status = unsafe { bpx_actor_set_global_pose(ball, skewed, true) };
+    assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
+
+    // Detaching the only shape releases it; mass falls back to 1.
+    let mut counts = BpxObjectCounts::default();
+    // SAFETY: live handles; `shape` belongs to `ball` and is detached exactly once.
+    unsafe {
+        bpx_actor_detach_shape(ball, shape);
+        bpx_physics_object_counts(physics, &mut counts);
+        assert_eq!(counts.shapes, baseline.shapes);
+        assert_ok(
+            bpx_actor_update_mass(ball, ptr::null(), ptr::null(), 0),
+            "mass",
+        );
+        assert_ok(bpx_actor_get_mass(ball, &mut mass), "mass");
+    }
+    assert_eq!(mass, 1.0);
 
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");

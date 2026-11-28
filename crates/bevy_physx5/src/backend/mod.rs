@@ -1,10 +1,10 @@
 //! Safe, owning wrappers over `bevy_physx5_sys`.
 //!
 //! This is the only module of the plugin crate that may contain `unsafe` code.
-//! Every PhysX object is owned here; ECS components only ever hold copyable ids
-//! (see `docs/adr/0002-ecs-ownership-and-lifecycle.md`). Ownership also encodes the
-//! release order: a [`Scene`] keeps its [`Physics`] alive, so PhysX is never shut
-//! down while a scene still exists.
+//! Every PhysX object is owned here, keyed by the ECS entity it represents; components
+//! hold no PhysX handles (ADR 0002 and ADR 0005). Ownership also encodes the release
+//! order: a [`Scene`] owns its actors and materials and keeps its [`Physics`] alive,
+//! so PhysX is never shut down while a scene or one of its objects still exists.
 #![allow(unsafe_code)]
 
 use std::ffi::CStr;
@@ -12,10 +12,12 @@ use std::fmt;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
-use bevy::math::Vec3;
 use bevy_physx5_sys as sys;
 
 mod convert;
+mod scene;
+
+pub use scene::{ActiveBody, Geometry, Scene, SceneDesc, ShapeDesc};
 
 /// Why a backend operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +35,7 @@ pub enum BackendError {
 }
 
 impl BackendError {
-    fn check(status: sys::BpxStatus) -> Result<(), Self> {
+    pub(crate) fn check(status: sys::BpxStatus) -> Result<(), Self> {
         match status {
             sys::BPX_OK => Ok(()),
             sys::BPX_ERR_INVALID_ARGUMENT => Err(Self::InvalidArgument),
@@ -111,7 +113,7 @@ pub struct Tolerances {
 
 /// One reference to the process-wide PhysX foundation and physics object.
 pub struct Physics {
-    raw: NonNull<sys::BpxPhysics>,
+    pub(crate) raw: NonNull<sys::BpxPhysics>,
 }
 
 // SAFETY: the bridge documents all BpxPhysics functions as thread-safe; the handle is
@@ -188,111 +190,10 @@ pub enum BroadPhase {
     Sap,
 }
 
-/// Parameters for [`Scene::new`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SceneDesc {
-    pub gravity: Vec3,
-    pub worker_threads: u32,
-    pub solver: Solver,
-    pub broad_phase: BroadPhase,
-    pub enhanced_determinism: bool,
-    pub ccd: bool,
-    /// Simulation scratch memory in 16 KiB blocks.
-    pub scratch_blocks: u32,
-}
-
-/// A PhysX scene with its own CPU dispatcher.
-pub struct Scene {
-    raw: NonNull<sys::BpxScene>,
-    physics: Arc<Physics>,
-}
-
-// SAFETY: the bridge allows a scene to be used from any thread as long as mutation is
-// exclusive; every mutating method here takes `&mut self`.
-unsafe impl Send for Scene {}
-// SAFETY: `&self` methods only perform reads, which PhysX allows concurrently while no
-// write is in progress, and `&mut self` excludes concurrent writes.
-unsafe impl Sync for Scene {}
-
-impl Scene {
-    pub fn new(physics: Arc<Physics>, desc: &SceneDesc) -> Result<Self, BackendError> {
-        let raw_desc = sys::BpxSceneDesc {
-            gravity: convert::vec3(desc.gravity),
-            worker_threads: desc.worker_threads,
-            solver: match desc.solver {
-                Solver::Pgs => sys::BPX_SOLVER_PGS,
-                Solver::Tgs => sys::BPX_SOLVER_TGS,
-            },
-            broad_phase: match desc.broad_phase {
-                BroadPhase::Pabp => sys::BPX_BROAD_PHASE_PABP,
-                BroadPhase::Abp => sys::BPX_BROAD_PHASE_ABP,
-                BroadPhase::Sap => sys::BPX_BROAD_PHASE_SAP,
-            },
-            flags: if desc.enhanced_determinism {
-                sys::BPX_SCENE_FLAG_ENHANCED_DETERMINISM
-            } else {
-                0
-            } | if desc.ccd {
-                sys::BPX_SCENE_FLAG_ENABLE_CCD
-            } else {
-                0
-            },
-            scratch_blocks: desc.scratch_blocks,
-        };
-        let mut raw = ptr::null_mut();
-        // SAFETY: `physics.raw` is live (kept alive by the Arc); `raw_desc` and `raw`
-        // are valid for the duration of the call.
-        BackendError::check(unsafe {
-            sys::bpx_scene_create(physics.raw.as_ptr(), &raw_desc, &mut raw)
-        })?;
-        let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
-        Ok(Self { raw, physics })
-    }
-
-    pub fn physics(&self) -> &Arc<Physics> {
-        &self.physics
-    }
-
-    /// Advances the simulation by `dt` seconds and waits for the results.
-    pub fn step(&mut self, dt: f32) -> Result<(), BackendError> {
-        // SAFETY: `self.raw` is live and `&mut self` guarantees exclusive access.
-        BackendError::check(unsafe { sys::bpx_scene_step(self.raw.as_ptr(), dt) })
-    }
-
-    pub fn set_gravity(&mut self, gravity: Vec3) {
-        // SAFETY: `self.raw` is live and `&mut self` guarantees exclusive access.
-        unsafe { sys::bpx_scene_set_gravity(self.raw.as_ptr(), convert::vec3(gravity)) };
-    }
-
-    #[cfg(test)]
-    pub fn gravity(&self) -> Vec3 {
-        // SAFETY: `self.raw` is live; this is a read.
-        convert::to_vec3(unsafe { sys::bpx_scene_get_gravity(self.raw.as_ptr()) })
-    }
-
-    pub fn rigid_actor_count(&self) -> u32 {
-        // SAFETY: `self.raw` is live; this is a read.
-        unsafe { sys::bpx_scene_rigid_actor_count(self.raw.as_ptr()) }
-    }
-}
-
-impl Drop for Scene {
-    fn drop(&mut self) {
-        // SAFETY: `self.raw` came from `bpx_scene_create` and is released exactly once,
-        // before `self.physics` (a field) is dropped.
-        unsafe { sys::bpx_scene_release(self.raw.as_ptr()) };
-    }
-}
-
-impl fmt::Debug for Scene {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Scene").finish_non_exhaustive()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::math::Vec3;
 
     const TOLERANCES: Tolerances = Tolerances {
         length: 1.0,

@@ -15,6 +15,16 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
  - `Gravity` and `PhysicsStats` resources
  - PhysX error and warning reports forwarded to `log` under the `physx` target
  - headless integration tests, a leak test, and CI with sanitizers
+ - `RigidBody` (dynamic, kinematic, static) with `LinearVelocity` and
+   `AngularVelocity`; changing `Transform` teleports or moves a body, and bodies may
+   have parents
+ - `Collider` (sphere, cuboid, capsule, half-space) on the body or on its descendants
+   for compound shapes; a collider without a body is static; entity scale is baked
+   into the shape
+ - `PhysicsMaterial` (friction, restitution, combine modes), `DefaultMaterial`, and
+   `ColliderDensity` for mass computation
+ - `ColliderOf` and `PhysicsError` components maintained by physics; invalid input
+   is reported and never panics
 
 ### Changed
 

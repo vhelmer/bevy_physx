@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 1u
+#define BPX_BRIDGE_ABI_VERSION 2u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -154,10 +154,18 @@ bool bpx_physics_pop_error(BpxPhysics* physics, BpxErrorReport* out_report);
 
 typedef struct BpxMaterial BpxMaterial;
 
+/* How the values of two touching materials are combined. */
+#define BPX_COMBINE_AVERAGE 0u
+#define BPX_COMBINE_MIN 1u
+#define BPX_COMBINE_MULTIPLY 2u
+#define BPX_COMBINE_MAX 3u
+
 typedef struct BpxMaterialDesc {
-    float static_friction;  /* >= 0 */
-    float dynamic_friction; /* >= 0 */
-    float restitution;      /* [0, 1] */
+    float static_friction;        /* >= 0 */
+    float dynamic_friction;       /* >= 0 */
+    float restitution;            /* [0, 1] */
+    uint32_t friction_combine;    /* BPX_COMBINE_* */
+    uint32_t restitution_combine; /* BPX_COMBINE_* */
 } BpxMaterialDesc;
 
 BpxStatus bpx_material_create(BpxPhysics* physics, const BpxMaterialDesc* desc,
@@ -212,6 +220,8 @@ BpxVec3 bpx_scene_get_gravity(const BpxScene* scene);
 typedef struct BpxActiveActor {
     uint64_t user_data;
     BpxTransform pose;
+    BpxVec3 linear_velocity;
+    BpxVec3 angular_velocity;
 } BpxActiveActor;
 
 /*
@@ -239,7 +249,7 @@ typedef struct BpxActorDesc {
     uint64_t user_data;
 } BpxActorDesc;
 
-/* Creates the actor and inserts it into the scene. */
+/* Creates the actor and inserts it into the scene. Bodies start without damping. */
 BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc, BpxActor** out_actor);
 
 /* Removes the actor from its scene and releases it together with its shapes. */
@@ -248,10 +258,31 @@ void bpx_actor_release(BpxActor* actor);
 BpxTransform bpx_actor_get_pose(const BpxActor* actor);
 uint64_t bpx_actor_get_user_data(const BpxActor* actor);
 
+/* Teleports the actor. For kinematic bodies use bpx_actor_set_kinematic_target. */
+BpxStatus bpx_actor_set_global_pose(BpxActor* actor, BpxTransform pose, bool wake);
+
+/* Kinematic bodies only: the body moves to `pose` during the next step. */
+BpxStatus bpx_actor_set_kinematic_target(BpxActor* actor, BpxTransform pose);
+
+/* Switches a dynamic body between BPX_BODY_DYNAMIC and BPX_BODY_KINEMATIC. Static
+ * actors cannot change type; recreate them instead. */
+BpxStatus bpx_actor_set_body_type(BpxActor* actor, uint32_t body_type);
+
+/* Dynamic (non-kinematic) bodies only. */
+BpxStatus bpx_actor_set_velocities(BpxActor* actor, BpxVec3 linear, BpxVec3 angular, bool wake);
+
 /* Dynamic and kinematic bodies only. */
-BpxStatus bpx_actor_update_mass_from_density(BpxActor* actor, float density);
+BpxStatus bpx_actor_get_velocities(const BpxActor* actor, BpxVec3* out_linear, BpxVec3* out_angular);
+
+/*
+ * Recomputes mass, center of mass and inertia from the actor's simulation shapes.
+ * `shapes[i]` has density `densities[i]` (> 0); shapes not listed use density 1. A
+ * body without simulation shapes gets mass 1 and unit inertia. Dynamic and kinematic
+ * bodies only.
+ */
+BpxStatus bpx_actor_update_mass(BpxActor* actor, const BpxShape* const* shapes, const float* densities,
+                                uint32_t count);
 BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass);
-BpxStatus bpx_actor_get_linear_velocity(const BpxActor* actor, BpxVec3* out_velocity);
 
 #define BPX_GEOMETRY_SPHERE 0u  /* params[0] = radius */
 #define BPX_GEOMETRY_BOX 1u     /* params[0..3] = half extents */
@@ -279,6 +310,12 @@ typedef struct BpxShapeDesc {
 /* Creates a shape owned exclusively by `actor`. The returned pointer stays valid until
  * the shape is detached or the actor is released. */
 BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc* desc, BpxShape** out_shape);
+
+/* Detaches `shape` from `actor` and releases it. Mass is not recomputed. */
+void bpx_actor_detach_shape(BpxActor* actor, BpxShape* shape);
+
+BpxStatus bpx_shape_set_local_pose(BpxShape* shape, BpxTransform local_pose);
+BpxStatus bpx_shape_set_material(BpxShape* shape, const BpxMaterial* material);
 
 #ifdef __cplusplus
 } /* extern "C" */

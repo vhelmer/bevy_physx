@@ -2,8 +2,9 @@
 
 NVIDIA PhysX 5 physics for the [Bevy](https://bevy.org) game engine.
 
-**Early development.** The crate currently creates a PhysX 5.13 scene and steps it on
-Bevy's fixed timestep. Rigid bodies, colliders, events and queries are next. See the
+**Early development.** The crate supports rigid bodies (dynamic, kinematic, static),
+primitive and compound colliders, materials, velocities and scale. Damping, forces,
+sleep, joints, events and queries come next. See the
 [roadmap](https://github.com/vhelmer/bevy_physx/blob/master/docs/roadmap.md).
 
 ```rust,no_run
@@ -12,6 +13,16 @@ use bevy_physx5::prelude::*;
 
 App::new()
     .add_plugins((MinimalPlugins, PhysicsPlugin::default()))
+    .add_systems(Startup, |mut commands: Commands| {
+        // A collider without a rigid body is static ground.
+        commands.spawn(Collider::half_space(Dir3::Y));
+        commands.spawn((
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            PhysicsMaterial::new(0.5, 0.8),
+            Transform::from_xyz(0.0, 4.0, 0.0),
+        ));
+    })
     .run();
 ```
 

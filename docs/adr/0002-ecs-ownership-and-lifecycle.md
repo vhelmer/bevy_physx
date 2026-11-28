@@ -1,6 +1,7 @@
 # ADR 0002: Backend-owned PhysX objects with queued, explicit lifecycle
 
-- Status: Accepted
+- Status: Accepted. The arena and ID detail is superseded by
+  [ADR 0005](0005-backend-keyed-by-entity.md).
 - Date: 2026-11-28
 
 ## Context

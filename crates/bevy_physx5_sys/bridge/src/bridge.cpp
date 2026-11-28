@@ -121,6 +121,19 @@ PxRigidActor* px(BpxActor* a) { return reinterpret_cast<PxRigidActor*>(a); }
 const PxRigidActor* px(const BpxActor* a) { return reinterpret_cast<const PxRigidActor*>(a); }
 PxMaterial* px(BpxMaterial* m) { return reinterpret_cast<PxMaterial*>(m); }
 const PxMaterial* px(const BpxMaterial* m) { return reinterpret_cast<const PxMaterial*>(m); }
+PxShape* px(BpxShape* s) { return reinterpret_cast<PxShape*>(s); }
+
+bool isValid(const BpxTransform& t) { return toPx(t).isSane(); }
+
+bool combineMode(uint32_t value, PxCombineMode::Enum* out) {
+    switch (value) {
+        case BPX_COMBINE_AVERAGE: *out = PxCombineMode::eAVERAGE; return true;
+        case BPX_COMBINE_MIN: *out = PxCombineMode::eMIN; return true;
+        case BPX_COMBINE_MULTIPLY: *out = PxCombineMode::eMULTIPLY; return true;
+        case BPX_COMBINE_MAX: *out = PxCombineMode::eMAX; return true;
+        default: return false;
+    }
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -228,10 +241,17 @@ extern "C" BpxStatus bpx_material_create(BpxPhysics* physics, const BpxMaterialD
         desc->restitution > 1.0f) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
+    PxCombineMode::Enum frictionCombine, restitutionCombine;
+    if (!combineMode(desc->friction_combine, &frictionCombine) ||
+        !combineMode(desc->restitution_combine, &restitutionCombine)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
 
     PxMaterial* material =
         physics->physics->createMaterial(desc->static_friction, desc->dynamic_friction, desc->restitution);
     if (material == nullptr) return BPX_ERR_CREATION_FAILED;
+    material->setFrictionCombineMode(frictionCombine);
+    material->setRestitutionCombineMode(restitutionCombine);
 
     *out_material = reinterpret_cast<BpxMaterial*>(material);
     return BPX_OK;
@@ -351,6 +371,9 @@ extern "C" uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out
         const PxRigidActor* actor = static_cast<const PxRigidActor*>(actors[i]);
         out[i].user_data = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(actor->userData));
         out[i].pose = fromPx(actor->getGlobalPose());
+        const PxRigidBody* body = actor->is<PxRigidBody>();
+        out[i].linear_velocity = fromPx(body != nullptr ? body->getLinearVelocity() : PxVec3(PxZero));
+        out[i].angular_velocity = fromPx(body != nullptr ? body->getAngularVelocity() : PxVec3(PxZero));
     }
     return count;
 }
@@ -362,18 +385,22 @@ extern "C" uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out
 extern "C" BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc, BpxActor** out_actor) {
     if (scene == nullptr || desc == nullptr || out_actor == nullptr) return BPX_ERR_INVALID_ARGUMENT;
 
+    if (!isValid(desc->pose)) return BPX_ERR_INVALID_ARGUMENT;
     const PxTransform pose = toPx(desc->pose);
-    if (!pose.isValid()) return BPX_ERR_INVALID_ARGUMENT;
 
     PxPhysics& physics = *scene->owner->physics;
     PxRigidActor* actor = nullptr;
 
     switch (desc->body_type) {
         case BPX_BODY_STATIC: actor = physics.createRigidStatic(pose); break;
-        case BPX_BODY_DYNAMIC: actor = physics.createRigidDynamic(pose); break;
+        case BPX_BODY_DYNAMIC:
         case BPX_BODY_KINEMATIC: {
             PxRigidDynamic* body = physics.createRigidDynamic(pose);
-            if (body != nullptr) body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
+            if (body == nullptr) break;
+            // PhysX defaults to an angular damping of 0.05; the bridge starts undamped,
+            // so velocities mean exactly what they say.
+            body->setAngularDamping(0.0f);
+            if (desc->body_type == BPX_BODY_KINEMATIC) body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
             actor = body;
             break;
         }
@@ -415,10 +442,119 @@ const PxRigidBody* asBody(const BpxActor* actor) {
 }
 }  // namespace
 
-extern "C" BpxStatus bpx_actor_update_mass_from_density(BpxActor* actor, float density) {
+namespace {
+PxRigidDynamic* asDynamic(BpxActor* actor) {
+    return actor == nullptr ? nullptr : px(actor)->is<PxRigidDynamic>();
+}
+bool isKinematic(const PxRigidBody& body) {
+    return body.getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC);
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_actor_set_global_pose(BpxActor* actor, BpxTransform pose, bool wake) {
+    if (actor == nullptr || !isValid(pose)) return BPX_ERR_INVALID_ARGUMENT;
+    const PxRigidBody* body = asBody(actor);
+    if (body != nullptr && isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
+    px(actor)->setGlobalPose(toPx(pose), wake);
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_set_kinematic_target(BpxActor* actor, BpxTransform pose) {
+    PxRigidDynamic* body = asDynamic(actor);
+    if (body == nullptr || !isKinematic(*body) || !isValid(pose)) return BPX_ERR_INVALID_ARGUMENT;
+    body->setKinematicTarget(toPx(pose));
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_set_body_type(BpxActor* actor, uint32_t body_type) {
+    PxRigidDynamic* body = asDynamic(actor);
+    if (body == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    switch (body_type) {
+        case BPX_BODY_DYNAMIC:
+            if (isKinematic(*body)) {
+                body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, false);
+                body->wakeUp();
+            }
+            return BPX_OK;
+        case BPX_BODY_KINEMATIC:
+            if (!isKinematic(*body)) body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
+            return BPX_OK;
+        default: return BPX_ERR_INVALID_ARGUMENT;
+    }
+}
+
+extern "C" BpxStatus bpx_actor_set_velocities(BpxActor* actor, BpxVec3 linear, BpxVec3 angular, bool wake) {
+    PxRigidDynamic* body = asDynamic(actor);
+    if (body == nullptr || isKinematic(*body) || !isFinite(linear) || !isFinite(angular)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    body->setLinearVelocity(toPx(linear), wake);
+    body->setAngularVelocity(toPx(angular), wake);
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_get_velocities(const BpxActor* actor, BpxVec3* out_linear, BpxVec3* out_angular) {
+    const PxRigidBody* body = asBody(actor);
+    if (body == nullptr || out_linear == nullptr || out_angular == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    *out_linear = fromPx(body->getLinearVelocity());
+    *out_angular = fromPx(body->getAngularVelocity());
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_update_mass(BpxActor* actor, const BpxShape* const* shapes, const float* densities,
+                                           uint32_t count) {
     PxRigidBody* body = asBody(actor);
-    if (body == nullptr || !isPositive(density)) return BPX_ERR_INVALID_ARGUMENT;
-    return PxRigidBodyExt::updateMassAndInertia(*body, density) ? BPX_OK : BPX_ERR_INVALID_ARGUMENT;
+    if (body == nullptr || (count > 0 && (shapes == nullptr || densities == nullptr))) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!isPositive(densities[i])) return BPX_ERR_INVALID_ARGUMENT;
+    }
+
+    // PhysX wants one density per simulation shape, in getShapes() order.
+    const PxU32 total = body->getNbShapes();
+    PxShape* stackShapes[32];
+    PxReal stackDensities[32];
+    PxShape** all = stackShapes;
+    PxReal* ordered = stackDensities;
+    if (total > 32) {
+        all = static_cast<PxShape**>(std::malloc(sizeof(PxShape*) * total));
+        ordered = static_cast<PxReal*>(std::malloc(sizeof(PxReal) * total));
+        if (all == nullptr || ordered == nullptr) {
+            std::free(all);
+            std::free(ordered);
+            return BPX_ERR_CREATION_FAILED;
+        }
+    }
+    body->getShapes(all, total);
+
+    PxU32 simulated = 0;
+    for (PxU32 i = 0; i < total; ++i) {
+        if (!all[i]->getFlags().isSet(PxShapeFlag::eSIMULATION_SHAPE)) continue;
+        PxReal density = 1.0f;
+        for (uint32_t j = 0; j < count; ++j) {
+            if (reinterpret_cast<const PxShape*>(shapes[j]) == all[i]) {
+                density = densities[j];
+                break;
+            }
+        }
+        ordered[simulated++] = density;
+    }
+
+    bool ok = true;
+    if (simulated == 0) {
+        body->setMass(1.0f);
+        body->setMassSpaceInertiaTensor(PxVec3(1.0f));
+        body->setCMassLocalPose(PxTransform(PxIdentity));
+    } else {
+        ok = PxRigidBodyExt::updateMassAndInertia(*body, ordered, simulated);
+    }
+
+    if (all != stackShapes) {
+        std::free(all);
+        std::free(ordered);
+    }
+    return ok ? BPX_OK : BPX_ERR_INVALID_ARGUMENT;
 }
 
 extern "C" BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass) {
@@ -428,20 +564,13 @@ extern "C" BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass) 
     return BPX_OK;
 }
 
-extern "C" BpxStatus bpx_actor_get_linear_velocity(const BpxActor* actor, BpxVec3* out_velocity) {
-    const PxRigidBody* body = asBody(actor);
-    if (body == nullptr || out_velocity == nullptr) return BPX_ERR_INVALID_ARGUMENT;
-    *out_velocity = fromPx(body->getLinearVelocity());
-    return BPX_OK;
-}
-
 extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc* desc, BpxShape** out_shape) {
     if (actor == nullptr || desc == nullptr || desc->material == nullptr || out_shape == nullptr) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
 
+    if (!isValid(desc->local_pose)) return BPX_ERR_INVALID_ARGUMENT;
     const PxTransform localPose = toPx(desc->local_pose);
-    if (!localPose.isValid()) return BPX_ERR_INVALID_ARGUMENT;
 
     PxShapeFlags flags;
     if (desc->flags & BPX_SHAPE_FLAG_SIMULATION) flags |= PxShapeFlag::eSIMULATION_SHAPE;
@@ -487,5 +616,25 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
     shape->userData = reinterpret_cast<void*>(static_cast<uintptr_t>(desc->user_data));
 
     *out_shape = reinterpret_cast<BpxShape*>(shape);
+    return BPX_OK;
+}
+
+extern "C" void bpx_actor_detach_shape(BpxActor* actor, BpxShape* shape) {
+    if (actor == nullptr || shape == nullptr) return;
+    // Exclusive shapes are owned by the actor alone, so detaching releases them.
+    px(actor)->detachShape(*px(shape));
+}
+
+extern "C" BpxStatus bpx_shape_set_local_pose(BpxShape* shape, BpxTransform local_pose) {
+    if (shape == nullptr || !isValid(local_pose)) return BPX_ERR_INVALID_ARGUMENT;
+    px(shape)->setLocalPose(toPx(local_pose));
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_shape_set_material(BpxShape* shape, const BpxMaterial* material) {
+    if (shape == nullptr || material == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    // setMaterials takes non-const pointers but does not modify the materials.
+    PxMaterial* m = const_cast<PxMaterial*>(px(material));
+    px(shape)->setMaterials(&m, 1);
     return BPX_OK;
 }
