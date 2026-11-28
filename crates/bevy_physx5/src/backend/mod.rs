@@ -17,7 +17,9 @@ use bevy_physx5_sys as sys;
 mod convert;
 mod scene;
 
-pub use scene::{ActiveBody, Geometry, Scene, SceneDesc, ShapeDesc};
+pub use scene::{
+    ActiveBody, BodyProperties, ForceMode, Geometry, MassOverride, Scene, SceneDesc, ShapeDesc,
+};
 
 /// Why a backend operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,7 +209,6 @@ mod tests {
             solver: Solver::Pgs,
             broad_phase: BroadPhase::Pabp,
             enhanced_determinism: false,
-            ccd: false,
             scratch_blocks: 0,
         }
     }

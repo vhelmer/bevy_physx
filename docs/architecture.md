@@ -124,7 +124,20 @@ Rules:
   reason, and the component is removed once the input is valid.
 - **Defaults.** Density is 1. Bodies start with no linear or angular damping (PhysX's
   own default angular damping of 0.05 is overridden). Colliders use their own
-  `PhysicsMaterial`, then their body's, then the `DefaultMaterial` resource.
+  `PhysicsMaterial`, then their body's, then the `DefaultMaterial` resource. Removing
+  a mass or motion component restores the default: the computed mass, no damping, a
+  linear speed limit of 1e16, PhysX's angular speed limit of 100 rad/s and its sleep
+  threshold of `5e-5 * speed_scale²`.
+- **Dynamics.** Changing a motion property wakes the body, so that the change takes
+  effect. `GravityScale` disables PhysX gravity for the body and adds `g * scale` as
+  an acceleration before each step, without waking a sleeping body. `ConstantForce`
+  and `ConstantTorque` are added before each step and wake the body only when they
+  change. A kinematic body with a non-zero velocity moves by it, starting from its
+  current `Transform`. CCD is always enabled on the scene, so the `Ccd` marker only
+  costs time for the bodies that carry it.
+- **Sleep.** The bridge buffers PhysX's sleep and wake notifications, and `ReadBackend`
+  inserts or removes `Sleeping` from them. A body that falls asleep gets zero
+  velocities. Wake and sleep requests take effect in the next step.
 - PhysX types never appear in the public API. Raw access is available through an
   explicitly unsafe `backend::raw` escape hatch for advanced users.
 
@@ -136,7 +149,7 @@ later the joint components), observers on `ChildOf`, and change filters do no FF
 work. They only mark entities in a `PendingChanges` resource. `PhysicsSystems::Prepare`
 then compares the ECS state of each dirty entity with the backend, in a fixed order:
 bodies (release, create, change type), then colliders (detach, re-resolve the body,
-attach), then mass, and later joints and articulations. Despawn, component removal,
+attach), then mass and motion properties, and later joints and articulations. Despawn, component removal,
 type changes and re-parenting all go through the same path. This decouples FFI timing
 from ECS storage timing.
 

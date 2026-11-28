@@ -25,6 +25,13 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
    `ColliderDensity` for mass computation
  - `ColliderOf` and `PhysicsError` components maintained by physics; invalid input
    is reported and never panics
+ - `Mass`, `CenterOfMass` and `AngularInertia` overrides of the computed mass
+ - `LinearDamping`, `AngularDamping`, `MaxLinearSpeed`, `MaxAngularSpeed`,
+   `LockedAxes`, `Ccd`, `GravityScale` and `SleepThreshold`
+ - `ConstantForce` and `ConstantTorque`, and the `PhysicsEntityCommands` extension
+   with `apply_impulse`, `apply_angular_impulse`, `wake_up` and `put_to_sleep`
+ - the `Sleeping` marker, maintained from PhysX sleep notifications
+ - kinematic bodies move by their `LinearVelocity` and `AngularVelocity`
 
 ### Changed
 

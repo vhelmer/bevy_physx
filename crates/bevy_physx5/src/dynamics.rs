@@ -1,0 +1,198 @@
+//! Mass, damping, limits, forces and sleep of rigid bodies.
+//!
+//! All of these apply to dynamic bodies; motion properties also apply to kinematic
+//! bodies where PhysX supports it. They are read from the body's entity and take
+//! effect in the next physics step. Removing a component restores the default.
+
+use bevy::prelude::*;
+
+/// Overrides the mass of a body, which is otherwise computed from the volume and
+/// [`ColliderDensity`](crate::ColliderDensity) of its colliders. The computed inertia is
+/// scaled to match, unless [`AngularInertia`] overrides it too.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_mass)]
+#[reflect(Component, Debug, PartialEq)]
+pub struct Mass(pub f32);
+
+/// Overrides the center of mass of a body, in the body's local frame.
+///
+/// The inertia is not shifted to the new center; override [`AngularInertia`] as well
+/// if that matters.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_mass)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct CenterOfMass(pub Vec3);
+
+/// Overrides the principal moments of inertia of a body, along its local axes.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_mass)]
+#[reflect(Component, Debug, PartialEq)]
+pub struct AngularInertia(pub Vec3);
+
+/// Linear velocity damping coefficient (`>= 0`, default 0): every step multiplies the
+/// velocity by `max(0, 1 - damping * dt)`.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct LinearDamping(pub f32);
+
+/// Angular velocity damping coefficient (`>= 0`, default 0), applied like
+/// [`LinearDamping`].
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct AngularDamping(pub f32);
+
+/// Upper limit of a body's linear speed, in units per second. Without it the limit is
+/// effectively infinite (1e16).
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Debug, PartialEq)]
+pub struct MaxLinearSpeed(pub f32);
+
+/// Upper limit of a body's angular speed, in radians per second. Without it PhysX's
+/// default of 100 rad/s applies, which keeps fast-spinning bodies stable; raise it for
+/// wheels and similar.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Debug, PartialEq)]
+pub struct MaxAngularSpeed(pub f32);
+
+/// Prevents a body from moving along or rotating about the chosen world axes.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Default, Debug, PartialEq, Hash)]
+pub struct LockedAxes(u8);
+
+impl LockedAxes {
+    pub const TRANSLATION_LOCKED: Self = Self(0b000_111);
+    pub const ROTATION_LOCKED: Self = Self(0b111_000);
+    pub const ALL_LOCKED: Self = Self(0b111_111);
+
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
+    pub const fn lock_translation_x(self) -> Self {
+        Self(self.0 | 1 << 0)
+    }
+    pub const fn lock_translation_y(self) -> Self {
+        Self(self.0 | 1 << 1)
+    }
+    pub const fn lock_translation_z(self) -> Self {
+        Self(self.0 | 1 << 2)
+    }
+    pub const fn lock_rotation_x(self) -> Self {
+        Self(self.0 | 1 << 3)
+    }
+    pub const fn lock_rotation_y(self) -> Self {
+        Self(self.0 | 1 << 4)
+    }
+    pub const fn lock_rotation_z(self) -> Self {
+        Self(self.0 | 1 << 5)
+    }
+
+    /// The locked axes as `BPX_LOCK_*` bits.
+    pub(crate) const fn bits(self) -> u8 {
+        self.0
+    }
+}
+
+/// Enables swept continuous collision detection, so a fast dynamic body does not
+/// tunnel through thin geometry. Costs extra time per step; ignored for kinematic
+/// bodies.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct Ccd;
+
+/// Multiplies [`Gravity`](crate::Gravity) for one body. `0` disables gravity for it.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Debug, PartialEq)]
+pub struct GravityScale(pub f32);
+
+/// Mass-normalized kinetic energy below which a body may fall asleep (`>= 0`). `0`
+/// keeps the body awake. Without it, PhysX's default of `5e-5 * speed_scale²` applies.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Debug, PartialEq)]
+pub struct SleepThreshold(pub f32);
+
+/// A force in world space, applied at the center of mass in every step. Changing it
+/// wakes the body.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Deref, DerefMut)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct ConstantForce(pub Vec3);
+
+/// A torque in world space, applied in every step. Changing it wakes the body.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Deref, DerefMut)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct ConstantTorque(pub Vec3);
+
+/// Marks a body that PhysX has put to sleep: it does not move and costs almost
+/// nothing until something wakes it. Maintained by physics; use
+/// [`PhysicsEntityCommands::wake_up`] and [`PhysicsEntityCommands::put_to_sleep`] to
+/// change the state.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct Sleeping;
+
+/// One-shot operations on a body, applied in the next physics step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BodyCommand {
+    Impulse(Vec3),
+    AngularImpulse(Vec3),
+    WakeUp,
+    PutToSleep,
+}
+
+/// Body commands queued since the last physics step.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct BodyCommands(pub(crate) Vec<(Entity, BodyCommand)>);
+
+/// Physics operations on an entity through [`Commands`].
+///
+/// They act on dynamic bodies only and are applied once, in the next physics step.
+/// Impulses wake the body.
+pub trait PhysicsEntityCommands {
+    /// Changes the linear momentum by `impulse` (world space, applied at the center of
+    /// mass).
+    fn apply_impulse(&mut self, impulse: Vec3) -> &mut Self;
+    /// Changes the angular momentum by `impulse` (world space).
+    fn apply_angular_impulse(&mut self, impulse: Vec3) -> &mut Self;
+    fn wake_up(&mut self) -> &mut Self;
+    fn put_to_sleep(&mut self) -> &mut Self;
+}
+
+impl PhysicsEntityCommands for EntityCommands<'_> {
+    fn apply_impulse(&mut self, impulse: Vec3) -> &mut Self {
+        queue(self, BodyCommand::Impulse(impulse))
+    }
+
+    fn apply_angular_impulse(&mut self, impulse: Vec3) -> &mut Self {
+        queue(self, BodyCommand::AngularImpulse(impulse))
+    }
+
+    fn wake_up(&mut self) -> &mut Self {
+        queue(self, BodyCommand::WakeUp)
+    }
+
+    fn put_to_sleep(&mut self) -> &mut Self {
+        queue(self, BodyCommand::PutToSleep)
+    }
+}
+
+fn queue<'a, 'b>(
+    commands: &'a mut EntityCommands<'b>,
+    command: BodyCommand,
+) -> &'a mut EntityCommands<'b> {
+    commands.queue(move |mut entity: EntityWorldMut| {
+        let id = entity.id();
+        entity.world_scope(|world| {
+            if let Some(mut queue) = world.get_resource_mut::<BodyCommands>() {
+                queue.0.push((id, command));
+            }
+        });
+    })
+}

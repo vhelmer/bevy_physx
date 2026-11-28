@@ -10,6 +10,7 @@
 #include <deque>
 #include <mutex>
 #include <new>
+#include <vector>
 
 #include "PxPhysicsAPI.h"
 
@@ -87,6 +88,43 @@ private:
     uint32_t mDropped = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Simulation events: called inside fetchResults() on the stepping thread, buffered
+// for Rust to drain after the step.
+// ---------------------------------------------------------------------------
+
+class SimulationEvents final : public PxSimulationEventCallback {
+public:
+    std::vector<BpxSleepEvent> sleep;
+
+    void onSleep(PxActor** actors, PxU32 count) override { record(actors, count, 1); }
+    void onWake(PxActor** actors, PxU32 count) override { record(actors, count, 0); }
+    void onConstraintBreak(PxConstraintInfo*, PxU32) override {}
+    void onContact(const PxContactPairHeader&, const PxContactPair*, PxU32) override {}
+    void onTrigger(PxTriggerPair*, PxU32) override {}
+    void onAdvance(const PxRigidBody* const*, const PxTransform*, const PxU32) override {}
+
+private:
+    void record(PxActor** actors, PxU32 count, uint32_t asleep) {
+        for (PxU32 i = 0; i < count; ++i) {
+            sleep.push_back(
+                BpxSleepEvent{static_cast<uint64_t>(reinterpret_cast<uintptr_t>(actors[i]->userData)), asleep});
+        }
+    }
+};
+
+// Contacts for every pair, with swept CCD permitted (it only runs for bodies that
+// enable it). Trigger pairs only report overlap.
+PxFilterFlags filterShader(PxFilterObjectAttributes attributes0, PxFilterData, PxFilterObjectAttributes attributes1,
+                           PxFilterData, PxPairFlags& pairFlags, const void*, PxU32) {
+    if (PxFilterObjectIsTrigger(attributes0) || PxFilterObjectIsTrigger(attributes1)) {
+        pairFlags = PxPairFlag::eTRIGGER_DEFAULT;
+        return PxFilterFlag::eDEFAULT;
+    }
+    pairFlags = PxPairFlag::eCONTACT_DEFAULT | PxPairFlag::eDETECT_CCD_CONTACT;
+    return PxFilterFlag::eDEFAULT;
+}
+
 // Process-wide state. PhysX permits one foundation per process.
 std::mutex gPhysicsMutex;
 BpxPhysics* gPhysics = nullptr;
@@ -112,6 +150,7 @@ struct BpxScene {
     PxDefaultCpuDispatcher* dispatcher = nullptr;
     void* scratch = nullptr;
     uint32_t scratchSize = 0;
+    SimulationEvents events;
 };
 
 // BpxActor, BpxShape and BpxMaterial are never defined: they are the PhysX objects
@@ -271,10 +310,9 @@ extern "C" BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* d
 
     PxSceneDesc sceneDesc(physics->physics->getTolerancesScale());
     sceneDesc.gravity = toPx(desc->gravity);
-    sceneDesc.filterShader = PxDefaultSimulationFilterShader;
-    sceneDesc.flags |= PxSceneFlag::eENABLE_ACTIVE_ACTORS;
+    sceneDesc.filterShader = filterShader;
+    sceneDesc.flags |= PxSceneFlag::eENABLE_ACTIVE_ACTORS | PxSceneFlag::eENABLE_CCD;
     if (desc->flags & BPX_SCENE_FLAG_ENHANCED_DETERMINISM) sceneDesc.flags |= PxSceneFlag::eENABLE_ENHANCED_DETERMINISM;
-    if (desc->flags & BPX_SCENE_FLAG_ENABLE_CCD) sceneDesc.flags |= PxSceneFlag::eENABLE_CCD;
 
     switch (desc->solver) {
         case BPX_SOLVER_PGS: sceneDesc.solverType = PxSolverType::ePGS; break;
@@ -299,6 +337,7 @@ extern "C" BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* d
         return BPX_ERR_CREATION_FAILED;
     }
     sceneDesc.cpuDispatcher = state->dispatcher;
+    sceneDesc.simulationEventCallback = &state->events;
 
     if (!sceneDesc.isValid()) {
         state->dispatcher->release();
@@ -336,6 +375,7 @@ extern "C" void bpx_scene_release(BpxScene* scene) {
 extern "C" BpxStatus bpx_scene_step(BpxScene* scene, float dt) {
     if (scene == nullptr || !isPositive(dt)) return BPX_ERR_INVALID_ARGUMENT;
 
+    scene->events.sleep.clear();
     if (!scene->scene->simulate(dt, nullptr, scene->scratch, scene->scratchSize)) return BPX_ERR_SIMULATION;
 
     PxU32 errorState = 0;
@@ -378,6 +418,17 @@ extern "C" uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out
     return count;
 }
 
+extern "C" uint32_t bpx_scene_sleep_events(BpxScene* scene, BpxSleepEvent* out, uint32_t capacity) {
+    if (scene == nullptr) return 0;
+    const std::vector<BpxSleepEvent>& events = scene->events.sleep;
+    const uint32_t count = static_cast<uint32_t>(events.size());
+    if (out != nullptr) {
+        const uint32_t n = count < capacity ? count : capacity;
+        if (n > 0) std::memcpy(out, events.data(), sizeof(BpxSleepEvent) * n);
+    }
+    return count;
+}
+
 // ---------------------------------------------------------------------------
 // Actors and shapes
 // ---------------------------------------------------------------------------
@@ -400,6 +451,7 @@ extern "C" BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc,
             // PhysX defaults to an angular damping of 0.05; the bridge starts undamped,
             // so velocities mean exactly what they say.
             body->setAngularDamping(0.0f);
+            body->setActorFlag(PxActorFlag::eSEND_SLEEP_NOTIFIES, true);
             if (desc->body_type == BPX_BODY_KINEMATIC) body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
             actor = body;
             break;
@@ -477,7 +529,11 @@ extern "C" BpxStatus bpx_actor_set_body_type(BpxActor* actor, uint32_t body_type
             }
             return BPX_OK;
         case BPX_BODY_KINEMATIC:
-            if (!isKinematic(*body)) body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
+            if (!isKinematic(*body)) {
+                // PhysX rejects kinematic bodies with swept CCD.
+                body->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, false);
+                body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
+            }
             return BPX_OK;
         default: return BPX_ERR_INVALID_ARGUMENT;
     }
@@ -502,13 +558,22 @@ extern "C" BpxStatus bpx_actor_get_velocities(const BpxActor* actor, BpxVec3* ou
 }
 
 extern "C" BpxStatus bpx_actor_update_mass(BpxActor* actor, const BpxShape* const* shapes, const float* densities,
-                                           uint32_t count) {
+                                           uint32_t count, const BpxMassOverride* mass_override) {
     PxRigidBody* body = asBody(actor);
     if (body == nullptr || (count > 0 && (shapes == nullptr || densities == nullptr))) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
     for (uint32_t i = 0; i < count; ++i) {
         if (!isPositive(densities[i])) return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (mass_override != nullptr) {
+        const BpxMassOverride& o = *mass_override;
+        if ((o.flags & BPX_MASS_OVERRIDE_MASS) && !isPositive(o.mass)) return BPX_ERR_INVALID_ARGUMENT;
+        if ((o.flags & BPX_MASS_OVERRIDE_CENTER) && !isFinite(o.center)) return BPX_ERR_INVALID_ARGUMENT;
+        if ((o.flags & BPX_MASS_OVERRIDE_INERTIA) &&
+            !(isPositive(o.inertia.x) && isPositive(o.inertia.y) && isPositive(o.inertia.z))) {
+            return BPX_ERR_INVALID_ARGUMENT;
+        }
     }
 
     // PhysX wants one density per simulation shape, in getShapes() order.
@@ -554,13 +619,96 @@ extern "C" BpxStatus bpx_actor_update_mass(BpxActor* actor, const BpxShape* cons
         std::free(all);
         std::free(ordered);
     }
-    return ok ? BPX_OK : BPX_ERR_INVALID_ARGUMENT;
+    if (!ok) return BPX_ERR_INVALID_ARGUMENT;
+
+    if (mass_override != nullptr) {
+        const BpxMassOverride& o = *mass_override;
+        if (o.flags & BPX_MASS_OVERRIDE_MASS) {
+            const PxReal computed = body->getMass();
+            body->setMassSpaceInertiaTensor(body->getMassSpaceInertiaTensor() * (o.mass / computed));
+            body->setMass(o.mass);
+        }
+        if (o.flags & BPX_MASS_OVERRIDE_CENTER) {
+            PxTransform frame = body->getCMassLocalPose();
+            frame.p = toPx(o.center);
+            body->setCMassLocalPose(frame);
+        }
+        if (o.flags & BPX_MASS_OVERRIDE_INERTIA) {
+            PxTransform frame = body->getCMassLocalPose();
+            frame.q = PxQuat(PxIdentity);
+            body->setCMassLocalPose(frame);
+            body->setMassSpaceInertiaTensor(toPx(o.inertia));
+        }
+    }
+    return BPX_OK;
 }
 
 extern "C" BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass) {
     const PxRigidBody* body = asBody(actor);
     if (body == nullptr || out_mass == nullptr) return BPX_ERR_INVALID_ARGUMENT;
     *out_mass = body->getMass();
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProperties* properties) {
+    PxRigidDynamic* body = asDynamic(actor);
+    if (body == nullptr || properties == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    const BpxBodyProperties& p = *properties;
+    const auto nonNegative = [](float v) { return isFinite(v) && v >= 0.0f; };
+    const auto velocityLimit = [&](float v) { return nonNegative(v) && v <= 1e16f; };
+    if (!nonNegative(p.linear_damping) || !nonNegative(p.angular_damping) ||
+        !velocityLimit(p.max_linear_velocity) || !velocityLimit(p.max_angular_velocity) ||
+        !nonNegative(p.sleep_threshold) || (p.lock_flags & ~0x3Fu) != 0) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+
+    body->setLinearDamping(p.linear_damping);
+    body->setAngularDamping(p.angular_damping);
+    body->setMaxLinearVelocity(p.max_linear_velocity);
+    body->setMaxAngularVelocity(p.max_angular_velocity);
+    body->setSleepThreshold(p.sleep_threshold);
+    body->setRigidDynamicLockFlags(PxRigidDynamicLockFlags(static_cast<PxU8>(p.lock_flags)));
+    body->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, (p.flags & BPX_BODY_FLAG_DISABLE_GRAVITY) != 0);
+    body->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, (p.flags & BPX_BODY_FLAG_CCD) != 0 && !isKinematic(*body));
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3 torque, uint32_t mode, bool wake) {
+    PxRigidDynamic* body = asDynamic(actor);
+    if (body == nullptr || isKinematic(*body) || !isFinite(force) || !isFinite(torque)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    PxForceMode::Enum pxMode;
+    switch (mode) {
+        case BPX_FORCE_MODE_FORCE: pxMode = PxForceMode::eFORCE; break;
+        case BPX_FORCE_MODE_IMPULSE: pxMode = PxForceMode::eIMPULSE; break;
+        case BPX_FORCE_MODE_VELOCITY_CHANGE: pxMode = PxForceMode::eVELOCITY_CHANGE; break;
+        case BPX_FORCE_MODE_ACCELERATION: pxMode = PxForceMode::eACCELERATION; break;
+        default: return BPX_ERR_INVALID_ARGUMENT;
+    }
+    body->addForce(toPx(force), pxMode, wake);
+    body->addTorque(toPx(torque), pxMode, wake);
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_wake_up(BpxActor* actor) {
+    PxRigidDynamic* body = asDynamic(actor);
+    if (body == nullptr || isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
+    body->wakeUp();
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_put_to_sleep(BpxActor* actor) {
+    PxRigidDynamic* body = asDynamic(actor);
+    if (body == nullptr || isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
+    body->putToSleep();
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_is_sleeping(const BpxActor* actor, bool* out_sleeping) {
+    const PxRigidDynamic* body = actor == nullptr ? nullptr : px(actor)->is<PxRigidDynamic>();
+    if (body == nullptr || out_sleeping == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    *out_sleeping = body->isSleeping();
     return BPX_OK;
 }
 

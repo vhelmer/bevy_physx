@@ -15,14 +15,17 @@ use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::ecs::lifecycle::HookContext;
 use bevy::ecs::system::{SystemChangeTick, SystemParam};
 use bevy::ecs::world::DeferredWorld;
-use bevy::math::Isometry3d;
+use bevy::math::{Isometry3d, Vec3A};
 use bevy::prelude::*;
 
-use crate::backend::ActiveBody;
+use crate::backend::{ActiveBody, BodyProperties, ForceMode, MassOverride};
 use crate::collider::{ColliderOf, PhysicsError, shape_desc};
+use crate::dynamics::{BodyCommand, BodyCommands};
 use crate::{
-    AngularVelocity, Collider, ColliderDensity, DefaultMaterial, LinearVelocity, PhysicsBackend,
-    PhysicsMaterial, PhysicsStats, RigidBody,
+    AngularDamping, AngularInertia, AngularVelocity, Ccd, CenterOfMass, Collider, ColliderDensity,
+    ConstantForce, ConstantTorque, DefaultMaterial, Gravity, GravityScale, LinearDamping,
+    LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed, PhysicsBackend,
+    PhysicsMaterial, PhysicsStats, RigidBody, SleepThreshold, Sleeping,
 };
 
 /// Entities whose physics objects must be reconciled in the next `Prepare`.
@@ -34,6 +37,10 @@ pub(crate) struct PendingChanges {
     materials: EntityHashSet,
     /// Entities whose parent changed.
     hierarchy: EntityHashSet,
+    /// Bodies whose mass must be recomputed.
+    mass: EntityHashSet,
+    /// Bodies whose motion properties must be pushed.
+    properties: EntityHashSet,
 }
 
 /// Change tick of the last read-back. Component changes after it were made by users.
@@ -72,6 +79,14 @@ pub(crate) fn mark_collider(world: DeferredWorld, ctx: HookContext) {
 
 pub(crate) fn mark_material(world: DeferredWorld, ctx: HookContext) {
     mark(world, ctx.entity, |p| &mut p.materials);
+}
+
+pub(crate) fn mark_mass(world: DeferredWorld, ctx: HookContext) {
+    mark(world, ctx.entity, |p| &mut p.mass);
+}
+
+pub(crate) fn mark_properties(world: DeferredWorld, ctx: HookContext) {
+    mark(world, ctx.entity, |p| &mut p.properties);
 }
 
 pub(crate) fn on_parent_inserted(event: On<Insert<ChildOf>>, mut pending: ResMut<PendingChanges>) {
@@ -197,6 +212,9 @@ enum Outcome {
     ColliderRemoved {
         clear_error: bool,
     },
+    /// The body became static or was removed: its velocities and sleep state no longer
+    /// apply.
+    Stopped,
 }
 
 impl Outcomes {
@@ -229,6 +247,10 @@ impl Outcomes {
                         e.try_remove::<PhysicsError>();
                     }
                 }
+                Outcome::Stopped => {
+                    e.try_insert((LinearVelocity::default(), AngularVelocity::default()));
+                    e.try_remove::<Sleeping>();
+                }
                 Outcome::ColliderRemoved { clear_error } => {
                     e.try_remove::<ColliderOf>();
                     if clear_error {
@@ -243,14 +265,14 @@ impl Outcomes {
 /// Creates, rebuilds and releases physics objects for every dirty entity.
 pub(crate) fn apply_pending_changes(
     mut commands: Commands,
-    mut pending: ResMut<PendingChanges>,
+    mut pending_changes: ResMut<PendingChanges>,
     mut backend: ResMut<PhysicsBackend>,
     changes: ChangeFilters,
     ecs: EcsState,
     // World scale each collider was built with, to notice scale changes.
     mut built_scale: Local<EntityHashMap<Vec3>>,
 ) {
-    let mut pending = std::mem::take(&mut *pending);
+    let mut pending = std::mem::take(&mut *pending_changes);
     let scene = &mut backend.scene;
 
     // Collect dirty entities.
@@ -301,7 +323,8 @@ pub(crate) fn apply_pending_changes(
     }
 
     let mut outcomes = Outcomes::default();
-    let mut mass_dirty = EntityHashSet::default();
+    let mut mass_dirty = std::mem::take(&mut pending.mass);
+    let mut properties_dirty = std::mem::take(&mut pending.properties);
 
     // Bodies first, so colliders find the body they belong to.
     for entity in std::mem::take(&mut pending.bodies) {
@@ -313,6 +336,7 @@ pub(crate) fn apply_pending_changes(
             (Some(_), None) => {
                 if !implicit {
                     pending.colliders.extend(scene.release_body(entity));
+                    outcomes.0.push((entity, Outcome::Stopped));
                 }
             }
             (Some(current), Some(kind)) if !implicit => {
@@ -322,6 +346,10 @@ pub(crate) fn apply_pending_changes(
                         Err(e) => outcomes.error(entity, format!("cannot change body type: {e}")),
                     }
                     mass_dirty.insert(entity);
+                    properties_dirty.insert(entity);
+                    if kind == RigidBody::Static {
+                        outcomes.0.push((entity, Outcome::Stopped));
+                    }
                     // Shapes that were invalid for the old type may be valid now.
                     pending
                         .colliders
@@ -342,6 +370,7 @@ pub(crate) fn apply_pending_changes(
                     Ok(()) => {
                         outcomes.ok(entity);
                         mass_dirty.insert(entity);
+                        properties_dirty.insert(entity);
                         // Colliders below may now belong to this body.
                         pending
                             .colliders
@@ -437,17 +466,127 @@ pub(crate) fn apply_pending_changes(
         }
     }
 
+    outcomes.apply(&mut commands, &ecs.errors);
+    // Mass and properties are applied by `apply_body_properties`, which runs next.
+    pending_changes.mass = mass_dirty;
+    pending_changes.properties = properties_dirty;
+}
+
+type MassQuery = (
+    Option<&'static Mass>,
+    Option<&'static CenterOfMass>,
+    Option<&'static AngularInertia>,
+);
+
+type PropertiesQuery = (
+    Option<&'static LinearDamping>,
+    Option<&'static AngularDamping>,
+    Option<&'static MaxLinearSpeed>,
+    Option<&'static MaxAngularSpeed>,
+    Option<&'static LockedAxes>,
+    Has<Ccd>,
+    Option<&'static GravityScale>,
+    Option<&'static SleepThreshold>,
+);
+
+/// Pushes mass overrides and motion properties of new and changed bodies.
+pub(crate) fn apply_body_properties(
+    mut commands: Commands,
+    mut pending: ResMut<PendingChanges>,
+    mut backend: ResMut<PhysicsBackend>,
+    changed_mass: Query<
+        Entity,
+        (
+            With<RigidBody>,
+            Or<(
+                Changed<Mass>,
+                Changed<CenterOfMass>,
+                Changed<AngularInertia>,
+            )>,
+        ),
+    >,
+    changed_properties: Query<
+        Entity,
+        (
+            With<RigidBody>,
+            Or<(
+                Changed<LinearDamping>,
+                Changed<AngularDamping>,
+                Changed<MaxLinearSpeed>,
+                Changed<MaxAngularSpeed>,
+                Changed<LockedAxes>,
+                Changed<Ccd>,
+                Changed<GravityScale>,
+                Changed<SleepThreshold>,
+            )>,
+        ),
+    >,
+    masses: Query<MassQuery>,
+    properties: Query<PropertiesQuery>,
+) {
+    let mut mass_dirty = std::mem::take(&mut pending.mass);
+    let mut properties_dirty = std::mem::take(&mut pending.properties);
+    mass_dirty.extend(&changed_mass);
+    properties_dirty.extend(&changed_properties);
+    let default_sleep_threshold = backend.default_sleep_threshold;
+    let scene = &mut backend.scene;
+    let mut error = |entity: Entity, message: String| {
+        warn!("{entity}: {message}");
+        if let Ok(mut e) = commands.get_entity(entity) {
+            e.try_insert(PhysicsError { message });
+        }
+    };
+
     for body in mass_dirty {
-        if scene
-            .body_kind(body)
-            .is_some_and(|k| k != RigidBody::Static)
-            && let Err(e) = scene.update_mass(body)
-        {
-            outcomes.error(body, format!("cannot compute mass: {e}"));
+        if scene.body_kind(body).is_none_or(|k| k == RigidBody::Static) {
+            continue;
+        }
+        let (mass, center, inertia) = masses.get(body).unwrap_or_default();
+        let overrides = MassOverride {
+            mass: mass.map(|m| m.0),
+            center: center.map(|c| c.0),
+            inertia: inertia.map(|i| i.0),
+        };
+        if let Err(e) = scene.update_mass(body, &overrides) {
+            error(
+                body,
+                format!("cannot set the mass properties {overrides:?}: {e}"),
+            );
         }
     }
 
-    outcomes.apply(&mut commands, &ecs.errors);
+    for body in properties_dirty {
+        if scene.body_kind(body).is_none_or(|k| k == RigidBody::Static) {
+            continue;
+        }
+        let Ok((linear, angular, max_linear, max_angular, locked, ccd, gravity, sleep)) =
+            properties.get(body)
+        else {
+            continue;
+        };
+        let p = BodyProperties {
+            linear_damping: linear.map_or(0.0, |d| d.0),
+            angular_damping: angular.map_or(0.0, |d| d.0),
+            max_linear_speed: max_linear.map_or(1e16, |m| m.0),
+            max_angular_speed: max_angular.map_or(100.0, |m| m.0),
+            sleep_threshold: sleep.map_or(default_sleep_threshold, |s| s.0),
+            locked_axes: locked.copied().unwrap_or_default().bits(),
+            ccd,
+            // Scaled gravity is applied as an acceleration in `write_forces`.
+            gravity: gravity.is_none(),
+        };
+        match scene.set_properties(body, &p) {
+            // PhysX does not wake sleeping bodies when, for example, gravity is
+            // re-enabled; a changed property should take effect.
+            Ok(()) if scene.body_kind(body) == Some(RigidBody::Dynamic) => {
+                if let Err(e) = scene.wake_up(body) {
+                    error(body, format!("cannot wake the body: {e}"));
+                }
+            }
+            Ok(()) => {}
+            Err(e) => error(body, format!("invalid motion properties {p:?}: {e}")),
+        }
+    }
 }
 
 // --- WriteBackend ----------------------------------------------------------------
@@ -499,6 +638,106 @@ pub(crate) fn write_user_changes(
     }
 }
 
+/// Applies scaled gravity, constant forces, body commands and kinematic velocities.
+pub(crate) fn write_forces(
+    mut backend: ResMut<PhysicsBackend>,
+    mut queue: ResMut<BodyCommands>,
+    gravity: Res<Gravity>,
+    time: Res<Time>,
+    scaled: Query<(Entity, &GravityScale)>,
+    constant: Query<
+        (
+            Entity,
+            Option<Ref<ConstantForce>>,
+            Option<Ref<ConstantTorque>>,
+        ),
+        Or<(With<ConstantForce>, With<ConstantTorque>)>,
+    >,
+    kinematic: Query<(&LinearVelocity, &AngularVelocity)>,
+    tree: TransformTree,
+    mut targets: Local<Vec<(Entity, Isometry3d)>>,
+) {
+    let scene = &mut backend.scene;
+    let is_dynamic =
+        |scene: &crate::backend::Scene, e| scene.body_kind(e) == Some(RigidBody::Dynamic);
+
+    for (entity, scale) in &scaled {
+        if scale.0 != 0.0 && is_dynamic(scene, entity) {
+            // Like gravity itself, this does not wake a sleeping body.
+            let acceleration = gravity.0 * scale.0;
+            if let Err(e) = scene.add_force(
+                entity,
+                acceleration,
+                Vec3::ZERO,
+                ForceMode::Acceleration,
+                false,
+            ) {
+                warn!("{entity}: ignoring gravity scale {}: {e}", scale.0);
+            }
+        }
+    }
+
+    for (entity, force, torque) in &constant {
+        if !is_dynamic(scene, entity) {
+            continue;
+        }
+        let wake = force.as_ref().is_some_and(|f| f.is_changed())
+            || torque.as_ref().is_some_and(|t| t.is_changed());
+        let force = force.map_or(Vec3::ZERO, |f| f.0);
+        let torque = torque.map_or(Vec3::ZERO, |t| t.0);
+        if (force != Vec3::ZERO || torque != Vec3::ZERO)
+            && let Err(e) = scene.add_force(entity, force, torque, ForceMode::Force, wake)
+        {
+            warn!("{entity}: ignoring constant force {force} / torque {torque}: {e}");
+        }
+    }
+
+    for (entity, command) in queue.0.drain(..) {
+        let result = match command {
+            BodyCommand::Impulse(j) => {
+                scene.add_force(entity, j, Vec3::ZERO, ForceMode::Impulse, true)
+            }
+            BodyCommand::AngularImpulse(j) => {
+                scene.add_force(entity, Vec3::ZERO, j, ForceMode::Impulse, true)
+            }
+            BodyCommand::WakeUp => scene.wake_up(entity),
+            BodyCommand::PutToSleep => scene.put_to_sleep(entity),
+        };
+        if let Err(e) = result {
+            warn!("{entity}: {command:?} needs a dynamic body: {e}");
+        }
+    }
+
+    // Kinematic bodies with a velocity move by it from their current transform, which
+    // may have just been set by the user.
+    let dt = time.delta_secs();
+    targets.clear();
+    for &entity in scene.kinematic_bodies() {
+        let Ok((linear, angular)) = kinematic.get(entity) else {
+            continue;
+        };
+        if linear.0 == Vec3::ZERO && angular.0 == Vec3::ZERO {
+            continue;
+        }
+        if let Some(world) = world_transform(entity, &tree) {
+            let current = pose(&world);
+            targets.push((
+                entity,
+                Isometry3d {
+                    rotation: (Quat::from_scaled_axis(angular.0 * dt) * current.rotation)
+                        .normalize(),
+                    translation: current.translation + Vec3A::from(linear.0 * dt),
+                },
+            ));
+        }
+    }
+    for (entity, target) in targets.drain(..) {
+        if let Err(e) = scene.set_pose(entity, target) {
+            warn!("{entity}: ignoring kinematic velocity: {e}");
+        }
+    }
+}
+
 // --- ReadBackend -----------------------------------------------------------------
 
 type BodyState<'a> = (
@@ -508,14 +747,20 @@ type BodyState<'a> = (
     &'a mut AngularVelocity,
 );
 
-/// Writes the state of the bodies that moved during the last step.
+/// Writes the state of the bodies that moved during the last step, and their sleep
+/// state changes.
+///
+/// This must be the last system that writes body components in `ReadBackend`: its
+/// change tick separates physics writes from user writes.
 pub(crate) fn read_active_bodies(
+    mut commands: Commands,
     mut backend: ResMut<PhysicsBackend>,
     mut last_readback: ResMut<LastReadback>,
     mut stats: ResMut<PhysicsStats>,
     ticks: SystemChangeTick,
     mut queries: ParamSet<(TransformTree, Query<BodyState>)>,
     mut active: Local<Vec<(ActiveBody, Option<GlobalTransform>)>>,
+    mut sleep: Local<Vec<(Entity, bool)>>,
 ) {
     active.clear();
     {
@@ -555,6 +800,24 @@ pub(crate) fn read_active_bodies(
         if *kind == RigidBody::Dynamic {
             linear.set_if_neq(LinearVelocity(body.linear_velocity));
             angular.set_if_neq(AngularVelocity(body.angular_velocity));
+        }
+    }
+
+    sleep.clear();
+    sleep.extend_from_slice(backend.scene.sleep_events());
+    for (entity, asleep) in sleep.drain(..) {
+        let Ok(mut e) = commands.get_entity(entity) else {
+            continue;
+        };
+        if asleep {
+            e.try_insert(Sleeping);
+            // PhysX zeroes the velocities of sleeping bodies.
+            if let Ok((_, _, mut linear, mut angular)) = bodies.get_mut(entity) {
+                linear.set_if_neq(LinearVelocity(Vec3::ZERO));
+                angular.set_if_neq(AngularVelocity(Vec3::ZERO));
+            }
+        } else {
+            e.try_remove::<Sleeping>();
         }
     }
     last_readback.0 = ticks.this_run();

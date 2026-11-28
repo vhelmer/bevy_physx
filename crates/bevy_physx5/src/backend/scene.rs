@@ -5,7 +5,7 @@ use std::fmt;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
-use bevy::ecs::entity::{Entity, EntityHashMap};
+use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
 use bevy::math::{Isometry3d, Vec3};
 
 use super::convert;
@@ -21,7 +21,6 @@ pub struct SceneDesc {
     pub solver: Solver,
     pub broad_phase: BroadPhase,
     pub enhanced_determinism: bool,
-    pub ccd: bool,
     /// Simulation scratch memory in 16 KiB blocks.
     pub scratch_blocks: u32,
 }
@@ -44,6 +43,36 @@ pub struct ShapeDesc {
     pub local_pose: Isometry3d,
     pub material: PhysicsMaterial,
     pub density: f32,
+}
+
+/// Motion properties of a dynamic or kinematic body.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodyProperties {
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+    pub max_linear_speed: f32,
+    pub max_angular_speed: f32,
+    pub sleep_threshold: f32,
+    /// `BPX_LOCK_*` bits: linear X, Y, Z, then angular X, Y, Z.
+    pub locked_axes: u8,
+    pub ccd: bool,
+    pub gravity: bool,
+}
+
+/// Mass properties that replace the computed ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MassOverride {
+    pub mass: Option<f32>,
+    pub center: Option<Vec3>,
+    pub inertia: Option<Vec3>,
+}
+
+/// How [`Scene::add_force`] interprets its values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForceMode {
+    Force,
+    Impulse,
+    Acceleration,
 }
 
 /// A body that moved during the last step.
@@ -118,8 +147,11 @@ pub struct Scene {
     bodies: EntityHashMap<Body>,
     shapes: EntityHashMap<Shape>,
     materials: HashMap<MaterialKey, Material>,
+    kinematic: EntityHashSet,
     active_raw: Vec<sys::BpxActiveActor>,
     active: Vec<ActiveBody>,
+    sleep_raw: Vec<sys::BpxSleepEvent>,
+    sleep: Vec<(Entity, bool)>,
     // Declared last so it is dropped after `Drop::drop` released everything above.
     physics: Arc<Physics>,
 }
@@ -137,9 +169,6 @@ impl Scene {
         let mut flags = 0;
         if desc.enhanced_determinism {
             flags |= sys::BPX_SCENE_FLAG_ENHANCED_DETERMINISM;
-        }
-        if desc.ccd {
-            flags |= sys::BPX_SCENE_FLAG_ENABLE_CCD;
         }
         let raw_desc = sys::BpxSceneDesc {
             gravity: convert::vec3(desc.gravity),
@@ -168,8 +197,11 @@ impl Scene {
             bodies: EntityHashMap::default(),
             shapes: EntityHashMap::default(),
             materials: HashMap::new(),
+            kinematic: EntityHashSet::default(),
             active_raw: Vec::new(),
             active: Vec::new(),
+            sleep_raw: Vec::new(),
+            sleep: Vec::new(),
             physics,
         })
     }
@@ -244,7 +276,15 @@ impl Scene {
                 colliders: Vec::new(),
             },
         );
+        if kind == RigidBody::Kinematic {
+            self.kinematic.insert(entity);
+        }
         Ok(())
+    }
+
+    /// Entities of all kinematic bodies.
+    pub fn kinematic_bodies(&self) -> &EntityHashSet {
+        &self.kinematic
     }
 
     /// Releases the body of `entity` and its shapes. Returns the colliders that were
@@ -253,6 +293,7 @@ impl Scene {
         let Some(body) = self.bodies.remove(&entity) else {
             return Vec::new();
         };
+        self.kinematic.remove(&entity);
         for collider in &body.colliders {
             if let Some(shape) = self.shapes.remove(collider) {
                 self.release_material_use(shape.material);
@@ -285,6 +326,11 @@ impl Scene {
                 sys::bpx_actor_set_body_type(body.raw.as_ptr(), body_type(kind))
             })?;
             body.kind = kind;
+            if kind == RigidBody::Kinematic {
+                self.kinematic.insert(entity);
+            } else {
+                self.kinematic.remove(&entity);
+            }
             return Ok(Vec::new());
         }
         // SAFETY: `body.raw` is live; this is a read.
@@ -334,8 +380,13 @@ impl Scene {
         })
     }
 
-    /// Recomputes mass and inertia of a dynamic or kinematic body from its shapes.
-    pub fn update_mass(&mut self, entity: Entity) -> Result<(), BackendError> {
+    /// Recomputes mass and inertia of a dynamic or kinematic body from its shapes, then
+    /// applies the overrides.
+    pub fn update_mass(
+        &mut self,
+        entity: Entity,
+        overrides: &MassOverride,
+    ) -> Result<(), BackendError> {
         let body = self
             .bodies
             .get(&entity)
@@ -349,16 +400,130 @@ impl Scene {
             .filter_map(|c| self.shapes.get(c))
             .map(|s| (s.raw.as_ptr().cast_const(), s.density))
             .unzip();
+        let mut raw_override = sys::BpxMassOverride::default();
+        if let Some(mass) = overrides.mass {
+            raw_override.flags |= sys::BPX_MASS_OVERRIDE_MASS;
+            raw_override.mass = mass;
+        }
+        if let Some(center) = overrides.center {
+            raw_override.flags |= sys::BPX_MASS_OVERRIDE_CENTER;
+            raw_override.center = convert::vec3(center);
+        }
+        if let Some(inertia) = overrides.inertia {
+            raw_override.flags |= sys::BPX_MASS_OVERRIDE_INERTIA;
+            raw_override.inertia = convert::vec3(inertia);
+        }
         // SAFETY: `body.raw` is live; `shapes` and `densities` have `len()` elements
-        // each and point to shapes attached to this body.
+        // each and point to shapes attached to this body; `raw_override` is valid for
+        // the call.
         BackendError::check(unsafe {
             sys::bpx_actor_update_mass(
                 body.raw.as_ptr(),
                 shapes.as_ptr(),
                 densities.as_ptr(),
                 shapes.len() as u32,
+                &raw_override,
             )
         })
+    }
+
+    fn dynamic_raw(&self, entity: Entity) -> Result<NonNull<sys::BpxActor>, BackendError> {
+        match self.bodies.get(&entity) {
+            Some(body) if body.kind != RigidBody::Static => Ok(body.raw),
+            _ => Err(BackendError::InvalidArgument),
+        }
+    }
+
+    pub fn set_properties(
+        &mut self,
+        entity: Entity,
+        p: &BodyProperties,
+    ) -> Result<(), BackendError> {
+        let raw = self.dynamic_raw(entity)?;
+        let mut flags = 0;
+        if p.ccd {
+            flags |= sys::BPX_BODY_FLAG_CCD;
+        }
+        if !p.gravity {
+            flags |= sys::BPX_BODY_FLAG_DISABLE_GRAVITY;
+        }
+        let raw_properties = sys::BpxBodyProperties {
+            linear_damping: p.linear_damping,
+            angular_damping: p.angular_damping,
+            max_linear_velocity: p.max_linear_speed,
+            max_angular_velocity: p.max_angular_speed,
+            sleep_threshold: p.sleep_threshold,
+            lock_flags: u32::from(p.locked_axes),
+            flags,
+        };
+        // SAFETY: `raw` is a live dynamic actor of this exclusively borrowed scene.
+        BackendError::check(unsafe { sys::bpx_actor_set_properties(raw.as_ptr(), &raw_properties) })
+    }
+
+    /// Adds a world-space force and torque for the next step. With `wake` false, a
+    /// sleeping body ignores it.
+    pub fn add_force(
+        &mut self,
+        entity: Entity,
+        force: Vec3,
+        torque: Vec3,
+        mode: ForceMode,
+        wake: bool,
+    ) -> Result<(), BackendError> {
+        let raw = self.dynamic_raw(entity)?;
+        let mode = match mode {
+            ForceMode::Force => sys::BPX_FORCE_MODE_FORCE,
+            ForceMode::Impulse => sys::BPX_FORCE_MODE_IMPULSE,
+            ForceMode::Acceleration => sys::BPX_FORCE_MODE_ACCELERATION,
+        };
+        // SAFETY: `raw` is a live actor of this exclusively borrowed scene.
+        BackendError::check(unsafe {
+            sys::bpx_actor_add_force(
+                raw.as_ptr(),
+                convert::vec3(force),
+                convert::vec3(torque),
+                mode,
+                wake,
+            )
+        })
+    }
+
+    pub fn wake_up(&mut self, entity: Entity) -> Result<(), BackendError> {
+        let raw = self.dynamic_raw(entity)?;
+        // SAFETY: `raw` is a live actor of this exclusively borrowed scene.
+        BackendError::check(unsafe { sys::bpx_actor_wake_up(raw.as_ptr()) })
+    }
+
+    pub fn put_to_sleep(&mut self, entity: Entity) -> Result<(), BackendError> {
+        let raw = self.dynamic_raw(entity)?;
+        // SAFETY: `raw` is a live actor of this exclusively borrowed scene.
+        BackendError::check(unsafe { sys::bpx_actor_put_to_sleep(raw.as_ptr()) })
+    }
+
+    /// Sleep state changes of the last step: `(entity, asleep)`, in order.
+    pub fn sleep_events(&mut self) -> &[(Entity, bool)] {
+        loop {
+            let capacity = self.sleep_raw.len() as u32;
+            // SAFETY: `self.raw` is live; `sleep_raw` has `capacity` elements.
+            let total = unsafe {
+                sys::bpx_scene_sleep_events(
+                    self.raw.as_ptr(),
+                    self.sleep_raw.as_mut_ptr(),
+                    capacity,
+                )
+            };
+            if total <= capacity {
+                self.sleep.clear();
+                self.sleep.extend(
+                    self.sleep_raw[..total as usize]
+                        .iter()
+                        .filter_map(|e| Some((Entity::try_from_bits(e.user_data)?, e.asleep != 0))),
+                );
+                return &self.sleep;
+            }
+            self.sleep_raw
+                .resize(total as usize * 2, sys::BpxSleepEvent::default());
+        }
     }
 
     /// Mass of a dynamic or kinematic body.
@@ -579,7 +744,6 @@ mod tests {
                 solver: Solver::Pgs,
                 broad_phase: BroadPhase::Pabp,
                 enhanced_determinism: false,
-                ccd: false,
                 scratch_blocks: 0,
             },
         )
@@ -612,13 +776,13 @@ mod tests {
         scene.attach_shape(A, BODY, &sphere(1.0, 2.0)).unwrap();
         scene.attach_shape(B, BODY, &sphere(1.0, 1.0)).unwrap();
         assert_eq!(scene.materials.len(), 1);
-        scene.update_mass(BODY).unwrap();
+        scene.update_mass(BODY, &MassOverride::default()).unwrap();
         let unit_sphere = 4.0 / 3.0 * std::f32::consts::PI;
         assert!((scene.mass(BODY).unwrap() - 3.0 * unit_sphere).abs() < 1e-3);
 
         assert_eq!(scene.detach_shape(A), Some(BODY));
         assert_eq!(scene.detach_shape(A), None);
-        scene.update_mass(BODY).unwrap();
+        scene.update_mass(BODY, &MassOverride::default()).unwrap();
         assert!((scene.mass(BODY).unwrap() - unit_sphere).abs() < 1e-3);
 
         assert_eq!(scene.release_body(BODY), vec![B]);

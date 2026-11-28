@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 2u
+#define BPX_BRIDGE_ABI_VERSION 3u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -188,7 +188,6 @@ typedef struct BpxScene BpxScene;
 #define BPX_BROAD_PHASE_SAP 2u
 
 #define BPX_SCENE_FLAG_ENHANCED_DETERMINISM (1u << 0)
-#define BPX_SCENE_FLAG_ENABLE_CCD (1u << 1)
 
 typedef struct BpxSceneDesc {
     BpxVec3 gravity;
@@ -202,7 +201,8 @@ typedef struct BpxSceneDesc {
     uint32_t scratch_blocks;
 } BpxSceneDesc;
 
-/* Active-actor reporting is always enabled. */
+/* Active-actor reporting and sleep notifications are always enabled. CCD is enabled
+ * on the scene; bodies opt in with BPX_BODY_FLAG_CCD. */
 BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* desc, BpxScene** out_scene);
 
 /* Releases the scene. All actors created in it must have been released first. */
@@ -230,6 +230,18 @@ typedef struct BpxActiveActor {
  * greater than `capacity`, call again with a larger buffer. Valid until the next step.
  */
 uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out, uint32_t capacity);
+
+typedef struct BpxSleepEvent {
+    uint64_t user_data;
+    uint32_t asleep; /* 1: fell asleep, 0: woke up */
+} BpxSleepEvent;
+
+/*
+ * Copies the sleep state changes of the last step, in the order PhysX reported them,
+ * with the same buffer contract as bpx_scene_active_actors. Changes requested through
+ * bpx_actor_wake_up / bpx_actor_put_to_sleep are reported by the following step.
+ */
+uint32_t bpx_scene_sleep_events(BpxScene* scene, BpxSleepEvent* out, uint32_t capacity);
 
 /* ------------------------------------------------------------------------- */
 /* Rigid actors and shapes                                                   */
@@ -274,15 +286,70 @@ BpxStatus bpx_actor_set_velocities(BpxActor* actor, BpxVec3 linear, BpxVec3 angu
 /* Dynamic and kinematic bodies only. */
 BpxStatus bpx_actor_get_velocities(const BpxActor* actor, BpxVec3* out_linear, BpxVec3* out_angular);
 
+#define BPX_MASS_OVERRIDE_MASS (1u << 0)
+#define BPX_MASS_OVERRIDE_CENTER (1u << 1)
+#define BPX_MASS_OVERRIDE_INERTIA (1u << 2)
+
+/* Values that replace the computed mass properties, selected by `flags`. */
+typedef struct BpxMassOverride {
+    uint32_t flags; /* BPX_MASS_OVERRIDE_* */
+    /* > 0. The computed inertia is scaled by mass / computed mass. */
+    float mass;
+    /* Center of mass in the actor frame. Inertia is not shifted. */
+    BpxVec3 center;
+    /* Principal moments (> 0) along the actor's axes. */
+    BpxVec3 inertia;
+} BpxMassOverride;
+
 /*
- * Recomputes mass, center of mass and inertia from the actor's simulation shapes.
- * `shapes[i]` has density `densities[i]` (> 0); shapes not listed use density 1. A
- * body without simulation shapes gets mass 1 and unit inertia. Dynamic and kinematic
- * bodies only.
+ * Recomputes mass, center of mass and inertia from the actor's simulation shapes,
+ * then applies `mass_override` if not null. `shapes[i]` has density `densities[i]`
+ * (> 0); shapes not listed use density 1. A body without simulation shapes gets mass 1
+ * and unit inertia before the override. Dynamic and kinematic bodies only.
  */
 BpxStatus bpx_actor_update_mass(BpxActor* actor, const BpxShape* const* shapes, const float* densities,
-                                uint32_t count);
+                                uint32_t count, const BpxMassOverride* mass_override);
 BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass);
+
+/* Values equal to PxRigidDynamicLockFlag. */
+#define BPX_LOCK_LINEAR_X (1u << 0)
+#define BPX_LOCK_LINEAR_Y (1u << 1)
+#define BPX_LOCK_LINEAR_Z (1u << 2)
+#define BPX_LOCK_ANGULAR_X (1u << 3)
+#define BPX_LOCK_ANGULAR_Y (1u << 4)
+#define BPX_LOCK_ANGULAR_Z (1u << 5)
+
+/* Swept continuous collision detection. Ignored for kinematic bodies. */
+#define BPX_BODY_FLAG_CCD (1u << 0)
+#define BPX_BODY_FLAG_DISABLE_GRAVITY (1u << 1)
+
+typedef struct BpxBodyProperties {
+    float linear_damping;       /* >= 0 */
+    float angular_damping;      /* >= 0 */
+    float max_linear_velocity;  /* [0, 1e16] */
+    float max_angular_velocity; /* [0, 1e16] */
+    /* Mass-normalized kinetic energy below which the body may sleep; >= 0. */
+    float sleep_threshold;
+    uint32_t lock_flags; /* BPX_LOCK_* */
+    uint32_t flags;      /* BPX_BODY_FLAG_* */
+} BpxBodyProperties;
+
+/* Dynamic and kinematic bodies only. All values are validated before any is applied. */
+BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProperties* properties);
+
+#define BPX_FORCE_MODE_FORCE 0u
+#define BPX_FORCE_MODE_IMPULSE 1u
+#define BPX_FORCE_MODE_VELOCITY_CHANGE 2u
+#define BPX_FORCE_MODE_ACCELERATION 3u
+
+/* Adds a world-space force and torque at the center of mass, applied in the next step.
+ * Dynamic (non-kinematic) bodies only. With `wake` false, a sleeping body ignores it. */
+BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3 torque, uint32_t mode, bool wake);
+
+/* Dynamic (non-kinematic) bodies only. */
+BpxStatus bpx_actor_wake_up(BpxActor* actor);
+BpxStatus bpx_actor_put_to_sleep(BpxActor* actor);
+BpxStatus bpx_actor_is_sleeping(const BpxActor* actor, bool* out_sleeping);
 
 #define BPX_GEOMETRY_SPHERE 0u  /* params[0] = radius */
 #define BPX_GEOMETRY_BOX 1u     /* params[0..3] = half extents */

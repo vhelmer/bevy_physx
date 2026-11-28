@@ -137,7 +137,7 @@ fn bridge_end_to_end() {
         );
         let shapes = [shape.cast_const()];
         assert_ok(
-            bpx_actor_update_mass(ball, shapes.as_ptr(), [1000.0].as_ptr(), 1),
+            bpx_actor_update_mass(ball, shapes.as_ptr(), [1000.0].as_ptr(), 1, ptr::null()),
             "ball mass",
         );
     }
@@ -273,13 +273,91 @@ fn bridge_end_to_end() {
         bpx_actor_detach_shape(ball, shape);
         bpx_physics_object_counts(physics, &mut counts);
         assert_eq!(counts.shapes, baseline.shapes);
-        assert_ok(
-            bpx_actor_update_mass(ball, ptr::null(), ptr::null(), 0),
-            "mass",
-        );
+        let status = bpx_actor_update_mass(ball, ptr::null(), ptr::null(), 0, ptr::null());
+        assert_ok(status, "mass");
         assert_ok(bpx_actor_get_mass(ball, &mut mass), "mass");
     }
     assert_eq!(mass, 1.0);
+
+    // Mass overrides replace the computed values.
+    let heavy = BpxMassOverride {
+        flags: BPX_MASS_OVERRIDE_MASS,
+        mass: 4.0,
+        ..Default::default()
+    };
+    // SAFETY: `ball` is live; `heavy` and `invalid` are valid pointers for the calls.
+    unsafe {
+        let status = bpx_actor_update_mass(ball, ptr::null(), ptr::null(), 0, &heavy);
+        assert_ok(status, "override");
+        assert_ok(bpx_actor_get_mass(ball, &mut mass), "mass");
+        let invalid = BpxMassOverride {
+            mass: -1.0,
+            ..heavy
+        };
+        let status = bpx_actor_update_mass(ball, ptr::null(), ptr::null(), 0, &invalid);
+        assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
+    }
+    assert_eq!(mass, 4.0);
+
+    // Without gravity, an impulse of 8 changes the velocity of a mass of 4 by 2.
+    let properties = BpxBodyProperties {
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        max_linear_velocity: 1e16,
+        max_angular_velocity: 100.0,
+        sleep_threshold: 0.0,
+        lock_flags: BPX_LOCK_LINEAR_Y,
+        flags: BPX_BODY_FLAG_DISABLE_GRAVITY | BPX_BODY_FLAG_CCD,
+    };
+    let impulse = BpxVec3 {
+        x: 8.0,
+        y: 8.0,
+        z: 0.0,
+    };
+    // SAFETY: `ball` is live and the scene is idle between calls.
+    unsafe {
+        assert_ok(bpx_actor_set_properties(ball, &properties), "properties");
+        let invalid = BpxBodyProperties {
+            linear_damping: -1.0,
+            ..properties
+        };
+        let status = bpx_actor_set_properties(ball, &invalid);
+        assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
+        assert_ok(
+            bpx_actor_set_velocities(ball, zero, zero, true),
+            "velocities",
+        );
+        let status = bpx_actor_add_force(ball, impulse, zero, BPX_FORCE_MODE_IMPULSE, true);
+        assert_ok(status, "impulse");
+        assert_ok(bpx_scene_step(scene, dt), "impulse step");
+        let status = bpx_actor_get_velocities(ball, &mut velocity, &mut angular);
+        assert_ok(status, "velocity");
+    }
+    // Y is locked, so only the X part acts.
+    assert!((velocity.x - 2.0).abs() < 1e-4, "{velocity:?}");
+    assert_eq!(velocity.y, 0.0);
+
+    // Sleep requests are reported by the next step.
+    let mut sleeping = false;
+    let mut events = [BpxSleepEvent::default(); 4];
+    // SAFETY: `ball` is live; buffers have the stated capacity.
+    unsafe {
+        assert_ok(bpx_actor_put_to_sleep(ball), "sleep");
+        assert_ok(bpx_actor_is_sleeping(ball, &mut sleeping), "is sleeping");
+        assert!(sleeping);
+        assert_ok(bpx_scene_step(scene, dt), "sleep step");
+        let n = bpx_scene_sleep_events(scene, events.as_mut_ptr(), 4);
+        assert_eq!(n, 1);
+        assert_eq!((events[0].user_data, events[0].asleep), (42, 1));
+
+        assert_ok(bpx_actor_wake_up(ball), "wake");
+        assert_ok(bpx_scene_step(scene, dt), "wake step");
+        let n = bpx_scene_sleep_events(scene, events.as_mut_ptr(), 4);
+        assert_eq!(n, 1);
+        assert_eq!((events[0].user_data, events[0].asleep), (42, 0));
+        assert_ok(bpx_scene_step(scene, dt), "quiet step");
+        assert_eq!(bpx_scene_sleep_events(scene, ptr::null_mut(), 0), 0);
+    }
 
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");

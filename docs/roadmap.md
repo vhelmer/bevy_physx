@@ -33,11 +33,12 @@ is in [architecture.md](architecture.md).
 - **Exit:** examples run on Bevy 0.20, integration tests cover spawn, despawn, type
   change and parenting, and the leak test is green. A benchmark shows sync cost scaling
   with active bodies.
-- **Status (2026-11-28):** increment 1a is done: bodies, the primitive colliders
-  (sphere, cuboid, capsule, half-space), materials, density-based mass, velocities,
-  scale, hierarchy and the lifecycle from ADR 0005, with read-back of active actors.
-  Still open: 1b (mass overrides, damping, locked axes, gravity scale, forces and
-  impulses, CCD, sleep) and 1c (debug render, diagnostics, examples, benchmark).
+- **Status (2026-11-28):** increments 1a and 1b are done. 1a: bodies, the primitive
+  colliders (sphere, cuboid, capsule, half-space), materials, density-based mass,
+  velocities, scale, hierarchy and the lifecycle from ADR 0005, with read-back of
+  active actors. 1b: mass overrides, damping, speed limits, locked axes, gravity
+  scale, constant forces, impulses, CCD, sleep, and kinematic velocities. Still open:
+  1c (debug render, diagnostics, examples, benchmark).
 
 ## Phase 2: Interaction
 

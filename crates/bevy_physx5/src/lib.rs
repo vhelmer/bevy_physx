@@ -36,6 +36,7 @@ use bevy::prelude::*;
 mod backend;
 mod body;
 mod collider;
+mod dynamics;
 mod material;
 mod schedule;
 mod sync;
@@ -43,15 +44,22 @@ mod sync;
 pub use backend::{BroadPhase, Solver};
 pub use body::{AngularVelocity, LinearVelocity, RigidBody};
 pub use collider::{Collider, ColliderDensity, ColliderOf, PhysicsError};
+pub use dynamics::{
+    AngularDamping, AngularInertia, Ccd, CenterOfMass, ConstantForce, ConstantTorque, GravityScale,
+    LinearDamping, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed, PhysicsEntityCommands,
+    SleepThreshold, Sleeping,
+};
 pub use material::{CombineMode, DefaultMaterial, PhysicsMaterial};
 pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
 
 /// Commonly used types.
 pub mod prelude {
     pub use crate::{
-        AngularVelocity, BroadPhase, Collider, ColliderDensity, ColliderOf, CombineMode,
-        DefaultMaterial, Gravity, LinearVelocity, PhysicsError, PhysicsMaterial, PhysicsPlugin,
-        PhysicsSchedule, PhysicsStats, PhysicsSystems, RigidBody, Solver,
+        AngularDamping, AngularInertia, AngularVelocity, BroadPhase, Ccd, CenterOfMass, Collider,
+        ColliderDensity, ColliderOf, CombineMode, ConstantForce, ConstantTorque, DefaultMaterial,
+        Gravity, GravityScale, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
+        MaxLinearSpeed, PhysicsEntityCommands, PhysicsError, PhysicsMaterial, PhysicsPlugin,
+        PhysicsSchedule, PhysicsStats, PhysicsSystems, RigidBody, SleepThreshold, Sleeping, Solver,
     };
 }
 
@@ -133,7 +141,6 @@ impl Plugin for PhysicsPlugin {
                 solver: self.solver,
                 broad_phase: self.broad_phase,
                 enhanced_determinism: self.enhanced_determinism,
-                ccd: false,
                 scratch_blocks: self.scratch_blocks,
             },
         );
@@ -156,12 +163,31 @@ impl Plugin for PhysicsPlugin {
             .register_type::<ColliderOf>()
             .register_type::<PhysicsMaterial>()
             .register_type::<PhysicsError>()
+            .register_type::<Mass>()
+            .register_type::<CenterOfMass>()
+            .register_type::<AngularInertia>()
+            .register_type::<LinearDamping>()
+            .register_type::<AngularDamping>()
+            .register_type::<MaxLinearSpeed>()
+            .register_type::<MaxAngularSpeed>()
+            .register_type::<LockedAxes>()
+            .register_type::<Ccd>()
+            .register_type::<GravityScale>()
+            .register_type::<SleepThreshold>()
+            .register_type::<ConstantForce>()
+            .register_type::<ConstantTorque>()
+            .register_type::<Sleeping>()
             .insert_resource(gravity)
             .init_resource::<DefaultMaterial>()
             .init_resource::<PhysicsStats>()
             .init_resource::<sync::PendingChanges>()
             .init_resource::<sync::LastReadback>()
-            .insert_resource(PhysicsBackend { scene })
+            .init_resource::<dynamics::BodyCommands>()
+            .insert_resource(PhysicsBackend {
+                scene,
+                // PhysX's default for PxRigidDynamic::setSleepThreshold.
+                default_sleep_threshold: 5e-5 * self.speed_scale * self.speed_scale,
+            })
             .add_observer(sync::on_parent_inserted)
             .add_observer(sync::on_parent_discarded);
 
@@ -170,8 +196,12 @@ impl Plugin for PhysicsPlugin {
         app.add_systems(
             PhysicsSchedule,
             (
-                sync::apply_pending_changes.in_set(PhysicsSystems::Prepare),
-                (sync_gravity, sync::write_user_changes).in_set(PhysicsSystems::WriteBackend),
+                (sync::apply_pending_changes, sync::apply_body_properties)
+                    .chain()
+                    .in_set(PhysicsSystems::Prepare),
+                (sync_gravity, sync::write_user_changes, sync::write_forces)
+                    .chain()
+                    .in_set(PhysicsSystems::WriteBackend),
                 step_simulation.in_set(PhysicsSystems::Step),
                 sync::read_active_bodies.in_set(PhysicsSystems::ReadBackend),
                 report_physx_errors.in_set(PhysicsSystems::Events),
@@ -212,6 +242,7 @@ pub struct PhysicsStats {
 #[derive(Resource, Debug)]
 pub(crate) struct PhysicsBackend {
     pub(crate) scene: backend::Scene,
+    pub(crate) default_sleep_threshold: f32,
 }
 
 fn sync_gravity(gravity: Res<Gravity>, mut backend: ResMut<PhysicsBackend>) {
