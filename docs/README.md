@@ -1,0 +1,13 @@
+# Project documentation
+
+| Document | Purpose |
+|---|---|
+| [analysis.md](analysis.md) | Audit of the inherited 0.9.0 code: what to keep and what is broken (historical snapshot) |
+| [research.md](research.md) | Ecosystem versions, PhysX and binding landscape, Bevy and FFI practices (dated) |
+| [architecture.md](architecture.md) | Target architecture: layers, ECS model, lifecycle, schedule, GPU |
+| [roadmap.md](roadmap.md) | Phases, exit criteria and open decisions |
+| [licensing.md](licensing.md) | Upstream attribution and third-party license obligations |
+| [adr/](adr/) | Architecture decision records: one decision per file, never rewritten (supersede with a new ADR instead) |
+
+To add an ADR, copy the format of an existing one and number it sequentially. Include
+`Status`, `Date`, `Context`, `Decision` and `Consequences`.

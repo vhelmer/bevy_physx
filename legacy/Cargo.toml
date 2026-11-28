@@ -8,7 +8,7 @@ homepage = "https://github.com/rlidwka/bevy_mod_physx"
 repository = "https://github.com/rlidwka/bevy_mod_physx"
 readme = "README.md"
 keywords = ["bevy", "physx", "gamedev", "physics"]
-license = "MIT"
+license = "MIT OR Apache-2.0"
 categories = ["game-development", "simulation"]
 edition = "2024"
 

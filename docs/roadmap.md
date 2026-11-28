@@ -1,0 +1,107 @@
+# Roadmap
+
+Phases run in order. Each phase ends with a tagged pre-release once its exit criteria
+hold. Scope inside a phase can move, but the exit criteria cannot. The target design
+is in [architecture.md](architecture.md).
+
+## Phase 0: Foundations
+
+- Convert the repository to a Cargo workspace: `crates/bevy_physx5`,
+  `crates/bevy_physx5_sys`, plus examples and benches.
+- `bevy_physx5_sys`: the newest SDK release vendored and pinned (ADR 0004), a CMake
+  build with static libraries on Linux and Windows, a prebuilt-SDK override, and a
+  minimal bridge (foundation, physics, scene, error callback, allocator, dispatcher).
+- CI: fmt, clippy (`-D warnings`), tests and docs on Linux and Windows, plus an
+  ASan/LSan job on Linux. Update the action versions and add a cache.
+- Add the test harness: a headless `App` stepped manually, with helpers for "spawn,
+  step N times, assert".
+- **Exit:** an empty scene steps headlessly in CI on both tier-1 platforms with no
+  leaks reported.
+- **Status (2026-11-28):** implemented. Locally on Linux, the tests pass in the debug
+  and release configurations, under ASan/LSan, and on the MSRV. The Windows CI job has
+  not run yet, so the exit criterion is met once the first CI run on GitHub is green.
+
+## Phase 1: Core rigid bodies (MVP)
+
+- Port to Bevy 0.20, with the ECS data model and lifecycle from ADR 0002.
+- Bodies (dynamic, kinematic, static), primitive colliders, materials, mass, the
+  velocity components, forces and impulses, damping, locked axes, sleep, and scale
+  support.
+- The fixed-timestep pipeline from ADR 0003 with active-actor read-back.
+- Gizmo debug render, and basic diagnostics.
+- Port the examples (getting started, cube stacks, kinematic, mass, damping,
+  restitution, fixed timestep).
+- **Exit:** examples run on Bevy 0.20, integration tests cover spawn, despawn, type
+  change and parenting, and the leak test is green. A benchmark shows sync cost scaling
+  with active bodies.
+
+## Phase 2: Interaction
+
+- Contact and trigger events (`Message`s and observers), collision layers, the C++
+  filter shader, and contact points on request.
+- `SpatialQuery`: raycast, shape cast, overlap and batched queries.
+- Mesh colliders (convex, triangle, height field) with async cooking and the
+  `ColliderMesh` asset.
+- CCD (sweep and speculative).
+- **Exit:** a safe event and query API with no raw pointers in examples. The ported
+  `detect_contacts` and `raycast` examples work, and the tests cover filtering.
+
+## Phase 3: Constraints and articulated bodies
+
+- Joints: fixed, revolute, prismatic, spherical, distance and D6, with limits, drives
+  and breakage events.
+- Reduced-coordinate articulations through relationships, with incremental link
+  addition, drives, joint state and correct release (fixes the inherited leak).
+- **Exit:** the articulation examples are ported, and joint and articulation
+  lifecycle tests pass with no leaks.
+
+## Phase 4: GPU acceleration
+
+- The `gpu` feature builds PhysX GPU code from source with CUDA. `GpuMode` controls
+  use at runtime, with fallback to CPU.
+- GPU dynamics and the GPU broad phase. Direct GPU API bulk read-back for large scenes.
+- A benchmark suite comparing CPU and GPU at 10k–100k bodies.
+- **Exit:** the GPU path passes the same integration tests as the CPU path on a CUDA
+  machine. The benchmarks are published.
+
+## Phase 5: Gameplay features and 1.0 hardening
+
+- Character controller (PxController), and the Vehicle2 SDK.
+- Overlapped simulation (async step) and a dispatcher on Bevy's task pool, if the
+  measurements justify them.
+- Contact modification and custom pair filtering hooks.
+- OmniPVD support, serialization of cooked meshes, a migration guide from
+  `bevy_mod_physx` 0.9, and an API review.
+- **Exit:** a 1.0 release candidate with documented public items and semver checks
+  (`cargo-semver-checks`).
+
+## Later and research
+
+GPU particles (PBD) and deformables, SDF colliders, CUDA–wgpu interop, multiple
+scenes, scene query and simulation separation for networking or rollback.
+
+## Ongoing policy
+
+- Track the latest Bevy release. Each Bevy minor version gets a crate minor version.
+- Upgrade PhysX at least once per Bevy cycle, as a separate pull request that changes
+  only the vendored SDK and the bridge.
+- Keep `CHANGELOG.md` up to date in every user-visible change.
+
+## Decisions (2026-11-28)
+
+1. **Crate name.** We publish as **`bevy_physx5`**, with the FFI crate named
+   **`bevy_physx5_sys`**. `bevy_mod_physx` belongs to the upstream author, and
+   `bevy_physx` is reserved on crates.io by the Bevy project. Both new names were free
+   on 2026-11-28. The rename (package, lib name, example imports, repository URLs)
+   happens in Phase 0 together with the workspace conversion.
+2. **License.** `MIT OR Apache-2.0`. See [licensing.md](licensing.md).
+3. **PhysX version.** PhysX has no LTS line. NVIDIA ships 5.x minor releases every few
+   weeks to months, with deprecations removed along the way (5.12 removed the separate
+   `PhysXCooking` library and several deprecated APIs). We have no users to keep
+   compatible yet, so we start on the **newest SDK release**: **5.13.0**, the
+   `physx/` tree at tag `ovphysx-0.8.0`. If it does not build standalone, fall back
+   to **5.9.1** (tag `110.3-omni-and-physx-5.9.1`), the newest standalone SDK tag.
+   After that, follow the upgrade policy above. *Outcome:* the CPU build works
+   standalone with plain CMake and no packman (ADR 0004), so 5.13.0 stays. The
+   GPU-from-source build is checked in Phase 4.
+4. **MSRV.** Follow Bevy's MSRV.

@@ -1,83 +1,45 @@
-<p align="left">
-  <a href="https://github.com/rlidwka/bevy_mod_physx/blob/master/examples/articulation.rs" title="see collision example">
-    <img src="https://user-images.githubusercontent.com/999113/253824185-ade6f3c1-0ce7-4e95-833a-daa619acbcb6.png" width="48%">
-  </a>
-  &nbsp;
-  <a href="https://github.com/rlidwka/bevy_mod_physx/blob/master/examples/cube_stacks.rs" title="see articulation example">
-    <img src="https://user-images.githubusercontent.com/999113/253824183-11d21bb3-700d-4a0b-aab4-60b48af49c23.png" width="48%">
-  </a>
-</p>
+# bevy_physx5
 
-### Bevy plugin for PhysX 5
+[NVIDIA PhysX 5](https://github.com/NVIDIA-Omniverse/PhysX) physics for the
+[Bevy](https://bevy.org) game engine. The goal is a production-grade alternative to
+Avian and Rapier that uses PhysX fully, including GPU-accelerated simulation.
 
-[PhysX](https://github.com/NVIDIA-Omniverse/PhysX) is an open-source Physics SDK written in C++ and developed by Nvidia. \
-This crate is a bridge between Bevy ECS and Rust [bindings](https://github.com/EmbarkStudios/physx-rs) made by Embark Studios.
+> [!WARNING]
+> **Early development.** Phase 0 of the [roadmap](docs/roadmap.md) is complete: the
+> PhysX 5.13 SDK is vendored and built from source, a C++ bridge exposes it to Rust,
+> and the plugin steps a PhysX scene on Bevy 0.20's fixed timestep. Rigid bodies and
+> colliders are the next phase. The API will change.
 
-[<img alt="github" src="https://img.shields.io/badge/github-8da0cb?style=for-the-badge&labelColor=555555&logo=github" height="20">](https://github.com/rlidwka/bevy_mod_physx)
-[<img alt="docs.rs" src="https://img.shields.io/badge/docs-8da0cb?style=for-the-badge&labelColor=555555&logo=docs.rs" height="20">](https://docs.rs/bevy_mod_physx)
-[<img alt="crates.io" src="https://img.shields.io/crates/v/bevy_mod_physx.svg?style=for-the-badge&color=fc8d62&logo=rust" height="20">](https://crates.io/crates/bevy_mod_physx)
+## Repository layout
 
-### Getting started
+| Path | Contents |
+|---|---|
+| [`crates/bevy_physx5`](crates/bevy_physx5) | The Bevy plugin |
+| [`crates/bevy_physx5_sys`](crates/bevy_physx5_sys) | Vendored PhysX SDK, C++ bridge, FFI declarations |
+| [`docs/`](docs/README.md) | Architecture, roadmap, decision records, research |
+| [`legacy/`](legacy/README.md) | The inherited `bevy_mod_physx` 0.9.0, kept as a porting reference |
 
-Here is a snippet, which creates a ball bouncing on a fixed ground.
+## Building
 
-```rust
-// this is similar to basic simulation example in rapier3d
-use bevy::prelude::*;
-use bevy_mod_physx::prelude::*;
-use bevy_mod_physx::prelude::{Material, Shape}; // bevy prelude conflicts
+Requirements: Rust (MSRV follows Bevy, currently 1.97.1), CMake ≥ 3.21, a C++17
+compiler (GCC or Clang on Linux, MSVC on Windows), and optionally Ninja. The first build
+compiles PhysX and takes a minute or two. Later builds reuse it.
 
-fn main() {
-    App::new()
-        .add_plugins(DefaultPlugins)
-        .add_plugins(PhysicsPlugins.set(
-            PhysicsCore::new().with_pvd()
-        ))
-        .add_systems(Startup, setup_graphics)
-        .add_systems(Startup, setup_physics)
-        .insert_resource(DebugRenderSettings::enable())
-        .run();
-}
-
-fn setup_graphics(mut commands: Commands) {
-    // Add a camera so we can see the debug-render.
-    commands.spawn(Camera3dBundle {
-        transform: Transform::from_xyz(-3.0, 3.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
-        ..Default::default()
-    });
-}
-
-fn setup_physics(
-    mut commands: Commands,
-    mut physics: ResMut<Physics>,
-    mut geometries: ResMut<Assets<Geometry>>,
-    mut materials: ResMut<Assets<Material>>,
-) {
-    // Create the ground.
-    commands.spawn((
-        RigidBody::Static,
-        Shape {
-            geometry: geometries.add(Plane3d::default()),
-            material: materials.add(Material::new(&mut physics, 0.5, 0.5, 0.6)),
-            ..default()
-        },
-        SpatialBundle::from_transform(Transform::from_xyz(0.0, -2.0, 0.0)),
-    ));
-
-    // Create the bouncing ball.
-    commands.spawn((
-        RigidBody::Dynamic,
-        Shape {
-            geometry: geometries.add(Sphere::new(0.5)),
-            material: materials.add(Material::new(&mut physics, 0.5, 0.5, 0.6)),
-            ..default()
-        },
-        SpatialBundle::from_transform(Transform::from_xyz(0.0, 4.0, 0.0)),
-    ));
-}
+```sh
+cargo test --workspace
 ```
 
-### Compatibility / Prior art
+Linux x86_64 and Windows x86_64 are the supported platforms. See
+[architecture](docs/architecture.md#platform-support).
+
+## History and credits
+
+This project is a fork of [rlidwka/bevy_mod_physx](https://github.com/rlidwka/bevy_mod_physx)
+by Alex Kocharin and contributors, which bridged Bevy and Embark Studios'
+[physx-rs](https://github.com/EmbarkStudios/physx-rs) bindings. physx-rs was archived in
+2026 at PhysX 5.1, so this fork owns its binding layer and is being re-architected. See
+[docs/analysis.md](docs/analysis.md) for the reasons. The releases of the original
+crate:
 
 |[]()           |[]()                                                                                                    |[]()          |[]()           |
 |---------------|--------------------------------------------------------------------------------------------------------|--------------|---------------|
@@ -98,4 +60,17 @@ fn setup_physics(
 |               | [bevy_physx](https://crates.io/crates/bevy_physx)                                                      |              | never existed |
 |               |                                                                                                        |              |               |
 
-*Note: you can find PhysX 4 version of this crate. It exists because PhysX 5 bindings don't have Vehicle API. It is not officially supported nor published to crates.io, and may get removed in the future.*
+*Note from the original project: you can find PhysX 4 version of this crate. It exists because PhysX 5 bindings don't have Vehicle API. It is not officially supported nor published to crates.io, and may get removed in the future.*
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option. The code inherited from [rlidwka/bevy_mod_physx](https://github.com/rlidwka/bevy_mod_physx) was released under the MIT license by its original authors; see [docs/licensing.md](docs/licensing.md).
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+
+NVIDIA PhysX is a separate product licensed by NVIDIA under its own terms.
