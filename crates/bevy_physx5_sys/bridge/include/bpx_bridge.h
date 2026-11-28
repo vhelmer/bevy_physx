@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 3u
+#define BPX_BRIDGE_ABI_VERSION 4u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -242,6 +242,38 @@ typedef struct BpxSleepEvent {
  * bpx_actor_wake_up / bpx_actor_put_to_sleep are reported by the following step.
  */
 uint32_t bpx_scene_sleep_events(BpxScene* scene, BpxSleepEvent* out, uint32_t capacity);
+
+/* What the debug visualization draws. */
+#define BPX_DEBUG_COLLISION_SHAPES (1u << 0)
+#define BPX_DEBUG_COLLISION_AABBS (1u << 1)
+#define BPX_DEBUG_ACTOR_AXES (1u << 2)
+#define BPX_DEBUG_MASS_AXES (1u << 3)
+#define BPX_DEBUG_LINEAR_VELOCITY (1u << 4)
+#define BPX_DEBUG_ANGULAR_VELOCITY (1u << 5)
+#define BPX_DEBUG_CONTACT_POINTS (1u << 6)
+#define BPX_DEBUG_CONTACT_NORMALS (1u << 7)
+
+/*
+ * Enables debug visualization from the next step on. `scale` (finite, >= 0) sizes
+ * axes, normals and velocities; 0 turns visualization off, which costs nothing.
+ * Shapes are drawn only if they were created with BPX_SHAPE_FLAG_VISUALIZATION.
+ */
+BpxStatus bpx_scene_set_debug_visualization(BpxScene* scene, float scale, uint32_t flags);
+
+/* Colors are 0xAARRGGBB. */
+typedef struct BpxDebugLine {
+    BpxVec3 start;
+    uint32_t start_color;
+    BpxVec3 end;
+    uint32_t end_color;
+} BpxDebugLine;
+
+/*
+ * Returns the number of debug lines of the last step, with triangles counted as three
+ * edges each, and copies them all if `capacity` is large enough (otherwise nothing).
+ * Valid until the next step.
+ */
+uint32_t bpx_scene_debug_lines(BpxScene* scene, BpxDebugLine* out, uint32_t capacity);
 
 /* ------------------------------------------------------------------------- */
 /* Rigid actors and shapes                                                   */

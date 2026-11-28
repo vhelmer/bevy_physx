@@ -359,6 +359,37 @@ fn bridge_end_to_end() {
         assert_eq!(bpx_scene_sleep_events(scene, ptr::null_mut(), 0), 0);
     }
 
+    // Debug visualization draws the ball's sphere once enabled, and nothing otherwise.
+    // SAFETY: `scene` is live; the buffer has `lines.len()` elements.
+    unsafe {
+        assert_eq!(bpx_scene_debug_lines(scene, ptr::null_mut(), 0), 0);
+        let flags = BPX_DEBUG_COLLISION_SHAPES | BPX_DEBUG_ACTOR_AXES;
+        assert_ok(
+            bpx_scene_set_debug_visualization(scene, 1.0, flags),
+            "debug on",
+        );
+        let status = bpx_scene_set_debug_visualization(scene, -1.0, flags);
+        assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
+        assert_ok(bpx_scene_step(scene, dt), "debug step");
+        let n = bpx_scene_debug_lines(scene, ptr::null_mut(), 0);
+        assert!(n > 3, "{n} debug lines");
+        let mut lines = vec![BpxDebugLine::default(); n as usize];
+        assert_eq!(bpx_scene_debug_lines(scene, lines.as_mut_ptr(), n), n);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.start.x.is_finite() && l.end.y.is_finite())
+        );
+        assert!(lines.iter().any(|l| l.start_color != 0));
+
+        assert_ok(
+            bpx_scene_set_debug_visualization(scene, 0.0, flags),
+            "debug off",
+        );
+        assert_ok(bpx_scene_step(scene, dt), "quiet step");
+        assert_eq!(bpx_scene_debug_lines(scene, ptr::null_mut(), 0), 0);
+    }
+
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");
 

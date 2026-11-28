@@ -1,0 +1,49 @@
+[package]
+name = "bevy_physx5_examples"
+description = "Examples for bevy_physx5"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+autoexamples = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+bevy_physx5 = { path = "../crates/bevy_physx5", features = ["debug-render"] }
+bevy = { workspace = true, features = ["default"] }
+
+[lints]
+workspace = true
+
+[[example]]
+name = "getting_started"
+path = "getting_started.rs"
+
+[[example]]
+name = "cube_stacks"
+path = "cube_stacks.rs"
+
+[[example]]
+name = "kinematic"
+path = "kinematic.rs"
+
+[[example]]
+name = "mass"
+path = "mass.rs"
+
+[[example]]
+name = "damping"
+path = "damping.rs"
+
+[[example]]
+name = "restitution"
+path = "restitution.rs"
+
+[[example]]
+name = "fixed_timestep"
+path = "fixed_timestep.rs"

@@ -13,6 +13,9 @@ and the FFI crate `bevy_physx5_sys`.
 - `crates/bevy_physx5_sys`: the vendored PhysX SDK (`physx/`, never edit it by hand;
   use `scripts/vendor-physx.sh`), the C++ bridge (`bridge/`) and the committed bindings
   (`src/bindings.rs`, regenerated with `scripts/regen-bindings.sh`).
+- `examples/`: the runnable examples (`bevy_physx5_examples`, not published). They
+  enable Bevy's default features, so on Linux they need its system libraries; CI
+  builds and lints them in the lint job only.
 - `legacy/`: the inherited 0.9.0 crate, outside the workspace. It is a porting
   reference only. Do not build on it, and do not copy its patterns
   (`docs/analysis.md` lists its defects).
@@ -41,6 +44,9 @@ cargo clippy --workspace --all-targets -- -D warnings   # must pass (CI gate)
 cargo fmt --all --check                             # must pass (CI gate)
 cargo test --workspace                              # all tests
 cargo test -p bevy_physx5 --test <name>             # one integration test file
+cargo test -p bevy_physx5 --features debug-render   # include the debug render
+cargo run --example <name>                          # an example (see examples/)
+cargo bench -p bevy_physx5 --bench sync             # sync cost by active bodies
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 

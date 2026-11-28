@@ -32,11 +32,18 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
    with `apply_impulse`, `apply_angular_impulse`, `wake_up` and `put_to_sleep`
  - the `Sleeping` marker, maintained from PhysX sleep notifications
  - kinematic bodies move by their `LinearVelocity` and `AngularVelocity`
+ - `PhysicsDebugPlugin` (feature `debug-render`): draws PhysX's debug visualization
+   with gizmos, configured through the `PhysicsGizmos` gizmo group
+ - `PhysicsDiagnosticsPlugin`, and step and schedule times in `PhysicsStats`
+ - examples (`getting_started`, `cube_stacks`, `kinematic`, `mass`, `damping`,
+   `restitution`, `fixed_timestep`) and a synchronization benchmark
 
 ### Changed
 
  - updated Bevy to 0.20
  - license is now `MIT OR Apache-2.0` (the inherited code stays available under MIT)
+ - PhysX is built with precise floating-point math on Windows too, so Windows and
+   Linux simulate alike
 
 ### Removed
 

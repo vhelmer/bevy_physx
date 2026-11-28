@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use bevy::app::Plugins;
 use bevy::prelude::*;
 use bevy::time::{TimePlugin, TimeUpdateStrategy};
 use bevy::transform::TransformPlugin;
@@ -21,6 +22,11 @@ pub fn test_app() -> App {
 }
 
 pub fn test_app_with(plugin: PhysicsPlugin) -> App {
+    test_app_with_plugins(plugin, ())
+}
+
+/// A test app with `extra` plugins added after physics.
+pub fn test_app_with_plugins<M>(plugin: PhysicsPlugin, extra: impl Plugins<M>) -> App {
     let mut app = App::new();
     app.add_plugins((
         TaskPoolPlugin::default(),
@@ -28,6 +34,7 @@ pub fn test_app_with(plugin: PhysicsPlugin) -> App {
         TransformPlugin,
         plugin,
     ))
+    .add_plugins(extra)
     .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f64(
         FIXED_DT,
     )));

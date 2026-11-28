@@ -33,21 +33,24 @@ is in [architecture.md](architecture.md).
 - **Exit:** examples run on Bevy 0.20, integration tests cover spawn, despawn, type
   change and parenting, and the leak test is green. A benchmark shows sync cost scaling
   with active bodies.
-- **Status (2026-11-28):** increments 1a and 1b are done. 1a: bodies, the primitive
-  colliders (sphere, cuboid, capsule, half-space), materials, density-based mass,
-  velocities, scale, hierarchy and the lifecycle from ADR 0005, with read-back of
-  active actors. 1b: mass overrides, damping, speed limits, locked axes, gravity
-  scale, constant forces, impulses, CCD, sleep, and kinematic velocities. Still open:
-  1c (debug render, diagnostics, examples, benchmark).
+- **Status (2026-11-28): done.** 1a: bodies, the primitive colliders (sphere, cuboid,
+  capsule, half-space), materials, density-based mass, velocities, scale, hierarchy
+  and the lifecycle from ADR 0005, with read-back of active actors. 1b: mass
+  overrides, damping, speed limits, locked axes, gravity scale, constant forces,
+  impulses, swept CCD, sleep, and kinematic velocities. 1c: the gizmo debug render,
+  `PhysicsDiagnosticsPlugin`, the seven examples in `examples/`, and `benches/sync.rs`.
+  With 10,000 bodies, sync time grows from 0.07 ms to 0.82 ms per step as active
+  bodies grow from 100 to 10,000. Each sleeping body adds about 6 ns of change
+  detection.
 
 ## Phase 2: Interaction
 
-- Contact and trigger events (`Message`s and observers), collision layers, the C++
-  filter shader, and contact points on request.
+- Contact and trigger events (`Message`s and observers), collision layers in the C++
+  filter shader (which exists since Phase 1), and contact points on request.
 - `SpatialQuery`: raycast, shape cast, overlap and batched queries.
 - Mesh colliders (convex, triangle, height field) with async cooking and the
   `ColliderMesh` asset.
-- CCD (sweep and speculative).
+- Speculative CCD (swept CCD exists since Phase 1).
 - **Exit:** a safe event and query API with no raw pointers in examples. The ported
   `detect_contacts` and `raycast` examples work, and the tests cover filtering.
 

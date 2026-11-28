@@ -1,6 +1,7 @@
 //! The physics schedule and its system sets.
 
 use bevy::ecs::schedule::{InternedScheduleLabel, ScheduleLabel};
+use bevy::platform::time::Instant;
 use bevy::prelude::*;
 
 /// Schedule containing every physics system.
@@ -47,5 +48,9 @@ pub(crate) fn configure(app: &mut App, parent: InternedScheduleLabel) {
 
 /// Runs [`PhysicsSchedule`] once. Added to the parent schedule by the plugin.
 pub fn run_physics_schedule(world: &mut World) {
+    let start = Instant::now();
     world.run_schedule(PhysicsSchedule);
+    if let Some(mut stats) = world.get_resource_mut::<crate::PhysicsStats>() {
+        stats.schedule_time = start.elapsed();
+    }
 }

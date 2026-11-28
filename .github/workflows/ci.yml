@@ -27,9 +27,14 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y cmake ninja-build libclang-dev
+        # The examples render, so they need Bevy's Linux dependencies.
+        run: >-
+          sudo apt-get update && sudo apt-get install --no-install-recommends -y cmake ninja-build
+          libclang-dev libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets
+      - name: Clippy without optional features
+        run: cargo clippy -p bevy_physx5 --all-targets
       - name: Bindings are up to date
         run: |
           cargo install bindgen-cli --version 0.73.2 --locked
@@ -49,11 +54,14 @@ jobs:
       - name: Install build tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y cmake ninja-build
-      - run: scripts/ci-test.sh --workspace
+      # The examples are built and linted by the lint job.
+      - run: scripts/ci-test.sh --workspace --exclude bevy_physx5_examples
         shell: bash
-      - run: scripts/ci-test.sh --workspace --release
+      - run: scripts/ci-test.sh -p bevy_physx5 --features debug-render
         shell: bash
-      - run: cargo doc --workspace --no-deps
+      - run: scripts/ci-test.sh --workspace --exclude bevy_physx5_examples --release
+        shell: bash
+      - run: cargo doc -p bevy_physx5 -p bevy_physx5_sys --no-deps --all-features
 
   msrv:
     name: MSRV
@@ -69,7 +77,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y cmake ninja-build
-      - run: cargo check --workspace --all-targets
+      - run: cargo check --workspace --all-targets --exclude bevy_physx5_examples
 
   sanitizers:
     name: AddressSanitizer + LeakSanitizer
@@ -89,4 +97,5 @@ jobs:
           LSAN_OPTIONS: suppressions=${{ github.workspace }}/scripts/lsan.supp:print_suppressions=1
         run: |
           export ASAN_SYMBOLIZER_PATH="$(command -v llvm-symbolizer || ls /usr/lib/llvm-*/bin/llvm-symbolizer | tail -1)"
-          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace --tests
+          cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace --tests \
+            --exclude bevy_physx5_examples

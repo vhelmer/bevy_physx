@@ -1,0 +1,20 @@
+# bevy_physx5 examples
+
+Run an example from the repository root:
+
+```sh
+cargo run --release --example cube_stacks
+```
+
+| Example | Shows |
+|---|---|
+| `getting_started` | The smallest scene: static ground and a bouncing ball |
+| `cube_stacks` | Pyramids of boxes knocked over by balls shot with impulses |
+| `kinematic` | Kinematic bodies driven by velocity and by `Transform` |
+| `mass` | Mass overrides and density: one impulse, different masses |
+| `damping` | Linear and angular damping side by side |
+| `restitution` | Bounciness from 0 to 1 and combine modes |
+| `fixed_timestep` | Physics driven by Bevy's fixed timestep at a custom rate |
+
+Controls in every example: drag with the left or right mouse button to orbit, scroll to
+zoom, `Space` to pause, `F1` to toggle the PhysX debug render, `Esc` to quit.

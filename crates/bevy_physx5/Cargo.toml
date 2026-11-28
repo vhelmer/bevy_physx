@@ -12,6 +12,11 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+## Draws PhysX's debug visualization with gizmos (`PhysicsDebugPlugin`).
+debug-render = ["bevy/bevy_gizmos"]
+
 [dependencies]
 bevy_physx5_sys.workspace = true
 bevy = { workspace = true, features = ["std", "bevy_log"] }
@@ -19,5 +24,12 @@ bevy = { workspace = true, features = ["std", "bevy_log"] }
 [lints]
 workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dev-dependencies]
 bevy = { workspace = true, features = ["std", "bevy_log"] }
+
+[[bench]]
+name = "sync"
+harness = false

@@ -17,6 +17,8 @@ use bevy_physx5_sys as sys;
 mod convert;
 mod scene;
 
+#[cfg(feature = "debug-render")]
+pub use scene::DebugLine;
 pub use scene::{
     ActiveBody, BodyProperties, ForceMode, Geometry, MassOverride, Scene, SceneDesc, ShapeDesc,
 };

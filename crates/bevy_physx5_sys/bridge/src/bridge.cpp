@@ -5,6 +5,7 @@
 #include "bpx_bridge.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -19,6 +20,8 @@ using namespace physx;
 static_assert(sizeof(void*) == 8, "bevy_physx5 supports 64-bit targets only");
 static_assert(sizeof(BpxVec3) == sizeof(PxVec3), "BpxVec3 layout");
 static_assert(sizeof(BpxQuat) == sizeof(PxQuat), "BpxQuat layout");
+static_assert(sizeof(BpxDebugLine) == sizeof(PxDebugLine) && offsetof(BpxDebugLine, end) == offsetof(PxDebugLine, pos1),
+              "BpxDebugLine layout");
 
 namespace {
 
@@ -414,6 +417,54 @@ extern "C" uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out
         const PxRigidBody* body = actor->is<PxRigidBody>();
         out[i].linear_velocity = fromPx(body != nullptr ? body->getLinearVelocity() : PxVec3(PxZero));
         out[i].angular_velocity = fromPx(body != nullptr ? body->getAngularVelocity() : PxVec3(PxZero));
+    }
+    return count;
+}
+
+extern "C" BpxStatus bpx_scene_set_debug_visualization(BpxScene* scene, float scale, uint32_t flags) {
+    if (scene == nullptr || !isFinite(scale) || scale < 0.0f || (flags & ~0xFFu) != 0) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    struct Mapping {
+        uint32_t flag;
+        PxVisualizationParameter::Enum parameter;
+    };
+    static const Mapping mappings[] = {
+        {BPX_DEBUG_COLLISION_SHAPES, PxVisualizationParameter::eCOLLISION_SHAPES},
+        {BPX_DEBUG_COLLISION_AABBS, PxVisualizationParameter::eCOLLISION_AABBS},
+        {BPX_DEBUG_ACTOR_AXES, PxVisualizationParameter::eACTOR_AXES},
+        {BPX_DEBUG_MASS_AXES, PxVisualizationParameter::eBODY_MASS_AXES},
+        {BPX_DEBUG_LINEAR_VELOCITY, PxVisualizationParameter::eBODY_LIN_VELOCITY},
+        {BPX_DEBUG_ANGULAR_VELOCITY, PxVisualizationParameter::eBODY_ANG_VELOCITY},
+        {BPX_DEBUG_CONTACT_POINTS, PxVisualizationParameter::eCONTACT_POINT},
+        {BPX_DEBUG_CONTACT_NORMALS, PxVisualizationParameter::eCONTACT_NORMAL},
+    };
+    PxScene* px = scene->scene;
+    px->setVisualizationParameter(PxVisualizationParameter::eSCALE, scale);
+    for (const Mapping& m : mappings) {
+        px->setVisualizationParameter(m.parameter, (flags & m.flag) != 0 ? 1.0f : 0.0f);
+    }
+    return BPX_OK;
+}
+
+extern "C" uint32_t bpx_scene_debug_lines(BpxScene* scene, BpxDebugLine* out, uint32_t capacity) {
+    if (scene == nullptr) return 0;
+    const PxRenderBuffer& buffer = scene->scene->getRenderBuffer();
+    const PxU32 lines = buffer.getNbLines();
+    const PxU32 triangles = buffer.getNbTriangles();
+    const uint32_t count = lines + 3 * triangles;
+    if (out == nullptr || capacity < count) return count;
+
+    if (lines > 0) std::memcpy(out, buffer.getLines(), sizeof(BpxDebugLine) * lines);
+    const PxDebugTriangle* t = buffer.getTriangles();
+    BpxDebugLine* edge = out + lines;
+    const auto line = [](const PxVec3& a, PxU32 ca, const PxVec3& b, PxU32 cb) {
+        return BpxDebugLine{BpxVec3{a.x, a.y, a.z}, ca, BpxVec3{b.x, b.y, b.z}, cb};
+    };
+    for (PxU32 i = 0; i < triangles; ++i, ++t) {
+        *edge++ = line(t->pos0, t->color0, t->pos1, t->color1);
+        *edge++ = line(t->pos1, t->color1, t->pos2, t->color2);
+        *edge++ = line(t->pos2, t->color2, t->pos0, t->color0);
     }
     return count;
 }

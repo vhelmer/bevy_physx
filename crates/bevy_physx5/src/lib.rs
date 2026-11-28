@@ -29,6 +29,7 @@
 
 use std::num::NonZero;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bevy::ecs::schedule::{InternedScheduleLabel, ScheduleLabel};
 use bevy::prelude::*;
@@ -36,6 +37,9 @@ use bevy::prelude::*;
 mod backend;
 mod body;
 mod collider;
+#[cfg(feature = "debug-render")]
+mod debug;
+mod diagnostics;
 mod dynamics;
 mod material;
 mod schedule;
@@ -44,6 +48,9 @@ mod sync;
 pub use backend::{BroadPhase, Solver};
 pub use body::{AngularVelocity, LinearVelocity, RigidBody};
 pub use collider::{Collider, ColliderDensity, ColliderOf, PhysicsError};
+#[cfg(feature = "debug-render")]
+pub use debug::{PhysicsDebugLine, PhysicsDebugLines, PhysicsDebugPlugin, PhysicsGizmos};
+pub use diagnostics::PhysicsDiagnosticsPlugin;
 pub use dynamics::{
     AngularDamping, AngularInertia, Ccd, CenterOfMass, ConstantForce, ConstantTorque, GravityScale,
     LinearDamping, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed, PhysicsEntityCommands,
@@ -58,9 +65,12 @@ pub mod prelude {
         AngularDamping, AngularInertia, AngularVelocity, BroadPhase, Ccd, CenterOfMass, Collider,
         ColliderDensity, ColliderOf, CombineMode, ConstantForce, ConstantTorque, DefaultMaterial,
         Gravity, GravityScale, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
-        MaxLinearSpeed, PhysicsEntityCommands, PhysicsError, PhysicsMaterial, PhysicsPlugin,
-        PhysicsSchedule, PhysicsStats, PhysicsSystems, RigidBody, SleepThreshold, Sleeping, Solver,
+        MaxLinearSpeed, PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError,
+        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems, RigidBody,
+        SleepThreshold, Sleeping, Solver,
     };
+    #[cfg(feature = "debug-render")]
+    pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
 }
 
 /// Adds PhysX simulation to an [`App`].
@@ -235,6 +245,11 @@ pub struct PhysicsStats {
     pub active_bodies: u32,
     /// Error and warning reports received from PhysX.
     pub physx_reports: u64,
+    /// Wall time of the last PhysX step (`simulate` and `fetchResults`).
+    pub step_time: Duration,
+    /// Wall time of the last run of [`PhysicsSchedule`]: the step plus the
+    /// synchronization with the ECS.
+    pub schedule_time: Duration,
 }
 
 /// Owns the PhysX scene. Systems access PhysX only through this resource, so Bevy's
@@ -265,7 +280,10 @@ fn step_simulation(
     if dt <= 0.0 {
         return;
     }
-    match backend.scene.step(dt) {
+    let start = bevy::platform::time::Instant::now();
+    let result = backend.scene.step(dt);
+    stats.step_time = start.elapsed();
+    match result {
         Ok(()) => {
             stats.steps += 1;
             stats.simulated_seconds += f64::from(dt);

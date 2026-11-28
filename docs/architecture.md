@@ -235,10 +235,17 @@ serves many queries per system.
   panics.
 - **Determinism.** A `PhysicsConfig::enhanced_determinism` setting covers determinism
   across runs of the same binary.
-- **Diagnostics.** Step time, active bodies, contact pairs and broad-phase pairs are
-  reported through `DiagnosticsStore`.
-- **Debugging.** Gizmo debug render reads `PxRenderBuffer` (lines, triangles, points).
-  OmniPVD and PVD support sit behind a `pvd` feature.
+- **Diagnostics.** `PhysicsStats` records the wall time of the PhysX step and of the
+  whole physics schedule. `PhysicsDiagnosticsPlugin` reports them, with the active and
+  total body counts, through `DiagnosticsStore`, one measurement per step. Contact and
+  broad-phase pair counts follow with contacts.
+- **Debugging.** `PhysicsDebugPlugin` (feature `debug-render`) draws PhysX's own
+  `PxRenderBuffer` with gizmos. The `PhysicsGizmos` gizmo group selects what PhysX
+  visualizes; disabling the group sets the visualization scale to 0, so it costs
+  nothing. OmniPVD and PVD support sit behind a `pvd` feature.
+- **Sync cost.** `benches/sync.rs` measures it. Read-back and writes scale with the
+  number of active bodies (about 75 ns each on a desktop CPU). Every body also costs a
+  change-detection tick comparison per query and step (about 6 ns in total).
 - **Cooking.** `ColliderMesh` assets are cooked on `AsyncComputeTaskPool`. They can
   be serialized, so cooked data can be cached.
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/bevy_physx5", "crates/bevy_physx5_sys"]
+members = ["crates/bevy_physx5", "crates/bevy_physx5_sys", "examples"]
 exclude = ["legacy"]
 
 [workspace.package]

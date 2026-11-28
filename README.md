@@ -5,10 +5,11 @@
 Avian and Rapier that uses PhysX fully, including GPU-accelerated simulation.
 
 > [!WARNING]
-> **Early development.** The PhysX 5.13 SDK is vendored and built from source, and
-> the plugin simulates rigid bodies with primitive and compound colliders, materials
-> and scale on Bevy 0.20's fixed timestep. Phase 1 of the [roadmap](docs/roadmap.md)
-> is in progress. The API will change.
+> **Early development.** The PhysX 5.13 SDK is vendored and built from source. The
+> plugin simulates rigid bodies with primitive and compound colliders, materials,
+> mass, damping, forces, CCD and sleep on Bevy 0.20's fixed timestep, with a gizmo
+> debug render. Phase 1 of the [roadmap](docs/roadmap.md) is done; events, queries
+> and mesh colliders come next. The API will change.
 
 ## Repository layout
 
@@ -16,6 +17,7 @@ Avian and Rapier that uses PhysX fully, including GPU-accelerated simulation.
 |---|---|
 | [`crates/bevy_physx5`](crates/bevy_physx5) | The Bevy plugin |
 | [`crates/bevy_physx5_sys`](crates/bevy_physx5_sys) | Vendored PhysX SDK, C++ bridge, FFI declarations |
+| [`examples/`](examples/README.md) | Runnable examples |
 | [`docs/`](docs/README.md) | Architecture, roadmap, decision records, research |
 | [`legacy/`](legacy/README.md) | The inherited `bevy_mod_physx` 0.9.0, kept as a porting reference |
 
@@ -27,7 +29,11 @@ compiles PhysX and takes a minute or two. Later builds reuse it.
 
 ```sh
 cargo test --workspace
+cargo run --release --example cube_stacks
 ```
+
+The examples render, so on Linux they need Bevy's
+[dependencies](https://github.com/bevyengine/bevy/blob/main/docs/linux_dependencies.md).
 
 Linux x86_64 and Windows x86_64 are the supported platforms. See
 [architecture](docs/architecture.md#platform-support).

@@ -75,6 +75,16 @@ pub enum ForceMode {
     Acceleration,
 }
 
+#[cfg(feature = "debug-render")]
+/// A line of PhysX's debug visualization, in world space. Colors are `0xAARRGGBB`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DebugLine {
+    pub start: Vec3,
+    pub start_color: u32,
+    pub end: Vec3,
+    pub end_color: u32,
+}
+
 /// A body that moved during the last step.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActiveBody {
@@ -151,6 +161,8 @@ pub struct Scene {
     active_raw: Vec<sys::BpxActiveActor>,
     active: Vec<ActiveBody>,
     sleep_raw: Vec<sys::BpxSleepEvent>,
+    #[cfg(feature = "debug-render")]
+    debug_raw: Vec<sys::BpxDebugLine>,
     sleep: Vec<(Entity, bool)>,
     // Declared last so it is dropped after `Drop::drop` released everything above.
     physics: Arc<Physics>,
@@ -201,6 +213,8 @@ impl Scene {
             active_raw: Vec::new(),
             active: Vec::new(),
             sleep_raw: Vec::new(),
+            #[cfg(feature = "debug-render")]
+            debug_raw: Vec::new(),
             sleep: Vec::new(),
             physics,
         })
@@ -214,6 +228,40 @@ impl Scene {
     pub fn step(&mut self, dt: f32) -> Result<(), BackendError> {
         // SAFETY: `self.raw` is live and `&mut self` guarantees exclusive access.
         BackendError::check(unsafe { sys::bpx_scene_step(self.raw.as_ptr(), dt) })
+    }
+
+    #[cfg(feature = "debug-render")]
+    /// Enables debug visualization (`BPX_DEBUG_*` flags) for the following steps; a
+    /// `scale` of 0 disables it.
+    pub fn set_debug_visualization(&mut self, scale: f32, flags: u32) -> Result<(), BackendError> {
+        // SAFETY: `self.raw` is live and `&mut self` guarantees exclusive access.
+        BackendError::check(unsafe {
+            sys::bpx_scene_set_debug_visualization(self.raw.as_ptr(), scale, flags)
+        })
+    }
+
+    #[cfg(feature = "debug-render")]
+    /// Appends the debug lines of the last step to `out`.
+    pub fn debug_lines(&mut self, out: &mut Vec<DebugLine>) {
+        let raw = self.raw.as_ptr();
+        // SAFETY: `raw` is live; a null buffer only queries the count.
+        let count = unsafe { sys::bpx_scene_debug_lines(raw, std::ptr::null_mut(), 0) } as usize;
+        if count == 0 {
+            return;
+        }
+        self.debug_raw.clear();
+        self.debug_raw.resize(count, sys::BpxDebugLine::default());
+        // SAFETY: `debug_raw` has `count` elements, the count just reported for the
+        // unchanged render buffer.
+        let copied =
+            unsafe { sys::bpx_scene_debug_lines(raw, self.debug_raw.as_mut_ptr(), count as u32) };
+        debug_assert_eq!(copied as usize, count);
+        out.extend(self.debug_raw.iter().map(|l| DebugLine {
+            start: convert::to_vec3(l.start),
+            start_color: l.start_color,
+            end: convert::to_vec3(l.end),
+            end_color: l.end_color,
+        }));
     }
 
     pub fn set_gravity(&mut self, gravity: Vec3) {
