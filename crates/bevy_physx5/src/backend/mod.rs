@@ -21,7 +21,7 @@ mod scene;
 pub use scene::DebugLine;
 pub use scene::{
     ActiveBody, BodyProperties, ContactEvent, ContactPoint, ForceMode, Geometry, MassOverride,
-    Scene, SceneDesc, ShapeDesc, ShapeFilter, TriggerEvent,
+    QueryFilterDesc, QueryHit, Ray, Scene, SceneDesc, ShapeDesc, ShapeFilter, TriggerEvent,
 };
 
 /// Why a backend operation failed.

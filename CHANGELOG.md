@@ -45,6 +45,10 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
    and as entity events for observers; `CollidingEntities`
  - `SpeculativeCcd`
  - the `detect_contacts` example
+ - `SpatialQuery` with `cast_ray`, `ray_hits`, batched `cast_rays`, `cast_shape` and
+   `overlap`, filtered by `QueryFilter` (layer mask, excluded colliders or bodies,
+   static or dynamic bodies)
+ - the `raycast` example
 
 ### Changed
 

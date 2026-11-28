@@ -35,6 +35,117 @@ pub enum Geometry {
     Plane,
 }
 
+impl Geometry {
+    fn raw(&self) -> sys::BpxGeometry {
+        let (kind, params) = match *self {
+            Geometry::Sphere { radius } => (sys::BPX_GEOMETRY_SPHERE, [radius, 0.0, 0.0]),
+            Geometry::Box { half_extents: h } => (sys::BPX_GEOMETRY_BOX, [h.x, h.y, h.z]),
+            Geometry::Capsule {
+                radius,
+                half_height,
+            } => (sys::BPX_GEOMETRY_CAPSULE, [radius, half_height, 0.0]),
+            Geometry::Plane => (sys::BPX_GEOMETRY_PLANE, [0.0; 3]),
+        };
+        sys::BpxGeometry { kind, params }
+    }
+}
+
+/// What a scene query may hit.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryFilterDesc<'a> {
+    /// Hits shapes whose memberships intersect the mask.
+    pub mask: u32,
+    pub static_bodies: bool,
+    /// Dynamic and kinematic bodies.
+    pub dynamic_bodies: bool,
+    /// Entity bits of colliders or bodies to skip, sorted ascending.
+    pub exclude: &'a [u64],
+}
+
+impl QueryFilterDesc<'_> {
+    fn raw(&self) -> sys::BpxQueryFilter {
+        let mut flags = 0;
+        if self.static_bodies {
+            flags |= sys::BPX_QUERY_STATIC;
+        }
+        if self.dynamic_bodies {
+            flags |= sys::BPX_QUERY_DYNAMIC;
+        }
+        debug_assert!(self.exclude.is_sorted(), "the bridge binary-searches it");
+        sys::BpxQueryFilter {
+            mask: self.mask,
+            flags,
+            exclude: self.exclude.as_ptr(),
+            exclude_count: self.exclude.len() as u32,
+        }
+    }
+}
+
+/// A ray for [`Scene::raycast`]; `direction` has unit length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ray {
+    pub origin: Vec3,
+    pub direction: Vec3,
+    pub max_distance: f32,
+}
+
+impl Ray {
+    fn raw(&self) -> sys::BpxRay {
+        sys::BpxRay {
+            origin: convert::vec3(self.origin),
+            direction: convert::vec3(self.direction),
+            max_distance: self.max_distance,
+        }
+    }
+}
+
+/// A shape hit by a scene query. Overlap queries set only the entities.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QueryHit {
+    pub collider: Entity,
+    pub body: Entity,
+    pub position: Vec3,
+    pub normal: Vec3,
+    pub distance: f32,
+    /// The query started inside the shape; position and normal are not meaningful.
+    pub initial_overlap: bool,
+}
+
+impl QueryHit {
+    fn from_raw(hit: &sys::BpxQueryHit) -> Option<Self> {
+        if hit.flags & sys::BPX_HIT_FOUND == 0 {
+            return None;
+        }
+        Some(Self {
+            collider: Entity::try_from_bits(hit.collider)?,
+            body: Entity::try_from_bits(hit.body)?,
+            position: convert::to_vec3(hit.position),
+            normal: convert::to_vec3(hit.normal),
+            distance: hit.distance,
+            initial_overlap: hit.flags & sys::BPX_HIT_INITIAL_OVERLAP != 0,
+        })
+    }
+}
+
+/// Runs a query that copies at most `capacity` hits and returns the total, growing the
+/// buffer and repeating it if needed.
+fn collect_hits(out: &mut Vec<QueryHit>, mut query: impl FnMut(*mut sys::BpxQueryHit, u32) -> u32) {
+    let mut stack = [sys::BpxQueryHit::default(); 32];
+    let total = query(stack.as_mut_ptr(), stack.len() as u32);
+    if total as usize <= stack.len() {
+        out.extend(
+            stack[..total as usize]
+                .iter()
+                .filter_map(QueryHit::from_raw),
+        );
+        return;
+    }
+    let mut heap = vec![sys::BpxQueryHit::default(); total as usize];
+    // The scene does not change between the calls, so the total stays the same.
+    let total = query(heap.as_mut_ptr(), total).min(heap.len() as u32);
+    out.extend(heap[..total as usize].iter().filter_map(QueryHit::from_raw));
+}
+
 /// Everything needed to attach a shape to a body.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapeDesc {
@@ -668,6 +779,115 @@ impl Scene {
         }
     }
 
+    /// The closest hit of each ray, appended to `out` in order. Queries see the scene
+    /// as of the last step.
+    pub fn raycast(&self, rays: &[Ray], filter: &QueryFilterDesc, out: &mut Vec<Option<QueryHit>>) {
+        let raw_filter = filter.raw();
+        let mut one = [sys::BpxQueryHit::default()];
+        let mut many = Vec::new();
+        let hits: &mut [sys::BpxQueryHit] = if rays.len() <= 1 {
+            &mut one[..rays.len()]
+        } else {
+            many.resize(rays.len(), sys::BpxQueryHit::default());
+            &mut many
+        };
+        let raw_rays: Vec<sys::BpxRay>;
+        let one_ray;
+        let rays_ptr = if let [ray] = rays {
+            one_ray = ray.raw();
+            &one_ray as *const sys::BpxRay
+        } else {
+            raw_rays = rays.iter().map(Ray::raw).collect();
+            raw_rays.as_ptr()
+        };
+        // SAFETY: `self.raw` is live and queries only read it; `rays_ptr` and `hits`
+        // both have `rays.len()` elements; `raw_filter.exclude` points into
+        // `filter.exclude`, which outlives the call.
+        unsafe {
+            sys::bpx_scene_raycast(
+                self.raw.as_ptr(),
+                rays_ptr,
+                rays.len() as u32,
+                &raw_filter,
+                hits.as_mut_ptr(),
+            )
+        };
+        out.extend(hits.iter().map(QueryHit::from_raw));
+    }
+
+    /// Every hit along the ray, appended to `out` in no particular order.
+    pub fn raycast_all(&self, ray: &Ray, filter: &QueryFilterDesc, out: &mut Vec<QueryHit>) {
+        let (raw_ray, raw_filter) = (ray.raw(), filter.raw());
+        collect_hits(out, |buffer, capacity| {
+            // SAFETY: `self.raw` is live and queries only read it; `buffer` has
+            // `capacity` elements; the filter's exclude list outlives the call.
+            unsafe {
+                sys::bpx_scene_raycast_all(
+                    self.raw.as_ptr(),
+                    &raw_ray,
+                    &raw_filter,
+                    buffer,
+                    capacity,
+                )
+            }
+        });
+    }
+
+    /// The closest hit of `geometry` at `pose` moved along the unit vector `direction`.
+    /// Planes cannot be swept.
+    pub fn sweep(
+        &self,
+        geometry: &Geometry,
+        pose: Isometry3d,
+        direction: Vec3,
+        max_distance: f32,
+        filter: &QueryFilterDesc,
+    ) -> Option<QueryHit> {
+        let (raw_geometry, raw_filter) = (geometry.raw(), filter.raw());
+        let mut hit = sys::BpxQueryHit::default();
+        // SAFETY: `self.raw` is live and queries only read it; all pointers are valid
+        // for the call.
+        let found = unsafe {
+            sys::bpx_scene_sweep(
+                self.raw.as_ptr(),
+                &raw_geometry,
+                convert::pose(pose),
+                convert::vec3(direction),
+                max_distance,
+                &raw_filter,
+                &mut hit,
+            )
+        };
+        found.then(|| QueryHit::from_raw(&hit)).flatten()
+    }
+
+    /// Every shape overlapping `geometry` at `pose`, appended to `out`. Planes cannot
+    /// be used.
+    pub fn overlap(
+        &self,
+        geometry: &Geometry,
+        pose: Isometry3d,
+        filter: &QueryFilterDesc,
+        out: &mut Vec<QueryHit>,
+    ) {
+        let (raw_geometry, raw_pose, raw_filter) =
+            (geometry.raw(), convert::pose(pose), filter.raw());
+        collect_hits(out, |buffer, capacity| {
+            // SAFETY: `self.raw` is live and queries only read it; `buffer` has
+            // `capacity` elements; the other pointers are valid for the call.
+            unsafe {
+                sys::bpx_scene_overlap(
+                    self.raw.as_ptr(),
+                    &raw_geometry,
+                    raw_pose,
+                    &raw_filter,
+                    buffer,
+                    capacity,
+                )
+            }
+        });
+    }
+
     /// Contact changes of the last step, with their points (see
     /// [`ContactEvent::points`]).
     pub fn contact_events(&mut self) -> (&[ContactEvent], &[ContactPoint]) {
@@ -818,22 +1038,13 @@ impl Scene {
         let key = self.acquire_material(&desc.material)?;
         let material = self.materials[&key].raw;
 
-        let (kind, params) = match desc.geometry {
-            Geometry::Sphere { radius } => (sys::BPX_GEOMETRY_SPHERE, [radius, 0.0, 0.0]),
-            Geometry::Box { half_extents: h } => (sys::BPX_GEOMETRY_BOX, [h.x, h.y, h.z]),
-            Geometry::Capsule {
-                radius,
-                half_height,
-            } => (sys::BPX_GEOMETRY_CAPSULE, [radius, half_height, 0.0]),
-            Geometry::Plane => (sys::BPX_GEOMETRY_PLANE, [0.0; 3]),
-        };
         let flags = if desc.sensor {
             sys::BPX_SHAPE_FLAG_TRIGGER
         } else {
             sys::BPX_SHAPE_FLAG_SIMULATION | sys::BPX_SHAPE_FLAG_SCENE_QUERY
         };
         let raw_desc = sys::BpxShapeDesc {
-            geometry: sys::BpxGeometry { kind, params },
+            geometry: desc.geometry.raw(),
             local_pose: convert::pose(desc.local_pose),
             material: material.as_ptr(),
             flags: flags | sys::BPX_SHAPE_FLAG_VISUALIZATION,

@@ -216,11 +216,18 @@ See ADR 0006.
 
 ## Scene queries
 
-A `SpatialQuery` `SystemParam` offers `raycast`, `raycast_all`, `shape_cast` (sweep),
-`overlap` and `closest_point`. It takes a `QueryFilter` (layers, excluded entities,
-static/dynamic selection, an optional predicate). Results contain `Entity` values,
-never pointers. Queries see the state as of the last `fetchResults`. A batched API
-serves many queries per system.
+A `SpatialQuery` `SystemParam` offers `cast_ray`, `ray_hits` (all hits, sorted),
+`cast_rays` (a batch in one FFI call), `cast_shape` (sweep) and `overlap`. A later
+increment adds `closest_point` and an optional Rust predicate. A `QueryFilter` selects
+layers (against `CollisionLayers` memberships), excludes colliders or bodies, and
+selects static or dynamic bodies. Exclusion runs in the bridge as a C++ pre-filter
+that binary-searches a sorted list of entity bits, so no Rust code runs inside PhysX.
+Results contain `Entity` values, never pointers. Sensors are not query shapes and are
+never hit.
+
+Queries see the state as of the last `fetchResults`. The bridge calls
+`flushQueryUpdates` right after it, so queries only read the scene. `SpatialQuery`
+holds `Res<PhysicsBackend>`, and systems using it run in parallel with each other.
 
 ## GPU acceleration
 

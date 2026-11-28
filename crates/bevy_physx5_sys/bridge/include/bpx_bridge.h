@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 5u
+#define BPX_BRIDGE_ABI_VERSION 6u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -481,6 +481,65 @@ BpxStatus bpx_shape_set_local_pose(BpxShape* shape, BpxTransform local_pose);
 BpxStatus bpx_shape_set_material(BpxShape* shape, const BpxMaterial* material);
 /* Pairs are filtered again in the next step. */
 BpxStatus bpx_shape_set_filter(BpxShape* shape, BpxFilter filter);
+
+/*
+ * Scene queries. They see the scene as of the last bpx_scene_step and may run
+ * concurrently with each other, but not with any call that changes the scene.
+ * Sensors (trigger shapes) are never hit.
+ */
+
+#define BPX_QUERY_STATIC (1u << 0)  /* hit static bodies */
+#define BPX_QUERY_DYNAMIC (1u << 1) /* hit dynamic and kinematic bodies */
+
+typedef struct BpxQueryFilter {
+    /* Hits shapes whose memberships intersect the mask. */
+    uint32_t mask;
+    uint32_t flags; /* BPX_QUERY_* */
+    /* User data of shapes or actors to skip, sorted ascending. May be null if
+     * exclude_count is 0. */
+    const uint64_t* exclude;
+    uint32_t exclude_count;
+} BpxQueryFilter;
+
+#define BPX_HIT_FOUND (1u << 0)
+/* The query started inside the shape; position and normal are not meaningful. */
+#define BPX_HIT_INITIAL_OVERLAP (1u << 1)
+
+typedef struct BpxQueryHit {
+    uint64_t collider; /* shape user data */
+    uint64_t body;     /* actor user data */
+    BpxVec3 position;
+    float distance;
+    BpxVec3 normal;
+    uint32_t flags; /* BPX_HIT_* */
+} BpxQueryHit;
+
+typedef struct BpxRay {
+    BpxVec3 origin;
+    /* Unit length. */
+    BpxVec3 direction;
+    float max_distance;
+} BpxRay;
+
+/* Closest hit of each of `count` rays: `out[i].flags` has BPX_HIT_FOUND if ray `i` hit
+ * something. Returns the number of rays that hit. */
+uint32_t bpx_scene_raycast(const BpxScene* scene, const BpxRay* rays, uint32_t count, const BpxQueryFilter* filter,
+                           BpxQueryHit* out);
+
+/* Every shape the ray hits, in no particular order. Copies at most `capacity` hits
+ * and returns the total. */
+uint32_t bpx_scene_raycast_all(const BpxScene* scene, const BpxRay* ray, const BpxQueryFilter* filter,
+                               BpxQueryHit* out, uint32_t capacity);
+
+/* Closest hit of `geometry` at `pose` moved along the unit vector `direction`. Planes
+ * cannot be swept. Returns false if nothing is hit or the arguments are invalid. */
+bool bpx_scene_sweep(const BpxScene* scene, const BpxGeometry* geometry, BpxTransform pose, BpxVec3 direction,
+                     float max_distance, const BpxQueryFilter* filter, BpxQueryHit* out);
+
+/* Every shape overlapping `geometry` at `pose`; only `collider`, `body` and `flags` are
+ * set. Planes cannot be used. Copies at most `capacity` hits and returns the total. */
+uint32_t bpx_scene_overlap(const BpxScene* scene, const BpxGeometry* geometry, BpxTransform pose,
+                           const BpxQueryFilter* filter, BpxQueryHit* out, uint32_t capacity);
 
 #ifdef __cplusplus
 } /* extern "C" */

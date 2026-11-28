@@ -405,6 +405,7 @@ fn bridge_end_to_end() {
     }
 
     check_events(scene, material);
+    check_queries(scene, material);
 
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");
@@ -596,5 +597,150 @@ fn check_events(scene: *mut BpxScene, material: *mut BpxMaterial) {
         bpx_actor_release(trigger);
         bpx_actor_release(ground);
         assert_ok(bpx_scene_step(scene, dt), "cleanup step");
+    }
+}
+
+/// Queries against two boxes on the ground, far from the rest of the scene (x = 200).
+fn check_queries(scene: *mut BpxScene, material: *mut BpxMaterial) {
+    let shape = |half: [f32; 3], memberships| BpxShapeDesc {
+        geometry: BpxGeometry {
+            kind: BPX_GEOMETRY_BOX,
+            params: half,
+        },
+        local_pose: IDENTITY,
+        material,
+        flags: BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY,
+        filter: BpxFilter { memberships, ..ALL },
+        user_data: 0,
+    };
+    let mut ground_shape = shape([10.0, 0.5, 10.0], 1);
+    ground_shape.user_data = 501;
+    let ground = spawn(scene, BPX_BODY_STATIC, at(200.0, -0.5), 500, ground_shape);
+    let mut crate_shape = shape([0.5, 0.5, 0.5], 2);
+    crate_shape.user_data = 601;
+    let crate_ = spawn(scene, BPX_BODY_KINEMATIC, at(203.0, 0.5), 600, crate_shape);
+    // Queries see the scene after a step.
+    // SAFETY: `scene` is live.
+    unsafe { assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "query step") };
+
+    let all = |mask| BpxQueryFilter {
+        mask,
+        flags: BPX_QUERY_STATIC | BPX_QUERY_DYNAMIC,
+        exclude: ptr::null(),
+        exclude_count: 0,
+    };
+    let down = |x: f32| BpxRay {
+        origin: BpxVec3 { x, y: 5.0, z: 0.0 },
+        direction: BpxVec3 {
+            x: 0.0,
+            y: -1.0,
+            z: 0.0,
+        },
+        max_distance: 10.0,
+    };
+    let rays = [down(200.0), down(203.0), down(230.0)];
+    let mut hits = [BpxQueryHit::default(); 3];
+    // SAFETY: `scene` is live; `rays` and `hits` have three elements.
+    let found = unsafe { bpx_scene_raycast(scene, rays.as_ptr(), 3, &all(!0), hits.as_mut_ptr()) };
+    assert_eq!(found, 2);
+    assert_eq!((hits[0].collider, hits[0].body), (501, 500));
+    assert!((hits[0].distance - 5.0).abs() < 1e-4, "{:?}", hits[0]);
+    assert!((hits[0].normal.y - 1.0).abs() < 1e-4);
+    assert_eq!((hits[1].collider, hits[1].distance), (601, 4.0));
+    assert_eq!(hits[2].flags & BPX_HIT_FOUND, 0, "past the ground");
+
+    // Masks, the static/dynamic selection and exclusion.
+    let only = |filter: &BpxQueryFilter| {
+        let mut hit = BpxQueryHit::default();
+        // SAFETY: `scene` is live; one ray, one hit.
+        unsafe { bpx_scene_raycast(scene, &rays[1], 1, filter, &mut hit) };
+        hit.collider
+    };
+    assert_eq!(only(&all(1)), 501, "the crate is not in layer 1");
+    assert_eq!(only(&all(0)), 0, "an empty mask hits nothing");
+    let static_only = BpxQueryFilter {
+        flags: BPX_QUERY_STATIC,
+        ..all(!0)
+    };
+    assert_eq!(only(&static_only), 501);
+    let excluded = [100u64, 600];
+    let excluding = BpxQueryFilter {
+        exclude: excluded.as_ptr(),
+        exclude_count: 2,
+        ..all(!0)
+    };
+    assert_eq!(only(&excluding), 501, "excluded by its body");
+
+    // Every hit along the ray, with the count-then-copy contract.
+    // SAFETY: `scene` is live; capacity 0 with a null buffer, then a buffer of `n`.
+    let mut through = unsafe {
+        let n = bpx_scene_raycast_all(scene, &rays[1], &all(!0), ptr::null_mut(), 0);
+        let mut out = vec![BpxQueryHit::default(); n as usize];
+        bpx_scene_raycast_all(scene, &rays[1], &all(!0), out.as_mut_ptr(), n);
+        out.iter().map(|h| h.collider).collect::<Vec<_>>()
+    };
+    through.sort_unstable();
+    assert_eq!(through, [501, 601]);
+
+    // A unit sphere swept down from above the crate stops on top of it.
+    let sphere = BpxGeometry {
+        kind: BPX_GEOMETRY_SPHERE,
+        params: [1.0, 0.0, 0.0],
+    };
+    let mut hit = BpxQueryHit::default();
+    // SAFETY: `scene` is live; valid geometry and out-pointer.
+    let swept = unsafe {
+        bpx_scene_sweep(
+            scene,
+            &sphere,
+            at(203.0, 5.0),
+            rays[1].direction,
+            10.0,
+            &all(!0),
+            &mut hit,
+        )
+    };
+    assert!(swept);
+    assert_eq!(hit.collider, 601);
+    assert!((hit.distance - 3.0).abs() < 1e-3, "{hit:?}");
+    let plane = BpxGeometry {
+        kind: BPX_GEOMETRY_PLANE,
+        params: [0.0; 3],
+    };
+    // SAFETY: as above; planes are rejected.
+    assert!(!unsafe {
+        bpx_scene_sweep(
+            scene,
+            &plane,
+            at(203.0, 5.0),
+            rays[1].direction,
+            10.0,
+            &all(!0),
+            &mut hit,
+        )
+    });
+
+    // A sphere at the crate overlaps the crate and the ground.
+    let mut out = [BpxQueryHit::default(); 4];
+    // SAFETY: `scene` is live; `out` has four elements.
+    let n = unsafe {
+        bpx_scene_overlap(
+            scene,
+            &sphere,
+            at(203.0, 0.5),
+            &all(!0),
+            out.as_mut_ptr(),
+            4,
+        )
+    };
+    let mut overlapping: Vec<_> = out[..n as usize].iter().map(|h| h.collider).collect();
+    overlapping.sort_unstable();
+    assert_eq!(overlapping, [501, 601]);
+
+    // SAFETY: each actor is released once.
+    unsafe {
+        bpx_actor_release(crate_);
+        bpx_actor_release(ground);
+        assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "query cleanup step");
     }
 }

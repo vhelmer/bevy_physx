@@ -51,3 +51,7 @@ path = "fixed_timestep.rs"
 [[example]]
 name = "detect_contacts"
 path = "detect_contacts.rs"
+
+[[example]]
+name = "raycast"
+path = "raycast.rs"

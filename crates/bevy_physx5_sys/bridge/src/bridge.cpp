@@ -4,6 +4,7 @@
 
 #include "bpx_bridge.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -499,6 +500,9 @@ extern "C" BpxStatus bpx_scene_step(BpxScene* scene, float dt) {
     const bool fetched = scene->scene->fetchResults(true, &errorState);
     // Lost touches of removed shapes were reported during fetchResults.
     scene->events.removed.clear();
+    // Build the query structures now, so that queries until the next step only read
+    // and may run concurrently.
+    scene->scene->flushQueryUpdates();
     if (!fetched || errorState != 0) return BPX_ERR_SIMULATION;
     return BPX_OK;
 }
@@ -913,6 +917,29 @@ extern "C" BpxStatus bpx_actor_is_sleeping(const BpxActor* actor, bool* out_slee
     return BPX_OK;
 }
 
+namespace {
+// Builds the geometry `g` describes; false if it is invalid.
+bool makeGeometry(const BpxGeometry& g, PxGeometryHolder& out) {
+    const float* p = g.params;
+    switch (g.kind) {
+        case BPX_GEOMETRY_SPHERE:
+            if (!isPositive(p[0])) return false;
+            out.storeAny(PxSphereGeometry(p[0]));
+            return true;
+        case BPX_GEOMETRY_BOX:
+            if (!isPositive(p[0]) || !isPositive(p[1]) || !isPositive(p[2])) return false;
+            out.storeAny(PxBoxGeometry(p[0], p[1], p[2]));
+            return true;
+        case BPX_GEOMETRY_CAPSULE:
+            if (!isPositive(p[0]) || !isPositive(p[1])) return false;
+            out.storeAny(PxCapsuleGeometry(p[0], p[1]));
+            return true;
+        case BPX_GEOMETRY_PLANE: out.storeAny(PxPlaneGeometry()); return true;
+        default: return false;
+    }
+}
+}  // namespace
+
 extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc* desc, BpxShape** out_shape) {
     if (actor == nullptr || desc == nullptr || desc->material == nullptr || out_shape == nullptr) {
         return BPX_ERR_INVALID_ARGUMENT;
@@ -931,34 +958,14 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
         return BPX_ERR_INVALID_ARGUMENT;
     }
 
-    const float* p = desc->geometry.params;
-    PxShape* shape = nullptr;
     const PxMaterial& material = *px(desc->material);
     PxRigidActor& rigid = *px(actor);
-
-    switch (desc->geometry.kind) {
-        case BPX_GEOMETRY_SPHERE: {
-            if (!isPositive(p[0])) return BPX_ERR_INVALID_ARGUMENT;
-            shape = PxRigidActorExt::createExclusiveShape(rigid, PxSphereGeometry(p[0]), material, flags);
-            break;
-        }
-        case BPX_GEOMETRY_BOX: {
-            if (!isPositive(p[0]) || !isPositive(p[1]) || !isPositive(p[2])) return BPX_ERR_INVALID_ARGUMENT;
-            shape = PxRigidActorExt::createExclusiveShape(rigid, PxBoxGeometry(p[0], p[1], p[2]), material, flags);
-            break;
-        }
-        case BPX_GEOMETRY_CAPSULE: {
-            if (!isPositive(p[0]) || !isPositive(p[1])) return BPX_ERR_INVALID_ARGUMENT;
-            shape = PxRigidActorExt::createExclusiveShape(rigid, PxCapsuleGeometry(p[0], p[1]), material, flags);
-            break;
-        }
-        case BPX_GEOMETRY_PLANE: {
-            if (rigid.getConcreteType() != PxConcreteType::eRIGID_STATIC) return BPX_ERR_INVALID_ARGUMENT;
-            shape = PxRigidActorExt::createExclusiveShape(rigid, PxPlaneGeometry(), material, flags);
-            break;
-        }
-        default: return BPX_ERR_INVALID_ARGUMENT;
+    PxGeometryHolder geometry;
+    if (!makeGeometry(desc->geometry, geometry)) return BPX_ERR_INVALID_ARGUMENT;
+    if (desc->geometry.kind == BPX_GEOMETRY_PLANE && rigid.getConcreteType() != PxConcreteType::eRIGID_STATIC) {
+        return BPX_ERR_INVALID_ARGUMENT;
     }
+    PxShape* shape = PxRigidActorExt::createExclusiveShape(rigid, geometry.any(), material, flags);
     if (shape == nullptr) return BPX_ERR_CREATION_FAILED;
 
     shape->setLocalPose(localPose);
@@ -999,4 +1006,188 @@ extern "C" BpxStatus bpx_shape_set_material(BpxShape* shape, const BpxMaterial* 
     PxMaterial* m = const_cast<PxMaterial*>(px(material));
     px(shape)->setMaterials(&m, 1);
     return BPX_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Scene queries
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Skips shapes and actors whose user data is in a sorted list. Runs on the calling
+// thread; holds no state that queries share.
+class ExcludeFilter final : public PxQueryFilterCallback {
+public:
+    ExcludeFilter(const uint64_t* exclude, uint32_t count) : begin(exclude), end(exclude + count) {}
+
+    PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape* shape, const PxRigidActor* actor,
+                                   PxHitFlags&) override {
+        if (excluded(userData(shape->userData)) || excluded(userData(actor->userData))) return PxQueryHitType::eNONE;
+        return PxQueryHitType::eBLOCK;
+    }
+
+    PxQueryHitType::Enum postFilter(const PxFilterData&, const PxQueryHit&, const PxShape*,
+                                    const PxRigidActor*) override {
+        return PxQueryHitType::eBLOCK;
+    }
+
+private:
+    const uint64_t* begin;
+    const uint64_t* end;
+
+    bool excluded(uint64_t value) const { return std::binary_search(begin, end, value); }
+};
+
+// A query's filter data and callback, or `valid == false` if it can hit nothing.
+struct QuerySetup {
+    PxQueryFilterData data;
+    ExcludeFilter exclude;
+    bool hasExclude;
+    bool valid;
+
+    QuerySetup(const BpxQueryFilter* f, bool touches)
+        : exclude(f != nullptr ? f->exclude : nullptr, f != nullptr && f->exclude != nullptr ? f->exclude_count : 0),
+          hasExclude(f != nullptr && f->exclude != nullptr && f->exclude_count > 0),
+          valid(f != nullptr) {
+        if (!valid) return;
+        PxQueryFlags flags;
+        if (f->flags & BPX_QUERY_STATIC) flags |= PxQueryFlag::eSTATIC;
+        if (f->flags & BPX_QUERY_DYNAMIC) flags |= PxQueryFlag::eDYNAMIC;
+        if (hasExclude) flags |= PxQueryFlag::ePREFILTER;
+        if (touches) flags |= PxQueryFlag::eNO_BLOCK;
+        // An all-zero mask would disable PhysX's word0 test instead of matching nothing.
+        valid = f->mask != 0 && (f->flags & (BPX_QUERY_STATIC | BPX_QUERY_DYNAMIC)) != 0;
+        data = PxQueryFilterData(PxFilterData(f->mask, 0, 0, 0), flags);
+    }
+
+    PxQueryFilterCallback* callback() { return hasExclude ? &exclude : nullptr; }
+};
+
+BpxQueryHit toHit(const PxActorShape& target) {
+    BpxQueryHit out{};
+    out.collider = userData(target.shape->userData);
+    out.body = userData(target.actor->userData);
+    out.flags = BPX_HIT_FOUND;
+    return out;
+}
+
+BpxQueryHit toHit(const PxActorShape& target, const PxLocationHit& hit) {
+    BpxQueryHit out = toHit(target);
+    out.position = BpxVec3{hit.position.x, hit.position.y, hit.position.z};
+    out.normal = BpxVec3{hit.normal.x, hit.normal.y, hit.normal.z};
+    out.distance = hit.distance;
+    if (hit.hadInitialOverlap()) out.flags |= BPX_HIT_INITIAL_OVERLAP;
+    return out;
+}
+
+BpxQueryHit toHit(const PxOverlapHit& hit) { return toHit(static_cast<const PxActorShape&>(hit)); }
+BpxQueryHit toHit(const PxRaycastHit& hit) { return toHit(hit, hit); }
+BpxQueryHit toHit(const PxSweepHit& hit) { return toHit(hit, hit); }
+
+// Collects every touching hit, however many there are.
+template <typename Hit>
+class CollectAll final : public PxHitCallback<Hit> {
+public:
+    std::vector<BpxQueryHit> hits;
+
+    CollectAll() : PxHitCallback<Hit>(buffer, 64) {}
+
+    PxAgain processTouches(const Hit* touches, PxU32 count) override {
+        for (PxU32 i = 0; i < count; ++i) hits.push_back(toHit(touches[i]));
+        return true;
+    }
+
+    // Copies the hits, including any PhysX left in the buffer, and returns the total.
+    uint32_t copy(BpxQueryHit* out, uint32_t capacity) {
+        if (this->nbTouches > 0) {
+            processTouches(buffer, this->nbTouches);
+            this->nbTouches = 0;
+        }
+        const uint32_t total = static_cast<uint32_t>(hits.size());
+        if (out != nullptr) {
+            const uint32_t n = total < capacity ? total : capacity;
+            if (n > 0) std::memcpy(out, hits.data(), sizeof(BpxQueryHit) * n);
+        }
+        return total;
+    }
+
+private:
+    Hit buffer[64];
+};
+
+bool validRay(const BpxRay& ray) {
+    return isFinite(ray.origin) && isFinite(ray.direction) && isFinite(ray.max_distance) && ray.max_distance >= 0.0f &&
+           toPx(ray.direction).isNormalized();
+}
+
+// Geometry for sweeps and overlaps, which PhysX does not support for planes.
+bool queryGeometry(const BpxGeometry* g, BpxTransform pose, PxGeometryHolder& out) {
+    return g != nullptr && g->kind != BPX_GEOMETRY_PLANE && isValid(pose) && makeGeometry(*g, out);
+}
+
+}  // namespace
+
+extern "C" uint32_t bpx_scene_raycast(const BpxScene* scene, const BpxRay* rays, uint32_t count,
+                                      const BpxQueryFilter* filter, BpxQueryHit* out) {
+    if (scene == nullptr || (count > 0 && (rays == nullptr || out == nullptr))) return 0;
+    QuerySetup setup(filter, false);
+    uint32_t found = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        out[i] = BpxQueryHit{};
+        const BpxRay& ray = rays[i];
+        if (!setup.valid || !validRay(ray)) continue;
+        PxRaycastBuffer hit;
+        if (scene->scene->raycast(toPx(ray.origin), toPx(ray.direction), ray.max_distance, hit, PxHitFlag::eDEFAULT,
+                                  setup.data, setup.callback()) &&
+            hit.hasBlock) {
+            out[i] = toHit(hit.block);
+            ++found;
+        }
+    }
+    return found;
+}
+
+extern "C" uint32_t bpx_scene_raycast_all(const BpxScene* scene, const BpxRay* ray, const BpxQueryFilter* filter,
+                                          BpxQueryHit* out, uint32_t capacity) {
+    if (scene == nullptr || ray == nullptr || !validRay(*ray)) return 0;
+    QuerySetup setup(filter, true);
+    if (!setup.valid) return 0;
+    CollectAll<PxRaycastHit> hits;
+    scene->scene->raycast(toPx(ray->origin), toPx(ray->direction), ray->max_distance, hits, PxHitFlag::eDEFAULT,
+                          setup.data, setup.callback());
+    return hits.copy(out, capacity);
+}
+
+extern "C" bool bpx_scene_sweep(const BpxScene* scene, const BpxGeometry* geometry, BpxTransform pose,
+                                BpxVec3 direction, float max_distance, const BpxQueryFilter* filter,
+                                BpxQueryHit* out) {
+    if (scene == nullptr || out == nullptr) return false;
+    *out = BpxQueryHit{};
+    PxGeometryHolder holder;
+    if (!queryGeometry(geometry, pose, holder) || !isFinite(direction) || !toPx(direction).isNormalized() ||
+        !isFinite(max_distance) || max_distance < 0.0f) {
+        return false;
+    }
+    QuerySetup setup(filter, false);
+    if (!setup.valid) return false;
+    PxSweepBuffer hit;
+    if (!scene->scene->sweep(holder.any(), toPx(pose), toPx(direction), max_distance, hit, PxHitFlag::eDEFAULT,
+                             setup.data, setup.callback()) ||
+        !hit.hasBlock) {
+        return false;
+    }
+    *out = toHit(hit.block);
+    return true;
+}
+
+extern "C" uint32_t bpx_scene_overlap(const BpxScene* scene, const BpxGeometry* geometry, BpxTransform pose,
+                                      const BpxQueryFilter* filter, BpxQueryHit* out, uint32_t capacity) {
+    if (scene == nullptr) return 0;
+    PxGeometryHolder holder;
+    if (!queryGeometry(geometry, pose, holder)) return 0;
+    QuerySetup setup(filter, true);
+    if (!setup.valid) return 0;
+    CollectAll<PxOverlapHit> hits;
+    scene->scene->overlap(holder.any(), toPx(pose), hits, setup.data, setup.callback());
+    return hits.copy(out, capacity);
 }

@@ -44,6 +44,7 @@ mod dynamics;
 mod events;
 mod layers;
 mod material;
+mod query;
 mod schedule;
 mod sync;
 
@@ -64,6 +65,7 @@ pub use events::{
 };
 pub use layers::{CollisionLayers, LayerMask, PhysicsLayer};
 pub use material::{CombineMode, DefaultMaterial, PhysicsMaterial};
+pub use query::{QueryFilter, RayCast, RayHit, ShapeHit, SpatialQuery};
 pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
 
 /// Commonly used types.
@@ -75,9 +77,9 @@ pub mod prelude {
         ContactsReported, DefaultMaterial, Gravity, GravityScale, LayerMask, LinearDamping,
         LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed,
         PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
-        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
-        ReportContacts, RigidBody, Sensor, SensorEntered, SensorExited, SleepThreshold, Sleeping,
-        Solver, SpeculativeCcd,
+        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems, QueryFilter,
+        RayCast, RayHit, ReportContacts, RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit,
+        SleepThreshold, Sleeping, Solver, SpatialQuery, SpeculativeCcd,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -198,6 +200,10 @@ impl Plugin for PhysicsPlugin {
             .register_type::<CollisionEvents>()
             .register_type::<ReportContacts>()
             .register_type::<CollidingEntities>()
+            .register_type::<QueryFilter>()
+            .register_type::<RayCast>()
+            .register_type::<RayHit>()
+            .register_type::<ShapeHit>()
             .add_message::<CollisionStarted>()
             .add_message::<CollisionEnded>()
             .add_message::<SensorEntered>()

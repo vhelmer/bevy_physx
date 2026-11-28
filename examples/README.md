@@ -16,6 +16,7 @@ cargo run --release --example cube_stacks
 | `restitution` | Bounciness from 0 to 1 and combine modes |
 | `fixed_timestep` | Physics driven by Bevy's fixed timestep at a custom rate |
 | `detect_contacts` | Collision events, a sensor and `CollidingEntities` |
+| `raycast` | `SpatialQuery`: picking under the cursor and a batch of rays |
 
 Controls in every example: drag with the left or right mouse button to orbit, scroll to
 zoom, `Space` to pause, `F1` to toggle the PhysX debug render, `Esc` to quit.

@@ -139,11 +139,47 @@ pub(crate) fn shape_desc(
     density: f32,
 ) -> Result<(ShapeDesc, Option<&'static str>), String> {
     let (scale, rotation, translation) = collider_world.to_scale_rotation_translation();
+    if matches!(collider, Collider::HalfSpace(_)) && body_kind != RigidBody::Static {
+        return Err("half-space colliders can only belong to static bodies".into());
+    }
+    let (geometry, shape_rotation, warning) = geometry(collider, scale)?;
+
+    if !(density.is_finite() && density > 0.0) {
+        return Err(format!("collider density must be positive, got {density}"));
+    }
+    if !(rotation.is_finite() && translation.is_finite()) {
+        return Err("collider transform is not finite".into());
+    }
+    let inverse = body_pose.rotation.inverse();
+    let local_pose = Isometry3d {
+        rotation: inverse * rotation * shape_rotation,
+        translation: (inverse * (translation - Vec3::from(body_pose.translation))).into(),
+    };
+    Ok((
+        ShapeDesc {
+            geometry,
+            local_pose,
+            material,
+            density,
+            sensor: false,
+            filter: ShapeFilter::default(),
+        },
+        warning,
+    ))
+}
+
+/// The PhysX geometry of `collider` at `scale`, the rotation that maps the PhysX
+/// convention onto the collider's (capsules along Y, half-spaces along their normal),
+/// and an optional warning about scale that could not be represented exactly.
+pub(crate) fn geometry(
+    collider: &Collider,
+    scale: Vec3,
+) -> Result<(Geometry, Quat, Option<&'static str>), String> {
     let scale = scale.abs();
     let mut warning = None;
     let uniform = |a: f32, b: f32| (a - b).abs() <= 1e-4 * a.max(b);
 
-    let (geometry, shape_rotation) = match *collider {
+    let (geometry, rotation) = match *collider {
         Collider::Sphere(s) => {
             if !(uniform(scale.x, scale.y) && uniform(scale.y, scale.z)) {
                 warning = Some("non-uniform scale on a sphere; using the largest axis");
@@ -181,9 +217,6 @@ pub(crate) fn shape_desc(
             }
         }
         Collider::HalfSpace(plane) => {
-            if body_kind != RigidBody::Static {
-                return Err("half-space colliders can only belong to static bodies".into());
-            }
             // PhysX planes are `x = 0` with normal +X; rotate X onto the normal.
             (
                 Geometry::Plane,
@@ -191,29 +224,7 @@ pub(crate) fn shape_desc(
             )
         }
     };
-
-    if !(density.is_finite() && density > 0.0) {
-        return Err(format!("collider density must be positive, got {density}"));
-    }
-    if !(rotation.is_finite() && translation.is_finite()) {
-        return Err("collider transform is not finite".into());
-    }
-    let inverse = body_pose.rotation.inverse();
-    let local_pose = Isometry3d {
-        rotation: inverse * rotation * shape_rotation,
-        translation: (inverse * (translation - Vec3::from(body_pose.translation))).into(),
-    };
-    Ok((
-        ShapeDesc {
-            geometry,
-            local_pose,
-            material,
-            density,
-            sensor: false,
-            filter: ShapeFilter::default(),
-        },
-        warning,
-    ))
+    Ok((geometry, rotation, warning))
 }
 
 fn positive(what: &str, value: f32) -> Result<(), String> {
