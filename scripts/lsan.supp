@@ -1,0 +1,6 @@
+# LeakSanitizer suppressions for the sanitizer CI job.
+# Only add entries for intentional, process-lifetime allocations in dependencies,
+# with a comment explaining why. Never suppress bevy_physx5 or PhysX allocations.
+
+# bevy_reflect caches `&'static TypeInfo` for generic types by leaking boxes.
+leak:bevy_reflect::utility::GenericTypeCell

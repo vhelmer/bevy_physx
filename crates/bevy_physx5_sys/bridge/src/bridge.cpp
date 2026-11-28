@@ -1,0 +1,491 @@
+// bevy_physx5 bridge implementation. See bpx_bridge.h for the contract.
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+#include "bpx_bridge.h"
+
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <new>
+
+#include "PxPhysicsAPI.h"
+
+using namespace physx;
+
+static_assert(sizeof(void*) == 8, "bevy_physx5 supports 64-bit targets only");
+static_assert(sizeof(BpxVec3) == sizeof(PxVec3), "BpxVec3 layout");
+static_assert(sizeof(BpxQuat) == sizeof(PxQuat), "BpxQuat layout");
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Conversions and validation
+// ---------------------------------------------------------------------------
+
+PxVec3 toPx(const BpxVec3& v) { return PxVec3(v.x, v.y, v.z); }
+BpxVec3 fromPx(const PxVec3& v) { return BpxVec3{v.x, v.y, v.z}; }
+
+PxTransform toPx(const BpxTransform& t) {
+    return PxTransform(toPx(t.translation), PxQuat(t.rotation.x, t.rotation.y, t.rotation.z, t.rotation.w));
+}
+
+BpxTransform fromPx(const PxTransform& t) {
+    return BpxTransform{BpxQuat{t.q.x, t.q.y, t.q.z, t.q.w}, fromPx(t.p)};
+}
+
+bool isFinite(float v) { return std::isfinite(v); }
+bool isFinite(const BpxVec3& v) { return isFinite(v.x) && isFinite(v.y) && isFinite(v.z); }
+bool isPositive(float v) { return isFinite(v) && v > 0.0f; }
+
+void copyTruncated(char* dst, size_t capacity, const char* src) {
+    if (capacity == 0) return;
+    if (src == nullptr) src = "";
+    size_t len = std::strlen(src);
+    if (len >= capacity) len = capacity - 1;
+    std::memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+// ---------------------------------------------------------------------------
+// Error queue: PhysX may report from any thread, Rust drains it later.
+// ---------------------------------------------------------------------------
+
+class ErrorQueue final : public PxErrorCallback {
+public:
+    static constexpr size_t kCapacity = 256;
+
+    void reportError(PxErrorCode::Enum code, const char* message, const char* file, int line) override {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (mReports.size() >= kCapacity) {
+            mReports.pop_front();
+            ++mDropped;
+        }
+        BpxErrorReport report;
+        report.code = static_cast<uint32_t>(code);
+        report.line = line < 0 ? 0u : static_cast<uint32_t>(line);
+        report.dropped_before = mDropped;
+        mDropped = 0;
+        copyTruncated(report.message, sizeof(report.message), message);
+        copyTruncated(report.file, sizeof(report.file), file);
+        mReports.push_back(report);
+    }
+
+    bool pop(BpxErrorReport* out) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (mReports.empty()) return false;
+        *out = mReports.front();
+        mReports.pop_front();
+        return true;
+    }
+
+private:
+    std::mutex mMutex;
+    std::deque<BpxErrorReport> mReports;
+    uint32_t mDropped = 0;
+};
+
+// Process-wide state. PhysX permits one foundation per process.
+std::mutex gPhysicsMutex;
+BpxPhysics* gPhysics = nullptr;
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Opaque object definitions
+// ---------------------------------------------------------------------------
+
+struct BpxPhysics {
+    PxDefaultAllocator allocator;
+    ErrorQueue errors;
+    PxFoundation* foundation = nullptr;
+    PxPhysics* physics = nullptr;
+    PxTolerancesScale scale;
+    uint32_t refcount = 0;
+};
+
+struct BpxScene {
+    BpxPhysics* owner = nullptr;
+    PxScene* scene = nullptr;
+    PxDefaultCpuDispatcher* dispatcher = nullptr;
+    void* scratch = nullptr;
+    uint32_t scratchSize = 0;
+};
+
+// BpxActor, BpxShape and BpxMaterial are never defined: they are the PhysX objects
+// themselves, reinterpreted at the boundary.
+namespace {
+PxRigidActor* px(BpxActor* a) { return reinterpret_cast<PxRigidActor*>(a); }
+const PxRigidActor* px(const BpxActor* a) { return reinterpret_cast<const PxRigidActor*>(a); }
+PxMaterial* px(BpxMaterial* m) { return reinterpret_cast<PxMaterial*>(m); }
+const PxMaterial* px(const BpxMaterial* m) { return reinterpret_cast<const PxMaterial*>(m); }
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Versions
+// ---------------------------------------------------------------------------
+
+extern "C" uint32_t bpx_bridge_abi_version(void) { return BPX_BRIDGE_ABI_VERSION; }
+
+extern "C" uint32_t bpx_physx_version(void) { return PX_PHYSICS_VERSION; }
+
+// ---------------------------------------------------------------------------
+// Physics
+// ---------------------------------------------------------------------------
+
+extern "C" BpxStatus bpx_physics_acquire(const BpxPhysicsDesc* desc, BpxPhysics** out_physics) {
+    if (desc == nullptr || out_physics == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    if (!isPositive(desc->length_scale) || !isPositive(desc->speed_scale)) return BPX_ERR_INVALID_ARGUMENT;
+
+    std::lock_guard<std::mutex> lock(gPhysicsMutex);
+
+    if (gPhysics != nullptr) {
+        if (gPhysics->scale.length != desc->length_scale || gPhysics->scale.speed != desc->speed_scale) {
+            return BPX_ERR_INCOMPATIBLE;
+        }
+        ++gPhysics->refcount;
+        *out_physics = gPhysics;
+        return BPX_OK;
+    }
+
+    BpxPhysics* state = new (std::nothrow) BpxPhysics();
+    if (state == nullptr) return BPX_ERR_CREATION_FAILED;
+
+    state->scale.length = desc->length_scale;
+    state->scale.speed = desc->speed_scale;
+
+    state->foundation = PxCreateFoundation(PX_PHYSICS_VERSION, state->allocator, state->errors);
+    if (state->foundation == nullptr) {
+        delete state;
+        return BPX_ERR_CREATION_FAILED;
+    }
+
+    state->physics = PxCreatePhysics(PX_PHYSICS_VERSION, *state->foundation, state->scale);
+    if (state->physics == nullptr) {
+        state->foundation->release();
+        delete state;
+        return BPX_ERR_CREATION_FAILED;
+    }
+
+    if (!PxInitExtensions(*state->physics, nullptr)) {
+        state->physics->release();
+        state->foundation->release();
+        delete state;
+        return BPX_ERR_CREATION_FAILED;
+    }
+
+    state->refcount = 1;
+    gPhysics = state;
+    *out_physics = state;
+    return BPX_OK;
+}
+
+extern "C" void bpx_physics_release(BpxPhysics* physics) {
+    if (physics == nullptr) return;
+
+    std::lock_guard<std::mutex> lock(gPhysicsMutex);
+    if (physics != gPhysics || physics->refcount == 0) return;
+
+    if (--physics->refcount > 0) return;
+
+    PxCloseExtensions();
+    physics->physics->release();
+    physics->foundation->release();
+    gPhysics = nullptr;
+    delete physics;
+}
+
+extern "C" void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCounts* out_counts) {
+    if (out_counts == nullptr) return;
+    *out_counts = BpxObjectCounts{};
+    if (physics == nullptr || physics->physics == nullptr) return;
+
+    const PxPhysics& p = *physics->physics;
+    out_counts->scenes = p.getNbScenes();
+    out_counts->shapes = p.getNbShapes();
+    out_counts->materials = p.getNbMaterials();
+    out_counts->convex_meshes = p.getNbConvexMeshes();
+    out_counts->triangle_meshes = p.getNbTriangleMeshes();
+    out_counts->height_fields = p.getNbHeightFields();
+}
+
+extern "C" bool bpx_physics_pop_error(BpxPhysics* physics, BpxErrorReport* out_report) {
+    if (physics == nullptr || out_report == nullptr) return false;
+    return physics->errors.pop(out_report);
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+extern "C" BpxStatus bpx_material_create(BpxPhysics* physics, const BpxMaterialDesc* desc,
+                                         BpxMaterial** out_material) {
+    if (physics == nullptr || desc == nullptr || out_material == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    if (!isFinite(desc->static_friction) || desc->static_friction < 0.0f || !isFinite(desc->dynamic_friction) ||
+        desc->dynamic_friction < 0.0f || !isFinite(desc->restitution) || desc->restitution < 0.0f ||
+        desc->restitution > 1.0f) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+
+    PxMaterial* material =
+        physics->physics->createMaterial(desc->static_friction, desc->dynamic_friction, desc->restitution);
+    if (material == nullptr) return BPX_ERR_CREATION_FAILED;
+
+    *out_material = reinterpret_cast<BpxMaterial*>(material);
+    return BPX_OK;
+}
+
+extern "C" void bpx_material_release(BpxMaterial* material) {
+    if (material != nullptr) px(material)->release();
+}
+
+// ---------------------------------------------------------------------------
+// Scenes
+// ---------------------------------------------------------------------------
+
+extern "C" BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* desc, BpxScene** out_scene) {
+    if (physics == nullptr || desc == nullptr || out_scene == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    if (!isFinite(desc->gravity)) return BPX_ERR_INVALID_ARGUMENT;
+
+    PxSceneDesc sceneDesc(physics->physics->getTolerancesScale());
+    sceneDesc.gravity = toPx(desc->gravity);
+    sceneDesc.filterShader = PxDefaultSimulationFilterShader;
+    sceneDesc.flags |= PxSceneFlag::eENABLE_ACTIVE_ACTORS;
+    if (desc->flags & BPX_SCENE_FLAG_ENHANCED_DETERMINISM) sceneDesc.flags |= PxSceneFlag::eENABLE_ENHANCED_DETERMINISM;
+    if (desc->flags & BPX_SCENE_FLAG_ENABLE_CCD) sceneDesc.flags |= PxSceneFlag::eENABLE_CCD;
+
+    switch (desc->solver) {
+        case BPX_SOLVER_PGS: sceneDesc.solverType = PxSolverType::ePGS; break;
+        case BPX_SOLVER_TGS: sceneDesc.solverType = PxSolverType::eTGS; break;
+        default: return BPX_ERR_INVALID_ARGUMENT;
+    }
+
+    switch (desc->broad_phase) {
+        case BPX_BROAD_PHASE_PABP: sceneDesc.broadPhaseType = PxBroadPhaseType::ePABP; break;
+        case BPX_BROAD_PHASE_ABP: sceneDesc.broadPhaseType = PxBroadPhaseType::eABP; break;
+        case BPX_BROAD_PHASE_SAP: sceneDesc.broadPhaseType = PxBroadPhaseType::eSAP; break;
+        default: return BPX_ERR_INVALID_ARGUMENT;
+    }
+
+    BpxScene* state = new (std::nothrow) BpxScene();
+    if (state == nullptr) return BPX_ERR_CREATION_FAILED;
+    state->owner = physics;
+
+    state->dispatcher = PxDefaultCpuDispatcherCreate(desc->worker_threads);
+    if (state->dispatcher == nullptr) {
+        delete state;
+        return BPX_ERR_CREATION_FAILED;
+    }
+    sceneDesc.cpuDispatcher = state->dispatcher;
+
+    if (!sceneDesc.isValid()) {
+        state->dispatcher->release();
+        delete state;
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+
+    state->scene = physics->physics->createScene(sceneDesc);
+    if (state->scene == nullptr) {
+        state->dispatcher->release();
+        delete state;
+        return BPX_ERR_CREATION_FAILED;
+    }
+
+    if (desc->scratch_blocks > 0) {
+        // PhysX requires 16-byte alignment and a multiple of 16 KiB.
+        const size_t size = static_cast<size_t>(desc->scratch_blocks) * 16u * 1024u;
+        state->scratch = physics->allocator.allocate(size, "bevy_physx5 scratch", __FILE__, __LINE__);
+        if (state->scratch != nullptr) state->scratchSize = static_cast<uint32_t>(size);
+    }
+
+    *out_scene = state;
+    return BPX_OK;
+}
+
+extern "C" void bpx_scene_release(BpxScene* scene) {
+    if (scene == nullptr) return;
+    // The dispatcher must outlive the scene.
+    if (scene->scene != nullptr) scene->scene->release();
+    if (scene->dispatcher != nullptr) scene->dispatcher->release();
+    if (scene->scratch != nullptr) scene->owner->allocator.deallocate(scene->scratch);
+    delete scene;
+}
+
+extern "C" BpxStatus bpx_scene_step(BpxScene* scene, float dt) {
+    if (scene == nullptr || !isPositive(dt)) return BPX_ERR_INVALID_ARGUMENT;
+
+    if (!scene->scene->simulate(dt, nullptr, scene->scratch, scene->scratchSize)) return BPX_ERR_SIMULATION;
+
+    PxU32 errorState = 0;
+    if (!scene->scene->fetchResults(true, &errorState) || errorState != 0) return BPX_ERR_SIMULATION;
+    return BPX_OK;
+}
+
+extern "C" uint32_t bpx_scene_rigid_actor_count(const BpxScene* scene) {
+    if (scene == nullptr) return 0;
+    return scene->scene->getNbActors(PxActorTypeFlag::eRIGID_STATIC | PxActorTypeFlag::eRIGID_DYNAMIC);
+}
+
+extern "C" void bpx_scene_set_gravity(BpxScene* scene, BpxVec3 gravity) {
+    if (scene == nullptr || !isFinite(gravity)) return;
+    scene->scene->setGravity(toPx(gravity));
+}
+
+extern "C" BpxVec3 bpx_scene_get_gravity(const BpxScene* scene) {
+    if (scene == nullptr) return BpxVec3{0.0f, 0.0f, 0.0f};
+    return fromPx(scene->scene->getGravity());
+}
+
+extern "C" uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out, uint32_t capacity) {
+    if (scene == nullptr) return 0;
+
+    PxU32 count = 0;
+    PxActor** actors = scene->scene->getActiveActors(count);
+    if (out == nullptr) return count;
+
+    const PxU32 n = count < capacity ? count : capacity;
+    for (PxU32 i = 0; i < n; ++i) {
+        // Active actors are always rigid bodies or articulation links (both PxRigidActor).
+        const PxRigidActor* actor = static_cast<const PxRigidActor*>(actors[i]);
+        out[i].user_data = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(actor->userData));
+        out[i].pose = fromPx(actor->getGlobalPose());
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// Actors and shapes
+// ---------------------------------------------------------------------------
+
+extern "C" BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc, BpxActor** out_actor) {
+    if (scene == nullptr || desc == nullptr || out_actor == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+
+    const PxTransform pose = toPx(desc->pose);
+    if (!pose.isValid()) return BPX_ERR_INVALID_ARGUMENT;
+
+    PxPhysics& physics = *scene->owner->physics;
+    PxRigidActor* actor = nullptr;
+
+    switch (desc->body_type) {
+        case BPX_BODY_STATIC: actor = physics.createRigidStatic(pose); break;
+        case BPX_BODY_DYNAMIC: actor = physics.createRigidDynamic(pose); break;
+        case BPX_BODY_KINEMATIC: {
+            PxRigidDynamic* body = physics.createRigidDynamic(pose);
+            if (body != nullptr) body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
+            actor = body;
+            break;
+        }
+        default: return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (actor == nullptr) return BPX_ERR_CREATION_FAILED;
+
+    actor->userData = reinterpret_cast<void*>(static_cast<uintptr_t>(desc->user_data));
+
+    if (!scene->scene->addActor(*actor)) {
+        actor->release();
+        return BPX_ERR_CREATION_FAILED;
+    }
+
+    *out_actor = reinterpret_cast<BpxActor*>(actor);
+    return BPX_OK;
+}
+
+extern "C" void bpx_actor_release(BpxActor* actor) {
+    if (actor != nullptr) px(actor)->release();
+}
+
+extern "C" BpxTransform bpx_actor_get_pose(const BpxActor* actor) {
+    if (actor == nullptr) return fromPx(PxTransform(PxIdentity));
+    return fromPx(px(actor)->getGlobalPose());
+}
+
+extern "C" uint64_t bpx_actor_get_user_data(const BpxActor* actor) {
+    if (actor == nullptr) return 0;
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(px(actor)->userData));
+}
+
+namespace {
+PxRigidBody* asBody(BpxActor* actor) {
+    return actor == nullptr ? nullptr : px(actor)->is<PxRigidBody>();
+}
+const PxRigidBody* asBody(const BpxActor* actor) {
+    return actor == nullptr ? nullptr : px(actor)->is<PxRigidBody>();
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_actor_update_mass_from_density(BpxActor* actor, float density) {
+    PxRigidBody* body = asBody(actor);
+    if (body == nullptr || !isPositive(density)) return BPX_ERR_INVALID_ARGUMENT;
+    return PxRigidBodyExt::updateMassAndInertia(*body, density) ? BPX_OK : BPX_ERR_INVALID_ARGUMENT;
+}
+
+extern "C" BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass) {
+    const PxRigidBody* body = asBody(actor);
+    if (body == nullptr || out_mass == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    *out_mass = body->getMass();
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_get_linear_velocity(const BpxActor* actor, BpxVec3* out_velocity) {
+    const PxRigidBody* body = asBody(actor);
+    if (body == nullptr || out_velocity == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    *out_velocity = fromPx(body->getLinearVelocity());
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc* desc, BpxShape** out_shape) {
+    if (actor == nullptr || desc == nullptr || desc->material == nullptr || out_shape == nullptr) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+
+    const PxTransform localPose = toPx(desc->local_pose);
+    if (!localPose.isValid()) return BPX_ERR_INVALID_ARGUMENT;
+
+    PxShapeFlags flags;
+    if (desc->flags & BPX_SHAPE_FLAG_SIMULATION) flags |= PxShapeFlag::eSIMULATION_SHAPE;
+    if (desc->flags & BPX_SHAPE_FLAG_SCENE_QUERY) flags |= PxShapeFlag::eSCENE_QUERY_SHAPE;
+    if (desc->flags & BPX_SHAPE_FLAG_TRIGGER) flags |= PxShapeFlag::eTRIGGER_SHAPE;
+    if (desc->flags & BPX_SHAPE_FLAG_VISUALIZATION) flags |= PxShapeFlag::eVISUALIZATION;
+    // PhysX rejects shapes that are both simulation and trigger shapes.
+    if ((desc->flags & BPX_SHAPE_FLAG_SIMULATION) && (desc->flags & BPX_SHAPE_FLAG_TRIGGER)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+
+    const float* p = desc->geometry.params;
+    PxShape* shape = nullptr;
+    const PxMaterial& material = *px(desc->material);
+    PxRigidActor& rigid = *px(actor);
+
+    switch (desc->geometry.kind) {
+        case BPX_GEOMETRY_SPHERE: {
+            if (!isPositive(p[0])) return BPX_ERR_INVALID_ARGUMENT;
+            shape = PxRigidActorExt::createExclusiveShape(rigid, PxSphereGeometry(p[0]), material, flags);
+            break;
+        }
+        case BPX_GEOMETRY_BOX: {
+            if (!isPositive(p[0]) || !isPositive(p[1]) || !isPositive(p[2])) return BPX_ERR_INVALID_ARGUMENT;
+            shape = PxRigidActorExt::createExclusiveShape(rigid, PxBoxGeometry(p[0], p[1], p[2]), material, flags);
+            break;
+        }
+        case BPX_GEOMETRY_CAPSULE: {
+            if (!isPositive(p[0]) || !isPositive(p[1])) return BPX_ERR_INVALID_ARGUMENT;
+            shape = PxRigidActorExt::createExclusiveShape(rigid, PxCapsuleGeometry(p[0], p[1]), material, flags);
+            break;
+        }
+        case BPX_GEOMETRY_PLANE: {
+            if (rigid.getConcreteType() != PxConcreteType::eRIGID_STATIC) return BPX_ERR_INVALID_ARGUMENT;
+            shape = PxRigidActorExt::createExclusiveShape(rigid, PxPlaneGeometry(), material, flags);
+            break;
+        }
+        default: return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (shape == nullptr) return BPX_ERR_CREATION_FAILED;
+
+    shape->setLocalPose(localPose);
+    shape->userData = reinterpret_cast<void*>(static_cast<uintptr_t>(desc->user_data));
+
+    *out_shape = reinterpret_cast<BpxShape*>(shape);
+    return BPX_OK;
+}

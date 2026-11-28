@@ -1,0 +1,287 @@
+/*
+ * bevy_physx5 bridge: a small C ABI over the NVIDIA PhysX SDK.
+ *
+ * Design rules (see docs/architecture.md and docs/adr/0001-own-physx-bindings.md):
+ *  - Only POD structs, fixed-width integers and opaque pointers cross this boundary.
+ *  - Enumerations are plain uint32_t values with #define-style constants, so the
+ *    Rust side never has to trust an out-of-range C enum.
+ *  - No C++ exception and no Rust callback crosses this boundary. Every PhysX
+ *    callback interface is implemented in C++ and buffers its data for Rust to drain.
+ *  - Functions that can fail return a BpxStatus; out-parameters are written only on
+ *    BPX_OK.
+ *  - Thread safety: a BpxScene and the objects inside it must not be mutated
+ *    concurrently with any other access to the same scene. Concurrent read-only
+ *    access is allowed. BpxPhysics functions are thread-safe.
+ *
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ */
+#ifndef BPX_BRIDGE_H
+#define BPX_BRIDGE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Incremented on every incompatible change of this header. */
+#define BPX_BRIDGE_ABI_VERSION 1u
+
+/* ------------------------------------------------------------------------- */
+/* Basic types                                                               */
+/* ------------------------------------------------------------------------- */
+
+typedef struct BpxVec3 {
+    float x;
+    float y;
+    float z;
+} BpxVec3;
+
+/* Unit quaternion, (x, y, z) imaginary part, w real part. */
+typedef struct BpxQuat {
+    float x;
+    float y;
+    float z;
+    float w;
+} BpxQuat;
+
+/* Rigid transform without scale. */
+typedef struct BpxTransform {
+    BpxQuat rotation;
+    BpxVec3 translation;
+} BpxTransform;
+
+typedef uint32_t BpxStatus;
+#define BPX_OK 0u
+/* An argument was null, out of range or not finite. */
+#define BPX_ERR_INVALID_ARGUMENT 1u
+/* PhysX refused to create the object; details are in the error queue. */
+#define BPX_ERR_CREATION_FAILED 2u
+/* A shared object already exists with incompatible settings. */
+#define BPX_ERR_INCOMPATIBLE 3u
+/* simulate() or fetchResults() failed; details are in the error queue. */
+#define BPX_ERR_SIMULATION 4u
+
+/* ------------------------------------------------------------------------- */
+/* Versions                                                                  */
+/* ------------------------------------------------------------------------- */
+
+/* BPX_BRIDGE_ABI_VERSION of the compiled bridge. */
+uint32_t bpx_bridge_abi_version(void);
+
+/* PX_PHYSICS_VERSION of the linked SDK: (major << 24) | (minor << 16) | (bugfix << 8). */
+uint32_t bpx_physx_version(void);
+
+/* ------------------------------------------------------------------------- */
+/* Physics (process-wide foundation + PxPhysics)                             */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * PhysX allows a single foundation per process, so BpxPhysics is a reference-counted
+ * process-wide object. Every bpx_physics_acquire() that returns BPX_OK must be
+ * matched by exactly one bpx_physics_release().
+ */
+typedef struct BpxPhysics BpxPhysics;
+
+typedef struct BpxPhysicsDesc {
+    /* PxTolerancesScale::length: typical object size in simulation units. > 0. */
+    float length_scale;
+    /* PxTolerancesScale::speed: typical object speed in units per second. > 0. */
+    float speed_scale;
+} BpxPhysicsDesc;
+
+/*
+ * Returns the shared physics object, creating it on first use. Fails with
+ * BPX_ERR_INCOMPATIBLE if it already exists with different tolerances.
+ */
+BpxStatus bpx_physics_acquire(const BpxPhysicsDesc* desc, BpxPhysics** out_physics);
+
+/* Drops one reference. The last release destroys PhysX; all scenes, actors,
+ * shapes and materials must have been released before that. */
+void bpx_physics_release(BpxPhysics* physics);
+
+/* Counts of SDK-level objects that are still alive, for leak checks. */
+typedef struct BpxObjectCounts {
+    uint32_t scenes;
+    uint32_t shapes;
+    uint32_t materials;
+    uint32_t convex_meshes;
+    uint32_t triangle_meshes;
+    uint32_t height_fields;
+} BpxObjectCounts;
+
+void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCounts* out_counts);
+
+/* ------------------------------------------------------------------------- */
+/* Error reports                                                             */
+/* ------------------------------------------------------------------------- */
+
+/* PxErrorCode values (bit flags in PhysX; a report carries exactly one). */
+#define BPX_ERROR_DEBUG_INFO 1u
+#define BPX_ERROR_DEBUG_WARNING 2u
+#define BPX_ERROR_INVALID_PARAMETER 4u
+#define BPX_ERROR_INVALID_OPERATION 8u
+#define BPX_ERROR_OUT_OF_MEMORY 16u
+#define BPX_ERROR_INTERNAL_ERROR 32u
+#define BPX_ERROR_ABORT 64u
+#define BPX_ERROR_PERF_WARNING 128u
+
+#define BPX_ERROR_MESSAGE_CAPACITY 512u
+#define BPX_ERROR_FILE_CAPACITY 192u
+
+typedef struct BpxErrorReport {
+    uint32_t code;
+    uint32_t line;
+    /* Number of reports dropped before this one because the queue was full. */
+    uint32_t dropped_before;
+    /* NUL-terminated, truncated to capacity. */
+    char message[BPX_ERROR_MESSAGE_CAPACITY];
+    char file[BPX_ERROR_FILE_CAPACITY];
+} BpxErrorReport;
+
+/*
+ * PhysX reports errors from any thread; the bridge queues them (bounded). Pops the
+ * oldest report into out_report and returns true, or returns false if the queue is
+ * empty.
+ */
+bool bpx_physics_pop_error(BpxPhysics* physics, BpxErrorReport* out_report);
+
+/* ------------------------------------------------------------------------- */
+/* Materials                                                                 */
+/* ------------------------------------------------------------------------- */
+
+typedef struct BpxMaterial BpxMaterial;
+
+typedef struct BpxMaterialDesc {
+    float static_friction;  /* >= 0 */
+    float dynamic_friction; /* >= 0 */
+    float restitution;      /* [0, 1] */
+} BpxMaterialDesc;
+
+BpxStatus bpx_material_create(BpxPhysics* physics, const BpxMaterialDesc* desc,
+                              BpxMaterial** out_material);
+
+/* Drops the caller's reference. Shapes using the material keep it alive. */
+void bpx_material_release(BpxMaterial* material);
+
+/* ------------------------------------------------------------------------- */
+/* Scenes                                                                    */
+/* ------------------------------------------------------------------------- */
+
+typedef struct BpxScene BpxScene;
+
+#define BPX_SOLVER_PGS 0u
+#define BPX_SOLVER_TGS 1u
+
+#define BPX_BROAD_PHASE_PABP 0u
+#define BPX_BROAD_PHASE_ABP 1u
+#define BPX_BROAD_PHASE_SAP 2u
+
+#define BPX_SCENE_FLAG_ENHANCED_DETERMINISM (1u << 0)
+#define BPX_SCENE_FLAG_ENABLE_CCD (1u << 1)
+
+typedef struct BpxSceneDesc {
+    BpxVec3 gravity;
+    /* Worker threads of the scene's CPU dispatcher. 0 runs all simulation tasks on
+     * the thread that calls bpx_scene_step(). */
+    uint32_t worker_threads;
+    uint32_t solver;      /* BPX_SOLVER_* */
+    uint32_t broad_phase; /* BPX_BROAD_PHASE_* */
+    uint32_t flags;       /* BPX_SCENE_FLAG_* */
+    /* Size of the simulation scratch block in 16 KiB units; 0 disables it. */
+    uint32_t scratch_blocks;
+} BpxSceneDesc;
+
+/* Active-actor reporting is always enabled. */
+BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* desc, BpxScene** out_scene);
+
+/* Releases the scene. All actors created in it must have been released first. */
+void bpx_scene_release(BpxScene* scene);
+
+/* Runs simulate(dt) followed by a blocking fetchResults(). dt must be finite and > 0. */
+BpxStatus bpx_scene_step(BpxScene* scene, float dt);
+
+/* Number of rigid actors (static and dynamic) in the scene. */
+uint32_t bpx_scene_rigid_actor_count(const BpxScene* scene);
+
+void bpx_scene_set_gravity(BpxScene* scene, BpxVec3 gravity);
+BpxVec3 bpx_scene_get_gravity(const BpxScene* scene);
+
+typedef struct BpxActiveActor {
+    uint64_t user_data;
+    BpxTransform pose;
+} BpxActiveActor;
+
+/*
+ * Copies the actors that moved during the last step (at most `capacity` entries)
+ * into `out`, and returns the total number of active actors. If the return value is
+ * greater than `capacity`, call again with a larger buffer. Valid until the next step.
+ */
+uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out, uint32_t capacity);
+
+/* ------------------------------------------------------------------------- */
+/* Rigid actors and shapes                                                   */
+/* ------------------------------------------------------------------------- */
+
+typedef struct BpxActor BpxActor;
+typedef struct BpxShape BpxShape;
+
+#define BPX_BODY_STATIC 0u
+#define BPX_BODY_DYNAMIC 1u
+#define BPX_BODY_KINEMATIC 2u
+
+typedef struct BpxActorDesc {
+    uint32_t body_type; /* BPX_BODY_* */
+    BpxTransform pose;
+    /* Opaque value returned in events and queries (the ECS entity). */
+    uint64_t user_data;
+} BpxActorDesc;
+
+/* Creates the actor and inserts it into the scene. */
+BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc, BpxActor** out_actor);
+
+/* Removes the actor from its scene and releases it together with its shapes. */
+void bpx_actor_release(BpxActor* actor);
+
+BpxTransform bpx_actor_get_pose(const BpxActor* actor);
+uint64_t bpx_actor_get_user_data(const BpxActor* actor);
+
+/* Dynamic and kinematic bodies only. */
+BpxStatus bpx_actor_update_mass_from_density(BpxActor* actor, float density);
+BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass);
+BpxStatus bpx_actor_get_linear_velocity(const BpxActor* actor, BpxVec3* out_velocity);
+
+#define BPX_GEOMETRY_SPHERE 0u  /* params[0] = radius */
+#define BPX_GEOMETRY_BOX 1u     /* params[0..3] = half extents */
+#define BPX_GEOMETRY_CAPSULE 2u /* params[0] = radius, params[1] = half height (along X) */
+#define BPX_GEOMETRY_PLANE 3u   /* plane x = 0 with normal +X; static actors only */
+
+typedef struct BpxGeometry {
+    uint32_t kind; /* BPX_GEOMETRY_* */
+    float params[3];
+} BpxGeometry;
+
+#define BPX_SHAPE_FLAG_SIMULATION (1u << 0)
+#define BPX_SHAPE_FLAG_SCENE_QUERY (1u << 1)
+#define BPX_SHAPE_FLAG_TRIGGER (1u << 2)
+#define BPX_SHAPE_FLAG_VISUALIZATION (1u << 3)
+
+typedef struct BpxShapeDesc {
+    BpxGeometry geometry;
+    BpxTransform local_pose;
+    const BpxMaterial* material;
+    uint32_t flags; /* BPX_SHAPE_FLAG_* */
+    uint64_t user_data;
+} BpxShapeDesc;
+
+/* Creates a shape owned exclusively by `actor`. The returned pointer stays valid until
+ * the shape is detached or the actor is released. */
+BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc* desc, BpxShape** out_shape);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* BPX_BRIDGE_H */

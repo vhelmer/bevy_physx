@@ -1,3 +1,31 @@
+## Unreleased - bevy_physx5 0.10.0 - bevy 0.20
+
+The crate is renamed to `bevy_physx5` and rewritten from scratch. The 0.9.0 code is kept
+in `legacy/` as a porting reference. See `docs/roadmap.md`.
+
+### Added
+
+ - Cargo workspace with `bevy_physx5` (plugin) and `bevy_physx5_sys` (FFI)
+ - NVIDIA PhysX SDK 5.13.0, vendored and built from source with CMake; no
+   `physx-sys`, packman or libclang needed
+ - a C++ bridge with a C ABI, in which PhysX errors are queued and drained by Rust
+   instead of running Rust code inside PhysX callbacks
+ - `PhysicsPlugin`: creates a PhysX scene and steps it in `FixedPostUpdate`, with the
+   `PhysicsSchedule` and the ordered `PhysicsSystems` sets
+ - `Gravity` and `PhysicsStats` resources
+ - PhysX error and warning reports forwarded to `log` under the `physx` target
+ - headless integration tests, a leak test, and CI with sanitizers
+
+### Changed
+
+ - updated Bevy to 0.20
+ - license is now `MIT OR Apache-2.0` (the inherited code stays available under MIT)
+
+### Removed
+
+ - all 0.9.0 features (rigid bodies, shapes, articulations, raycasts, examples) until
+   they are rebuilt on the new architecture
+
 ## 0.9.0 - bevy 0.17 - 2025-10-12
 
 ### Changed

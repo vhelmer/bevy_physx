@@ -1,0 +1,23 @@
+[package]
+name = "bevy_physx5"
+description = "NVIDIA PhysX 5 physics for the Bevy game engine"
+documentation = "https://docs.rs/bevy_physx5"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bevy_physx5_sys.workspace = true
+bevy = { workspace = true, features = ["std", "bevy_log"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+bevy = { workspace = true, features = ["std", "bevy_log"] }

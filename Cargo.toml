@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/bevy_physx5", "crates/bevy_physx5_sys"]
+exclude = ["legacy"]
+
+[workspace.package]
+version = "0.10.0-dev"
+edition = "2024"
+rust-version = "1.97.1" # follows Bevy's MSRV
+license = "MIT OR Apache-2.0"
+authors = [
+    "Alex Kocharin <alex@kocharin.ru>", # original bevy_mod_physx author
+    "bevy_physx5 contributors",
+]
+repository = "https://github.com/vhelmer/bevy_physx"
+keywords = ["bevy", "physx", "physics", "gamedev", "gpu"]
+categories = ["game-development", "simulation"]
+
+[workspace.dependencies]
+bevy_physx5_sys = { path = "crates/bevy_physx5_sys", version = "0.10.0-dev" }
+bevy = { version = "0.20.1", default-features = false }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+semicolon_if_nothing_returned = "warn"
+manual_assert = "warn"
+# Bevy systems routinely take many parameters and complex query types.
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[profile.dev.package."*"]
+# Dependencies (Bevy) are much faster to run optimized; our own crates stay debuggable.
+opt-level = 2

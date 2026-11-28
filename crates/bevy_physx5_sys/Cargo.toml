@@ -1,0 +1,35 @@
+[package]
+name = "bevy_physx5_sys"
+description = "Vendored NVIDIA PhysX 5 SDK and the C ABI bridge used by bevy_physx5"
+documentation = "https://docs.rs/bevy_physx5_sys"
+readme = "README.md"
+links = "physx5"
+build = "build.rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+keywords = ["physx", "physics", "ffi", "bindings"]
+categories = ["external-ffi-bindings", "game-development", "simulation"]
+include = [
+    "/build.rs",
+    "/src/**",
+    "/tests/**",
+    "/bridge/**",
+    "/physx/**",
+    "/README.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+]
+
+[build-dependencies]
+cc = "1.2"
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+# build.rs skips the native build on docs.rs; bindings are pre-generated.
+targets = ["x86_64-unknown-linux-gnu"]
