@@ -49,8 +49,10 @@ jobs:
       - name: Install build tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y cmake ninja-build
-      - run: cargo test --workspace
-      - run: cargo test --workspace --release
+      - run: scripts/ci-test.sh --workspace
+        shell: bash
+      - run: scripts/ci-test.sh --workspace --release
+        shell: bash
       - run: cargo doc --workspace --no-deps
 
   msrv:
