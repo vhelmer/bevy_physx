@@ -94,7 +94,8 @@ components fill in defaults.
 | Body | `RigidBody::{Dynamic, Kinematic, Static}`. It requires `Transform`, `LinearVelocity`, `AngularVelocity` and internal handle components. |
 | Collider | `Collider` (from Bevy primitives, or a handle to a cooked `ColliderMesh` asset), `PhysicsMaterial` (friction, restitution, combine modes; deduplicated internally by value), `Sensor`, `CollisionLayers`, `ColliderDensity` |
 | Mass | `Mass`, `CenterOfMass`, `AngularInertia`. When absent, they are computed from colliders. |
-| Motion | `LinearDamping`, `AngularDamping`, `MaxLinearSpeed`, `MaxAngularSpeed`, `LockedAxes`, `Ccd`, `GravityScale` |
+| Motion | `LinearDamping`, `AngularDamping`, `MaxLinearSpeed`, `MaxAngularSpeed`, `LockedAxes`, `Ccd`, `SpeculativeCcd`, `GravityScale` |
+| Events | `CollisionEvents` and `ReportContacts` (opt-in markers on colliders), `CollidingEntities` (maintained by physics) |
 | Forces | `ConstantForce` and `ConstantTorque` for persistent forces. Impulses are one-shot commands (`commands.entity(e).apply_impulse(..)`) and are never re-applied. |
 | Sleep | `Sleeping` (read-only marker maintained by physics), `SleepThreshold`, and the `WakeUp` / `PutToSleep` commands |
 | Joints | A joint is its own entity holding `FixedJoint`, `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` or `D6Joint`, each with `body1`/`body2` entities, local frames, limits, drives and break force |
@@ -168,8 +169,8 @@ this order:
 4. **`ReadBackend`**: read the **active actors** list, then write `Transform`, the
    velocities and the `Sleeping` markers only for bodies that moved or changed state.
 5. **`Events`**: drain the bridge's event buffers into `Message`s and entity-targeted
-   observer events (`CollisionStart`, `CollisionEnd`, `TriggerEnter`, `TriggerExit`,
-   `JointBroken`).
+   observer events (`CollisionStarted`, `CollisionEnded`, `SensorEntered`,
+   `SensorExited`, `ContactsReported`, and later `JointBroken`).
 
 Users order their own systems against these sets. A later, optional
 **overlapped step** runs `simulate` at the end of one fixed tick and `fetchResults`
@@ -194,13 +195,21 @@ before writing our own.
 
 ## Events and filtering
 
-- The bridge's `PxSimulationEventCallback` copies contact and trigger pairs into
-  pre-allocated POD buffers during `fetchResults`. These hold entity bits, shape IDs,
-  flags, aggregated impulse, and contact points when requested. No Rust code runs
-  inside PhysX callbacks.
+See ADR 0006.
+
+- The bridge's `PxSimulationEventCallback` copies contact and trigger pairs into POD
+  buffers during `fetchResults`. These hold the entity bits of both colliders and
+  bodies, the start, persist and end flags, and contact points with normal impulses
+  when requested. No Rust code runs inside PhysX callbacks. Shapes released before
+  the step are resolved from a per-scene table, never through their dangling
+  pointers.
 - The default filter shader lives in C++. It reads `CollisionLayers` from
   `PxFilterData` (memberships and filters bitmasks) and reads event-reporting flags
-  from the remaining words. It is GPU-compatible.
+  from the third word. Rejected pairs are suppressed, not killed, so changed layers
+  take effect in the next step. It is GPU-compatible.
+- Events are opt-in per collider (`CollisionEvents`, `ReportContacts`). Sensors always
+  report. Each event is a `Message` once per pair and an `EntityEvent` on each
+  participating collider that still exists, which sees itself as `collider1`.
 - Per-pair user hooks (`PxSimulationFilterCallback`, contact modification) are opt-in.
   They are `Send + Sync` Rust callbacks with no `World` access, and they are
   documented as running on PhysX worker threads.

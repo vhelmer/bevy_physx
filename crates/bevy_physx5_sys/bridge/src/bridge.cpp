@@ -11,6 +11,8 @@
 #include <deque>
 #include <mutex>
 #include <new>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "PxPhysicsAPI.h"
@@ -96,18 +98,98 @@ private:
 // for Rust to drain after the step.
 // ---------------------------------------------------------------------------
 
+uint64_t userData(const void* p) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)); }
+
 class SimulationEvents final : public PxSimulationEventCallback {
 public:
     std::vector<BpxSleepEvent> sleep;
+    std::vector<BpxContactEvent> contacts;
+    std::vector<BpxContactPoint> points;
+    std::vector<BpxTriggerEvent> triggers;
+
+    // Shapes released since the last step, with their user data and their actor's.
+    // PhysX reports lost touches of removed shapes with dangling pointers, so they are
+    // resolved here instead. The first entry for an address wins: a later shape at the
+    // same address was created after the step and cannot have touched anything.
+    std::unordered_map<const PxShape*, std::pair<uint64_t, uint64_t>> removed;
+
+    void clear() {
+        sleep.clear();
+        contacts.clear();
+        points.clear();
+        triggers.clear();
+    }
+
+    void recordRemoved(const PxShape* shape, const PxRigidActor& actor) {
+        removed.emplace(shape, std::make_pair(userData(shape->userData), userData(actor.userData)));
+    }
 
     void onSleep(PxActor** actors, PxU32 count) override { record(actors, count, 1); }
     void onWake(PxActor** actors, PxU32 count) override { record(actors, count, 0); }
     void onConstraintBreak(PxConstraintInfo*, PxU32) override {}
-    void onContact(const PxContactPairHeader&, const PxContactPair*, PxU32) override {}
-    void onTrigger(PxTriggerPair*, PxU32) override {}
     void onAdvance(const PxRigidBody* const*, const PxTransform*, const PxU32) override {}
 
+    void onContact(const PxContactPairHeader&, const PxContactPair* pairs, PxU32 count) override {
+        for (PxU32 i = 0; i < count; ++i) {
+            const PxContactPair& pair = pairs[i];
+            BpxContactEvent event{};
+            resolve(pair.shapes[0], pair.flags.isSet(PxContactPairFlag::eREMOVED_SHAPE_0), event.collider0,
+                    event.body0);
+            resolve(pair.shapes[1], pair.flags.isSet(PxContactPairFlag::eREMOVED_SHAPE_1), event.collider1,
+                    event.body1);
+            if (pair.events.isSet(PxPairFlag::eNOTIFY_TOUCH_FOUND)) event.events |= BPX_CONTACT_STARTED;
+            if (pair.events.isSet(PxPairFlag::eNOTIFY_TOUCH_PERSISTS)) event.events |= BPX_CONTACT_PERSISTED;
+            if (pair.events.isSet(PxPairFlag::eNOTIFY_TOUCH_LOST)) event.events |= BPX_CONTACT_ENDED;
+            if (event.events == 0) continue;
+
+            event.point_start = static_cast<uint32_t>(points.size());
+            if (pair.contactCount > 0 && pair.contactPoints != nullptr) {
+                extracted.resize(pair.contactCount);
+                const PxU32 n = pair.extractContacts(extracted.data(), pair.contactCount);
+                for (PxU32 k = 0; k < n; ++k) {
+                    const PxContactPairPoint& p = extracted[k];
+                    points.push_back(BpxContactPoint{BpxVec3{p.position.x, p.position.y, p.position.z}, p.separation,
+                                                     BpxVec3{p.normal.x, p.normal.y, p.normal.z}, p.impulse.dot(p.normal)});
+                }
+            }
+            event.point_count = static_cast<uint32_t>(points.size()) - event.point_start;
+            contacts.push_back(event);
+        }
+    }
+
+    void onTrigger(PxTriggerPair* pairs, PxU32 count) override {
+        for (PxU32 i = 0; i < count; ++i) {
+            const PxTriggerPair& pair = pairs[i];
+            BpxTriggerEvent event{};
+            resolve(pair.triggerShape, pair.flags.isSet(PxTriggerPairFlag::eREMOVED_SHAPE_TRIGGER), event.trigger,
+                    event.trigger_body);
+            resolve(pair.otherShape, pair.flags.isSet(PxTriggerPairFlag::eREMOVED_SHAPE_OTHER), event.other,
+                    event.other_body);
+            if (pair.status == PxPairFlag::eNOTIFY_TOUCH_FOUND) {
+                event.entered = 1;
+            } else if (pair.status != PxPairFlag::eNOTIFY_TOUCH_LOST) {
+                continue;
+            }
+            triggers.push_back(event);
+        }
+    }
+
 private:
+    std::vector<PxContactPairPoint> extracted;
+
+    void resolve(const PxShape* shape, bool wasRemoved, uint64_t& collider, uint64_t& body) const {
+        if (wasRemoved) {
+            const auto found = removed.find(shape);
+            if (found != removed.end()) {
+                collider = found->second.first;
+                body = found->second.second;
+            }
+            return;
+        }
+        collider = userData(shape->userData);
+        body = userData(shape->getActor()->userData);
+    }
+
     void record(PxActor** actors, PxU32 count, uint32_t asleep) {
         for (PxU32 i = 0; i < count; ++i) {
             sleep.push_back(
@@ -116,15 +198,41 @@ private:
     }
 };
 
-// Contacts for every pair, with swept CCD permitted (it only runs for bodies that
-// enable it). Trigger pairs only report overlap.
-PxFilterFlags filterShader(PxFilterObjectAttributes attributes0, PxFilterData, PxFilterObjectAttributes attributes1,
-                           PxFilterData, PxPairFlags& pairFlags, const void*, PxU32) {
-    if (PxFilterObjectIsTrigger(attributes0) || PxFilterObjectIsTrigger(attributes1)) {
+bool isDynamic(PxFilterObjectAttributes attributes) {
+    return PxGetFilterObjectType(attributes) == PxFilterObjectType::eRIGID_DYNAMIC &&
+           !PxFilterObjectIsKinematic(attributes);
+}
+
+// Filter data (BpxFilter): word0 memberships, word1 filters, word2 BPX_FILTER_* flags.
+// Pairs are suppressed rather than killed, so that changed filter data can enable them
+// again. Swept CCD is permitted everywhere; it only runs for bodies that enable it.
+PxFilterFlags filterShader(PxFilterObjectAttributes attributes0, PxFilterData data0,
+                           PxFilterObjectAttributes attributes1, PxFilterData data1, PxPairFlags& pairFlags,
+                           const void*, PxU32) {
+    if ((data0.word0 & data1.word1) == 0 || (data1.word0 & data0.word1) == 0) return PxFilterFlag::eSUPPRESS;
+
+    const bool trigger0 = PxFilterObjectIsTrigger(attributes0);
+    const bool trigger1 = PxFilterObjectIsTrigger(attributes1);
+    if (trigger0 && trigger1) return PxFilterFlag::eSUPPRESS;
+    if (trigger0 || trigger1) {
         pairFlags = PxPairFlag::eTRIGGER_DEFAULT;
         return PxFilterFlag::eDEFAULT;
     }
-    pairFlags = PxPairFlag::eCONTACT_DEFAULT | PxPairFlag::eDETECT_CCD_CONTACT;
+
+    const PxU32 flags = data0.word2 | data1.word2;
+    if (isDynamic(attributes0) || isDynamic(attributes1)) {
+        pairFlags = PxPairFlag::eCONTACT_DEFAULT | PxPairFlag::eDETECT_CCD_CONTACT;
+    } else if (flags != 0) {
+        // Kinematic and static bodies never respond, but may report touching.
+        pairFlags = PxPairFlag::eDETECT_DISCRETE_CONTACT;
+    } else {
+        return PxFilterFlag::eSUPPRESS;
+    }
+    if (flags & BPX_FILTER_EVENTS) pairFlags |= PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_LOST;
+    if (flags & BPX_FILTER_CONTACT_POINTS) {
+        pairFlags |= PxPairFlag::eNOTIFY_TOUCH_FOUND | PxPairFlag::eNOTIFY_TOUCH_PERSISTS |
+                     PxPairFlag::eNOTIFY_TOUCH_LOST | PxPairFlag::eNOTIFY_CONTACT_POINTS;
+    }
     return PxFilterFlag::eDEFAULT;
 }
 
@@ -164,6 +272,7 @@ const PxRigidActor* px(const BpxActor* a) { return reinterpret_cast<const PxRigi
 PxMaterial* px(BpxMaterial* m) { return reinterpret_cast<PxMaterial*>(m); }
 const PxMaterial* px(const BpxMaterial* m) { return reinterpret_cast<const PxMaterial*>(m); }
 PxShape* px(BpxShape* s) { return reinterpret_cast<PxShape*>(s); }
+PxFilterData toFilterData(const BpxFilter& f) { return PxFilterData(f.memberships, f.filters, f.flags, 0); }
 
 bool isValid(const BpxTransform& t) { return toPx(t).isSane(); }
 
@@ -314,6 +423,10 @@ extern "C" BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* d
     PxSceneDesc sceneDesc(physics->physics->getTolerancesScale());
     sceneDesc.gravity = toPx(desc->gravity);
     sceneDesc.filterShader = filterShader;
+    // Let the filter shader decide about kinematic pairs, so that sensors and event
+    // reporting work for kinematic and static bodies.
+    sceneDesc.kineKineFilteringMode = PxPairFilteringMode::eKEEP;
+    sceneDesc.staticKineFilteringMode = PxPairFilteringMode::eKEEP;
     sceneDesc.flags |= PxSceneFlag::eENABLE_ACTIVE_ACTORS | PxSceneFlag::eENABLE_CCD;
     if (desc->flags & BPX_SCENE_FLAG_ENHANCED_DETERMINISM) sceneDesc.flags |= PxSceneFlag::eENABLE_ENHANCED_DETERMINISM;
 
@@ -349,6 +462,7 @@ extern "C" BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* d
     }
 
     state->scene = physics->physics->createScene(sceneDesc);
+    if (state->scene != nullptr) state->scene->userData = state;
     if (state->scene == nullptr) {
         state->dispatcher->release();
         delete state;
@@ -378,11 +492,14 @@ extern "C" void bpx_scene_release(BpxScene* scene) {
 extern "C" BpxStatus bpx_scene_step(BpxScene* scene, float dt) {
     if (scene == nullptr || !isPositive(dt)) return BPX_ERR_INVALID_ARGUMENT;
 
-    scene->events.sleep.clear();
+    scene->events.clear();
     if (!scene->scene->simulate(dt, nullptr, scene->scratch, scene->scratchSize)) return BPX_ERR_SIMULATION;
 
     PxU32 errorState = 0;
-    if (!scene->scene->fetchResults(true, &errorState) || errorState != 0) return BPX_ERR_SIMULATION;
+    const bool fetched = scene->scene->fetchResults(true, &errorState);
+    // Lost touches of removed shapes were reported during fetchResults.
+    scene->events.removed.clear();
+    if (!fetched || errorState != 0) return BPX_ERR_SIMULATION;
     return BPX_OK;
 }
 
@@ -469,15 +586,45 @@ extern "C" uint32_t bpx_scene_debug_lines(BpxScene* scene, BpxDebugLine* out, ui
     return count;
 }
 
-extern "C" uint32_t bpx_scene_sleep_events(BpxScene* scene, BpxSleepEvent* out, uint32_t capacity) {
-    if (scene == nullptr) return 0;
-    const std::vector<BpxSleepEvent>& events = scene->events.sleep;
+namespace {
+template <typename T>
+uint32_t copyEvents(const std::vector<T>& events, T* out, uint32_t capacity) {
     const uint32_t count = static_cast<uint32_t>(events.size());
     if (out != nullptr) {
         const uint32_t n = count < capacity ? count : capacity;
-        if (n > 0) std::memcpy(out, events.data(), sizeof(BpxSleepEvent) * n);
+        if (n > 0) std::memcpy(out, events.data(), sizeof(T) * n);
     }
     return count;
+}
+
+// Records the shapes of `actor` before they are released, for event reporting.
+void recordRemovedShapes(const PxRigidActor& actor) {
+    const PxScene* pxScene = actor.getScene();
+    if (pxScene == nullptr || pxScene->userData == nullptr) return;
+    SimulationEvents& events = static_cast<BpxScene*>(pxScene->userData)->events;
+    PxShape* shapes[16];
+    const PxU32 total = actor.getNbShapes();
+    for (PxU32 start = 0; start < total; start += 16) {
+        const PxU32 n = actor.getShapes(shapes, 16, start);
+        for (PxU32 i = 0; i < n; ++i) events.recordRemoved(shapes[i], actor);
+    }
+}
+}  // namespace
+
+extern "C" uint32_t bpx_scene_sleep_events(BpxScene* scene, BpxSleepEvent* out, uint32_t capacity) {
+    return scene == nullptr ? 0 : copyEvents(scene->events.sleep, out, capacity);
+}
+
+extern "C" uint32_t bpx_scene_contact_events(BpxScene* scene, BpxContactEvent* out, uint32_t capacity) {
+    return scene == nullptr ? 0 : copyEvents(scene->events.contacts, out, capacity);
+}
+
+extern "C" uint32_t bpx_scene_contact_points(BpxScene* scene, BpxContactPoint* out, uint32_t capacity) {
+    return scene == nullptr ? 0 : copyEvents(scene->events.points, out, capacity);
+}
+
+extern "C" uint32_t bpx_scene_trigger_events(BpxScene* scene, BpxTriggerEvent* out, uint32_t capacity) {
+    return scene == nullptr ? 0 : copyEvents(scene->events.triggers, out, capacity);
 }
 
 // ---------------------------------------------------------------------------
@@ -523,7 +670,9 @@ extern "C" BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc,
 }
 
 extern "C" void bpx_actor_release(BpxActor* actor) {
-    if (actor != nullptr) px(actor)->release();
+    if (actor == nullptr) return;
+    recordRemovedShapes(*px(actor));
+    px(actor)->release();
 }
 
 extern "C" BpxTransform bpx_actor_get_pose(const BpxActor* actor) {
@@ -721,6 +870,7 @@ extern "C" BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProp
     body->setRigidDynamicLockFlags(PxRigidDynamicLockFlags(static_cast<PxU8>(p.lock_flags)));
     body->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, (p.flags & BPX_BODY_FLAG_DISABLE_GRAVITY) != 0);
     body->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, (p.flags & BPX_BODY_FLAG_CCD) != 0 && !isKinematic(*body));
+    body->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, (p.flags & BPX_BODY_FLAG_SPECULATIVE_CCD) != 0);
     return BPX_OK;
 }
 
@@ -813,6 +963,8 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
 
     shape->setLocalPose(localPose);
     shape->userData = reinterpret_cast<void*>(static_cast<uintptr_t>(desc->user_data));
+    shape->setSimulationFilterData(toFilterData(desc->filter));
+    shape->setQueryFilterData(PxFilterData(desc->filter.memberships, 0, 0, 0));
 
     *out_shape = reinterpret_cast<BpxShape*>(shape);
     return BPX_OK;
@@ -821,12 +973,23 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
 extern "C" void bpx_actor_detach_shape(BpxActor* actor, BpxShape* shape) {
     if (actor == nullptr || shape == nullptr) return;
     // Exclusive shapes are owned by the actor alone, so detaching releases them.
+    const PxScene* pxScene = px(actor)->getScene();
+    if (pxScene != nullptr && pxScene->userData != nullptr) {
+        static_cast<BpxScene*>(pxScene->userData)->events.recordRemoved(px(shape), *px(actor));
+    }
     px(actor)->detachShape(*px(shape));
 }
 
 extern "C" BpxStatus bpx_shape_set_local_pose(BpxShape* shape, BpxTransform local_pose) {
     if (shape == nullptr || !isValid(local_pose)) return BPX_ERR_INVALID_ARGUMENT;
     px(shape)->setLocalPose(toPx(local_pose));
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_shape_set_filter(BpxShape* shape, BpxFilter filter) {
+    if (shape == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    px(shape)->setSimulationFilterData(toFilterData(filter));
+    px(shape)->setQueryFilterData(PxFilterData(filter.memberships, 0, 0, 0));
     return BPX_OK;
 }
 

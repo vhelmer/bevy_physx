@@ -81,7 +81,8 @@ impl OrbitCamera {
     }
 }
 
-/// Gives an entity with a [`Collider`] a mesh of the same shape in this color.
+/// Gives an entity with a [`Collider`] a mesh of the same shape in this color, with its
+/// own material. Colors with alpha below 1 are blended.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct Paint(pub Color);
 
@@ -173,6 +174,11 @@ fn paint(
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: paint.0,
             perceptual_roughness: 0.8,
+            alpha_mode: if paint.0.alpha() < 1.0 {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            },
             ..default()
         })),
     ));

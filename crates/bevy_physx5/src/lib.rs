@@ -41,21 +41,28 @@ mod collider;
 mod debug;
 mod diagnostics;
 mod dynamics;
+mod events;
+mod layers;
 mod material;
 mod schedule;
 mod sync;
 
 pub use backend::{BroadPhase, Solver};
 pub use body::{AngularVelocity, LinearVelocity, RigidBody};
-pub use collider::{Collider, ColliderDensity, ColliderOf, PhysicsError};
+pub use collider::{Collider, ColliderDensity, ColliderOf, PhysicsError, Sensor};
 #[cfg(feature = "debug-render")]
 pub use debug::{PhysicsDebugLine, PhysicsDebugLines, PhysicsDebugPlugin, PhysicsGizmos};
 pub use diagnostics::PhysicsDiagnosticsPlugin;
 pub use dynamics::{
     AngularDamping, AngularInertia, Ccd, CenterOfMass, ConstantForce, ConstantTorque, GravityScale,
     LinearDamping, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed, PhysicsEntityCommands,
-    SleepThreshold, Sleeping,
+    SleepThreshold, Sleeping, SpeculativeCcd,
 };
+pub use events::{
+    CollidingEntities, CollisionEnded, CollisionEvents, CollisionStarted, ContactPoint,
+    ContactsReported, ReportContacts, SensorEntered, SensorExited,
+};
+pub use layers::{CollisionLayers, LayerMask, PhysicsLayer};
 pub use material::{CombineMode, DefaultMaterial, PhysicsMaterial};
 pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
 
@@ -63,11 +70,14 @@ pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
 pub mod prelude {
     pub use crate::{
         AngularDamping, AngularInertia, AngularVelocity, BroadPhase, Ccd, CenterOfMass, Collider,
-        ColliderDensity, ColliderOf, CombineMode, ConstantForce, ConstantTorque, DefaultMaterial,
-        Gravity, GravityScale, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
-        MaxLinearSpeed, PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError,
-        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems, RigidBody,
-        SleepThreshold, Sleeping, Solver,
+        ColliderDensity, ColliderOf, CollidingEntities, CollisionEnded, CollisionEvents,
+        CollisionLayers, CollisionStarted, CombineMode, ConstantForce, ConstantTorque,
+        ContactsReported, DefaultMaterial, Gravity, GravityScale, LayerMask, LinearDamping,
+        LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed,
+        PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
+        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
+        ReportContacts, RigidBody, Sensor, SensorEntered, SensorExited, SleepThreshold, Sleeping,
+        Solver, SpeculativeCcd,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -182,6 +192,17 @@ impl Plugin for PhysicsPlugin {
             .register_type::<MaxAngularSpeed>()
             .register_type::<LockedAxes>()
             .register_type::<Ccd>()
+            .register_type::<SpeculativeCcd>()
+            .register_type::<Sensor>()
+            .register_type::<CollisionLayers>()
+            .register_type::<CollisionEvents>()
+            .register_type::<ReportContacts>()
+            .register_type::<CollidingEntities>()
+            .add_message::<CollisionStarted>()
+            .add_message::<CollisionEnded>()
+            .add_message::<SensorEntered>()
+            .add_message::<SensorExited>()
+            .add_message::<ContactsReported>()
             .register_type::<GravityScale>()
             .register_type::<SleepThreshold>()
             .register_type::<ConstantForce>()
@@ -214,7 +235,7 @@ impl Plugin for PhysicsPlugin {
                     .in_set(PhysicsSystems::WriteBackend),
                 step_simulation.in_set(PhysicsSystems::Step),
                 sync::read_active_bodies.in_set(PhysicsSystems::ReadBackend),
-                report_physx_errors.in_set(PhysicsSystems::Events),
+                (report_physx_errors, events::emit_events).in_set(PhysicsSystems::Events),
             ),
         );
     }

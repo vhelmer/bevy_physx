@@ -223,7 +223,7 @@ fn kinematic_bodies_move_by_their_velocity() {
 }
 
 /// Shoots a small fast ball at a thin wall; returns where the ball ends up.
-fn shoot_at_wall(ccd: bool) -> f32 {
+fn shoot_at_wall(ccd: impl Bundle) -> f32 {
     let mut app = weightless_app();
     spawn(
         &mut app,
@@ -238,11 +238,9 @@ fn shoot_at_wall(ccd: bool) -> f32 {
             RigidBody::Dynamic,
             Collider::sphere(0.1),
             LinearVelocity(Vec3::X * 300.0),
+            ccd,
         ),
     );
-    if ccd {
-        app.world_mut().entity_mut(ball).insert(Ccd);
-    }
     step(&mut app, 8);
     translation(&app, ball).x
 }
@@ -250,12 +248,13 @@ fn shoot_at_wall(ccd: bool) -> f32 {
 #[test]
 fn ccd_prevents_tunneling() {
     assert!(
-        shoot_at_wall(false) > 5.0,
+        shoot_at_wall(()) > 5.0,
         "without CCD the ball tunnels (control)"
     );
+    assert!(shoot_at_wall(Ccd) < 5.0, "with CCD the ball stays in front");
     assert!(
-        shoot_at_wall(true) < 5.0,
-        "with CCD the ball stays in front"
+        shoot_at_wall(SpeculativeCcd) < 5.0,
+        "with speculative CCD the ball stays in front"
     );
 }
 

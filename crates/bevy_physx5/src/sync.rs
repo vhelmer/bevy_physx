@@ -18,9 +18,12 @@ use bevy::ecs::world::DeferredWorld;
 use bevy::math::{Isometry3d, Vec3A};
 use bevy::prelude::*;
 
-use crate::backend::{ActiveBody, BodyProperties, ForceMode, MassOverride};
-use crate::collider::{ColliderOf, PhysicsError, shape_desc};
+use crate::backend::{ActiveBody, BodyProperties, ForceMode, MassOverride, ShapeFilter};
+use crate::collider::{ColliderOf, PhysicsError, Sensor, shape_desc};
+use crate::dynamics::SpeculativeCcd;
 use crate::dynamics::{BodyCommand, BodyCommands};
+use crate::events::{CollisionEvents, ReportContacts};
+use crate::layers::CollisionLayers;
 use crate::{
     AngularDamping, AngularInertia, AngularVelocity, Ccd, CenterOfMass, Collider, ColliderDensity,
     ConstantForce, ConstantTorque, DefaultMaterial, Gravity, GravityScale, LinearDamping,
@@ -41,6 +44,8 @@ pub(crate) struct PendingChanges {
     mass: EntityHashSet,
     /// Bodies whose motion properties must be pushed.
     properties: EntityHashSet,
+    /// Colliders whose filtering or event reporting changed.
+    filters: EntityHashSet,
 }
 
 /// Change tick of the last read-back. Component changes after it were made by users.
@@ -87,6 +92,10 @@ pub(crate) fn mark_mass(world: DeferredWorld, ctx: HookContext) {
 
 pub(crate) fn mark_properties(world: DeferredWorld, ctx: HookContext) {
     mark(world, ctx.entity, |p| &mut p.properties);
+}
+
+pub(crate) fn mark_filter(world: DeferredWorld, ctx: HookContext) {
+    mark(world, ctx.entity, |p| &mut p.filters);
 }
 
 pub(crate) fn on_parent_inserted(event: On<Insert<ChildOf>>, mut pending: ResMut<PendingChanges>) {
@@ -142,6 +151,20 @@ pub(crate) struct ChangeFilters<'w, 's> {
                 Changed<Collider>,
                 Changed<ColliderDensity>,
                 Changed<PhysicsMaterial>,
+                Changed<Sensor>,
+            )>,
+        ),
+    >,
+    filters: Query<
+        'w,
+        's,
+        Entity,
+        (
+            With<Collider>,
+            Or<(
+                Changed<CollisionLayers>,
+                Changed<CollisionEvents>,
+                Changed<ReportContacts>,
             )>,
         ),
     >,
@@ -159,6 +182,16 @@ pub(crate) struct ChangeFilters<'w, 's> {
 pub(crate) struct EcsState<'w, 's> {
     bodies: Query<'w, 's, &'static RigidBody>,
     colliders: Query<'w, 's, (&'static Collider, Option<&'static ColliderDensity>)>,
+    filters: Query<
+        'w,
+        's,
+        (
+            Option<&'static CollisionLayers>,
+            Has<Sensor>,
+            Has<CollisionEvents>,
+            Has<ReportContacts>,
+        ),
+    >,
     collider_entities: Query<'w, 's, Entity, With<Collider>>,
     materials: Query<'w, 's, &'static PhysicsMaterial>,
     errors: Query<'w, 's, (), With<PhysicsError>>,
@@ -191,6 +224,20 @@ impl EcsState<'_, '_> {
             .or_else(|_| self.materials.get(body))
             .copied()
             .unwrap_or(self.default_material.0)
+    }
+
+    /// Whether `collider` is a sensor, and its filtering.
+    fn filter(&self, collider: Entity) -> (bool, ShapeFilter) {
+        let (layers, sensor, events, contact_points) =
+            self.filters.get(collider).unwrap_or_default();
+        let layers = layers.copied().unwrap_or_default();
+        let filter = ShapeFilter {
+            memberships: layers.memberships.0,
+            filters: layers.filters.0,
+            events,
+            contact_points,
+        };
+        (sensor, filter)
     }
 
     /// `entity` and its descendants.
@@ -385,6 +432,25 @@ pub(crate) fn apply_pending_changes(
         }
     }
 
+    // Shapes that are not rebuilt below get their new filtering in place.
+    pending.filters.extend(&changes.filters);
+    for collider in std::mem::take(&mut pending.filters) {
+        if pending.colliders.contains(&collider) || scene.shape_body(collider).is_none() {
+            continue;
+        }
+        let (_, filter) = ecs.filter(collider);
+        if let Err(e) = scene.set_filter(collider, &filter) {
+            outcomes.error(collider, format!("cannot change the collision filter: {e}"));
+        }
+        // Pairs that are allowed again must be found even if the body sleeps.
+        if let Some(body) = scene.shape_body(collider)
+            && scene.body_kind(body) == Some(RigidBody::Dynamic)
+            && let Err(e) = scene.wake_up(body)
+        {
+            outcomes.error(body, format!("cannot wake the body: {e}"));
+        }
+    }
+
     for collider in std::mem::take(&mut pending.colliders) {
         if let Some(old) = scene.detach_shape(collider) {
             mass_dirty.insert(old);
@@ -445,7 +511,8 @@ pub(crate) fn apply_pending_changes(
             ecs.material(collider, body),
             density.copied().unwrap_or_default().0,
         )
-        .and_then(|(desc, warning)| {
+        .and_then(|(mut desc, warning)| {
+            (desc.sensor, desc.filter) = ecs.filter(collider);
             if let Some(warning) = warning {
                 warn!("{collider}: {warning}");
             }
@@ -485,6 +552,7 @@ type PropertiesQuery = (
     Option<&'static MaxAngularSpeed>,
     Option<&'static LockedAxes>,
     Has<Ccd>,
+    Has<SpeculativeCcd>,
     Option<&'static GravityScale>,
     Option<&'static SleepThreshold>,
 );
@@ -516,6 +584,7 @@ pub(crate) fn apply_body_properties(
                 Changed<MaxAngularSpeed>,
                 Changed<LockedAxes>,
                 Changed<Ccd>,
+                Changed<SpeculativeCcd>,
                 Changed<GravityScale>,
                 Changed<SleepThreshold>,
             )>,
@@ -559,8 +628,17 @@ pub(crate) fn apply_body_properties(
         if scene.body_kind(body).is_none_or(|k| k == RigidBody::Static) {
             continue;
         }
-        let Ok((linear, angular, max_linear, max_angular, locked, ccd, gravity, sleep)) =
-            properties.get(body)
+        let Ok((
+            linear,
+            angular,
+            max_linear,
+            max_angular,
+            locked,
+            ccd,
+            speculative_ccd,
+            gravity,
+            sleep,
+        )) = properties.get(body)
         else {
             continue;
         };
@@ -572,6 +650,7 @@ pub(crate) fn apply_body_properties(
             sleep_threshold: sleep.map_or(default_sleep_threshold, |s| s.0),
             locked_axes: locked.copied().unwrap_or_default().bits(),
             ccd,
+            speculative_ccd,
             // Scaled gravity is applied as an acceleration in `write_forces`.
             gravity: gravity.is_none(),
         };

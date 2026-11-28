@@ -53,6 +53,9 @@ is in [architecture.md](architecture.md).
 - Speculative CCD (swept CCD exists since Phase 1).
 - **Exit:** a safe event and query API with no raw pointers in examples. The ported
   `detect_contacts` and `raycast` examples work, and the tests cover filtering.
+- **Status (2026-11-28): in progress.** 2a is done: collision layers, sensors,
+  collision events and contact reports (ADR 0006), speculative CCD, and the
+  `detect_contacts` example. Next are 2b (spatial queries) and 2c (mesh colliders).
 
 ## Phase 3: Constraints and articulated bodies
 

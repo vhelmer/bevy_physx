@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 4u
+#define BPX_BRIDGE_ABI_VERSION 5u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -243,6 +243,52 @@ typedef struct BpxSleepEvent {
  */
 uint32_t bpx_scene_sleep_events(BpxScene* scene, BpxSleepEvent* out, uint32_t capacity);
 
+#define BPX_CONTACT_STARTED (1u << 0)
+#define BPX_CONTACT_PERSISTED (1u << 1)
+#define BPX_CONTACT_ENDED (1u << 2)
+
+/*
+ * A change in the contact between two shapes during the last step, reported for pairs
+ * where a shape has BPX_FILTER_EVENTS or BPX_FILTER_CONTACT_POINTS. `collider*` are the
+ * shapes' user data and `body*` their actors' user data, valid even if a shape was
+ * removed since the previous step. A pair can start and end in the same step.
+ */
+typedef struct BpxContactEvent {
+    uint64_t collider0;
+    uint64_t collider1;
+    uint64_t body0;
+    uint64_t body1;
+    uint32_t events; /* BPX_CONTACT_* */
+    /* Range of this pair's points in bpx_scene_contact_points (BPX_FILTER_CONTACT_POINTS). */
+    uint32_t point_start;
+    uint32_t point_count;
+} BpxContactEvent;
+
+typedef struct BpxContactPoint {
+    BpxVec3 position;
+    /* Negative when the shapes penetrate. */
+    float separation;
+    /* Points from shape 1 towards shape 0. */
+    BpxVec3 normal;
+    /* Impulse the solver applied along the normal in the last step. */
+    float impulse;
+} BpxContactPoint;
+
+/* A shape entered (`entered` 1) or left (0) a trigger shape during the last step. */
+typedef struct BpxTriggerEvent {
+    uint64_t trigger;
+    uint64_t trigger_body;
+    uint64_t other;
+    uint64_t other_body;
+    uint32_t entered;
+} BpxTriggerEvent;
+
+/* Each copies the events of the last step with the same buffer contract as
+ * bpx_scene_active_actors. */
+uint32_t bpx_scene_contact_events(BpxScene* scene, BpxContactEvent* out, uint32_t capacity);
+uint32_t bpx_scene_contact_points(BpxScene* scene, BpxContactPoint* out, uint32_t capacity);
+uint32_t bpx_scene_trigger_events(BpxScene* scene, BpxTriggerEvent* out, uint32_t capacity);
+
 /* What the debug visualization draws. */
 #define BPX_DEBUG_COLLISION_SHAPES (1u << 0)
 #define BPX_DEBUG_COLLISION_AABBS (1u << 1)
@@ -354,6 +400,8 @@ BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass);
 /* Swept continuous collision detection. Ignored for kinematic bodies. */
 #define BPX_BODY_FLAG_CCD (1u << 0)
 #define BPX_BODY_FLAG_DISABLE_GRAVITY (1u << 1)
+/* Speculative contacts against fast motion; also works for kinematic bodies. */
+#define BPX_BODY_FLAG_SPECULATIVE_CCD (1u << 2)
 
 typedef struct BpxBodyProperties {
     float linear_damping;       /* >= 0 */
@@ -398,11 +446,27 @@ typedef struct BpxGeometry {
 #define BPX_SHAPE_FLAG_TRIGGER (1u << 2)
 #define BPX_SHAPE_FLAG_VISUALIZATION (1u << 3)
 
+/* Report contact starts and ends for pairs with this shape. */
+#define BPX_FILTER_EVENTS (1u << 0)
+/* Also report contact points and impulses, in every step the shapes touch. */
+#define BPX_FILTER_CONTACT_POINTS (1u << 1)
+
+/*
+ * Collision filtering. Two shapes interact only if each one's `memberships` intersect
+ * the other's `filters`. Scene queries see a shape's `memberships`.
+ */
+typedef struct BpxFilter {
+    uint32_t memberships;
+    uint32_t filters;
+    uint32_t flags; /* BPX_FILTER_* */
+} BpxFilter;
+
 typedef struct BpxShapeDesc {
     BpxGeometry geometry;
     BpxTransform local_pose;
     const BpxMaterial* material;
     uint32_t flags; /* BPX_SHAPE_FLAG_* */
+    BpxFilter filter;
     uint64_t user_data;
 } BpxShapeDesc;
 
@@ -415,6 +479,8 @@ void bpx_actor_detach_shape(BpxActor* actor, BpxShape* shape);
 
 BpxStatus bpx_shape_set_local_pose(BpxShape* shape, BpxTransform local_pose);
 BpxStatus bpx_shape_set_material(BpxShape* shape, const BpxMaterial* material);
+/* Pairs are filtered again in the next step. */
+BpxStatus bpx_shape_set_filter(BpxShape* shape, BpxFilter filter);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -37,6 +37,14 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
  - `PhysicsDiagnosticsPlugin`, and step and schedule times in `PhysicsStats`
  - examples (`getting_started`, `cube_stacks`, `kinematic`, `mass`, `damping`,
    `restitution`, `fixed_timestep`) and a synchronization benchmark
+ - `CollisionLayers` with `LayerMask` and the `PhysicsLayer` trait, applied by the
+   filter shader and changeable at runtime
+ - `Sensor` colliders, which report `SensorEntered` and `SensorExited`
+ - opt-in `CollisionEvents` (`CollisionStarted`, `CollisionEnded`) and
+   `ReportContacts` (`ContactsReported` with points and impulses), sent as messages
+   and as entity events for observers; `CollidingEntities`
+ - `SpeculativeCcd`
+ - the `detect_contacts` example
 
 ### Changed
 

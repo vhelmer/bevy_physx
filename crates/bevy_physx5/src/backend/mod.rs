@@ -20,7 +20,8 @@ mod scene;
 #[cfg(feature = "debug-render")]
 pub use scene::DebugLine;
 pub use scene::{
-    ActiveBody, BodyProperties, ForceMode, Geometry, MassOverride, Scene, SceneDesc, ShapeDesc,
+    ActiveBody, BodyProperties, ContactEvent, ContactPoint, ForceMode, Geometry, MassOverride,
+    Scene, SceneDesc, ShapeDesc, ShapeFilter, TriggerEvent,
 };
 
 /// Why a backend operation failed.

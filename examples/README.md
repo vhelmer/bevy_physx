@@ -15,6 +15,7 @@ cargo run --release --example cube_stacks
 | `damping` | Linear and angular damping side by side |
 | `restitution` | Bounciness from 0 to 1 and combine modes |
 | `fixed_timestep` | Physics driven by Bevy's fixed timestep at a custom rate |
+| `detect_contacts` | Collision events, a sensor and `CollidingEntities` |
 
 Controls in every example: drag with the left or right mouse button to orbit, scroll to
 zoom, `Space` to pause, `F1` to toggle the PhysX debug render, `Esc` to quit.

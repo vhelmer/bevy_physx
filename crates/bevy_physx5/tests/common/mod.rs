@@ -87,3 +87,22 @@ pub fn assert_near(actual: Vec3, expected: Vec3, tolerance: f32) {
         "{actual} is not within {tolerance} of {expected}"
     );
 }
+
+/// Messages of type `M` sent since recording started; see [`record`].
+#[derive(Resource)]
+pub struct Recorded<M: Message>(pub Vec<M>);
+
+/// Records every `M` message into [`Recorded<M>`].
+pub fn record<M: Message + Clone>(app: &mut App) {
+    app.insert_resource(Recorded::<M>(Vec::new())).add_systems(
+        Last,
+        |mut reader: MessageReader<M>, mut out: ResMut<Recorded<M>>| {
+            out.0.extend(reader.read().cloned());
+        },
+    );
+}
+
+/// Takes the messages recorded so far.
+pub fn take<M: Message>(app: &mut App) -> Vec<M> {
+    std::mem::take(&mut app.world_mut().resource_mut::<Recorded<M>>().0)
+}

@@ -106,6 +106,14 @@ impl LockedAxes {
 #[reflect(Component, Default, Debug, PartialEq)]
 pub struct Ccd;
 
+/// Enables speculative continuous collision detection: contacts are generated ahead
+/// of fast motion, at little extra cost. Unlike [`Ccd`], it also works for kinematic
+/// bodies, but fast rotation can produce contacts slightly early ("ghost" collisions).
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct SpeculativeCcd;
+
 /// Multiplies [`Gravity`](crate::Gravity) for one body. `0` disables gravity for it.
 #[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Deref, DerefMut)]
 #[component(on_discard = crate::sync::mark_properties)]

@@ -47,3 +47,7 @@ path = "restitution.rs"
 [[example]]
 name = "fixed_timestep"
 path = "fixed_timestep.rs"
+
+[[example]]
+name = "detect_contacts"
+path = "detect_contacts.rs"

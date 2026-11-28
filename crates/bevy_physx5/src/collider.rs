@@ -6,7 +6,7 @@ use bevy::math::Isometry3d;
 use bevy::prelude::*;
 
 use crate::RigidBody;
-use crate::backend::{Geometry, ShapeDesc};
+use crate::backend::{Geometry, ShapeDesc, ShapeFilter};
 
 /// The collision shape of an entity.
 ///
@@ -89,6 +89,18 @@ impl Default for ColliderDensity {
         Self(1.0)
     }
 }
+
+/// Makes a collider a sensor: it detects overlapping colliders, reported as
+/// [`SensorEntered`](crate::SensorEntered) and [`SensorExited`](crate::SensorExited),
+/// but nothing collides with it, it adds no mass to its body and scene queries do not
+/// see it. Sensors do not detect other sensors.
+///
+/// A sensor without a [`RigidBody`] is static, and like any static collider it only
+/// detects dynamic and kinematic bodies.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[component(on_discard = crate::sync::mark_collider)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct Sensor;
 
 /// The rigid body a collider is attached to. Maintained by physics; do not insert it.
 #[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +209,8 @@ pub(crate) fn shape_desc(
             local_pose,
             material,
             density,
+            sensor: false,
+            filter: ShapeFilter::default(),
         },
         warning,
     ))

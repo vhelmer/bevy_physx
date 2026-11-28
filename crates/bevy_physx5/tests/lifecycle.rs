@@ -68,10 +68,15 @@ fn churn(app: &mut App, physics: *mut sys::BpxPhysics, baseline: &sys::BpxObject
             .world_mut()
             .spawn((kind, material, Transform::from_xyz(i as f32, 2.0, 0.0)))
             .with_children(|c| {
-                c.spawn(Collider::sphere(0.5));
+                let mut sphere = c.spawn(Collider::sphere(0.5));
+                if i % 2 == 0 {
+                    sphere.insert((Sensor, CollidingEntities::default()));
+                }
                 c.spawn((
                     Collider::cuboid(1.0, 1.0, 1.0),
                     Transform::from_xyz(0.0, 1.0, 0.0),
+                    CollisionLayers::new(LayerMask(1 << (i % 3)), LayerMask::ALL),
+                    ReportContacts,
                 ));
             })
             .id();

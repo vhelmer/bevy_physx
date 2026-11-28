@@ -21,6 +21,19 @@ const IDENTITY: BpxTransform = BpxTransform {
     },
 };
 
+const ALL: BpxFilter = BpxFilter {
+    memberships: !0,
+    filters: !0,
+    flags: 0,
+};
+
+fn at(x: f32, y: f32) -> BpxTransform {
+    BpxTransform {
+        translation: BpxVec3 { x, y, z: 0.0 },
+        ..IDENTITY
+    }
+}
+
 fn assert_ok(status: BpxStatus, what: &str) {
     assert_eq!(status, BPX_OK, "{what} failed with status {status}");
 }
@@ -126,6 +139,7 @@ fn bridge_end_to_end() {
         local_pose: IDENTITY,
         material,
         flags: BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY,
+        filter: ALL,
         user_data: 7,
     };
     // SAFETY: valid scene, descriptors and out-pointers; `ball` is live after create.
@@ -390,6 +404,8 @@ fn bridge_end_to_end() {
         assert_eq!(bpx_scene_debug_lines(scene, ptr::null_mut(), 0), 0);
     }
 
+    check_events(scene, material);
+
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");
 
@@ -409,4 +425,176 @@ fn bridge_end_to_end() {
 
     // SAFETY: last reference.
     unsafe { bpx_physics_release(physics) };
+}
+
+/// Creates an actor with one shape; returns the actor.
+fn spawn(
+    scene: *mut BpxScene,
+    body_type: u32,
+    pose: BpxTransform,
+    user_data: u64,
+    shape: BpxShapeDesc,
+) -> *mut BpxActor {
+    let desc = BpxActorDesc {
+        body_type,
+        pose,
+        user_data,
+    };
+    let (mut actor, mut raw_shape) = (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: valid scene, descriptors and out-pointers.
+    unsafe {
+        assert_ok(bpx_actor_create(scene, &desc, &mut actor), "actor");
+        assert_ok(
+            bpx_actor_attach_shape(actor, &shape, &mut raw_shape),
+            "shape",
+        );
+    }
+    actor
+}
+
+fn contact_events(scene: *mut BpxScene) -> (Vec<BpxContactEvent>, Vec<BpxContactPoint>) {
+    // SAFETY: `scene` is live; buffers have the reported sizes.
+    unsafe {
+        let n = bpx_scene_contact_events(scene, ptr::null_mut(), 0);
+        let mut events = vec![BpxContactEvent::default(); n as usize];
+        bpx_scene_contact_events(scene, events.as_mut_ptr(), n);
+        let n = bpx_scene_contact_points(scene, ptr::null_mut(), 0);
+        let mut points = vec![BpxContactPoint::default(); n as usize];
+        bpx_scene_contact_points(scene, points.as_mut_ptr(), n);
+        (events, points)
+    }
+}
+
+fn trigger_events(scene: *mut BpxScene) -> Vec<BpxTriggerEvent> {
+    // SAFETY: `scene` is live; the buffer has the reported size.
+    unsafe {
+        let n = bpx_scene_trigger_events(scene, ptr::null_mut(), 0);
+        let mut events = vec![BpxTriggerEvent::default(); n as usize];
+        bpx_scene_trigger_events(scene, events.as_mut_ptr(), n);
+        events
+    }
+}
+
+/// A ball falls through a trigger onto ground that reports contacts, then is released
+/// while touching it. Far from the rest of the scene, at x = 100.
+fn check_events(scene: *mut BpxScene, material: *mut BpxMaterial) {
+    let dt = 1.0 / 60.0;
+    let shape = |kind, params, flags, filter, user_data| BpxShapeDesc {
+        geometry: BpxGeometry { kind, params },
+        local_pose: IDENTITY,
+        material,
+        flags,
+        filter,
+        user_data,
+    };
+    let solid = BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY;
+    let reporting = BpxFilter {
+        flags: BPX_FILTER_EVENTS | BPX_FILTER_CONTACT_POINTS,
+        ..ALL
+    };
+    let ground = spawn(
+        scene,
+        BPX_BODY_STATIC,
+        at(100.0, 0.0),
+        100,
+        shape(BPX_GEOMETRY_BOX, [5.0, 0.5, 5.0], solid, reporting, 101),
+    );
+    let trigger = spawn(
+        scene,
+        BPX_BODY_STATIC,
+        at(100.0, 2.0),
+        200,
+        shape(
+            BPX_GEOMETRY_BOX,
+            [1.0, 0.2, 1.0],
+            BPX_SHAPE_FLAG_TRIGGER,
+            ALL,
+            201,
+        ),
+    );
+    let ball = spawn(
+        scene,
+        BPX_BODY_DYNAMIC,
+        at(100.0, 4.0),
+        300,
+        shape(BPX_GEOMETRY_SPHERE, [0.25, 0.0, 0.0], solid, ALL, 301),
+    );
+    // Filters nothing, so it falls through the ground.
+    let ghost = spawn(
+        scene,
+        BPX_BODY_DYNAMIC,
+        at(103.0, 2.0),
+        400,
+        shape(
+            BPX_GEOMETRY_SPHERE,
+            [0.25, 0.0, 0.0],
+            solid,
+            BpxFilter { filters: 0, ..ALL },
+            401,
+        ),
+    );
+
+    let (mut entered, mut exited, mut started, mut impulse) = (false, false, false, 0.0);
+    for _ in 0..120 {
+        // SAFETY: `scene` is live.
+        unsafe { assert_ok(bpx_scene_step(scene, dt), "event step") };
+        for e in trigger_events(scene) {
+            assert_eq!(
+                (e.trigger, e.trigger_body, e.other, e.other_body),
+                (201, 200, 301, 300)
+            );
+            entered |= e.entered == 1;
+            exited |= e.entered == 0;
+        }
+        let (contacts, points) = contact_events(scene);
+        for e in &contacts {
+            let mut ids = [e.collider0, e.collider1];
+            ids.sort_unstable();
+            assert_eq!(ids, [101, 301], "only the ground reports");
+            started |= e.events & BPX_CONTACT_STARTED != 0;
+            let pair = &points[e.point_start as usize..][..e.point_count as usize];
+            impulse = pair.iter().map(|p| p.impulse).sum::<f32>();
+        }
+    }
+    assert!(entered && exited, "the ball passed the trigger");
+    assert!(started, "the ball landed");
+    // At rest, the ground carries the ball's weight: impulse = m * g * dt.
+    let mut mass = 0.0;
+    // SAFETY: `ball` is live.
+    unsafe { assert_ok(bpx_actor_get_mass(ball, &mut mass), "mass") };
+    let weight = mass * 9.81 * dt;
+    assert!(
+        (impulse - weight).abs() < 0.05 * weight,
+        "{impulse} != {weight}"
+    );
+    // SAFETY: `ghost` is live.
+    let fell = unsafe { bpx_actor_get_pose(ghost) }.translation.y;
+    assert!(fell < -2.0, "the ghost fell through: {fell}");
+
+    // Releasing the ball while it touches the ground reports the end of the contact
+    // with the released shape's user data.
+    // SAFETY: each actor is released once; `scene` is live.
+    unsafe {
+        bpx_actor_release(ball);
+        assert_ok(bpx_scene_step(scene, dt), "release step");
+    }
+    let (contacts, _) = contact_events(scene);
+    let ended: Vec<_> = contacts
+        .iter()
+        .filter(|e| e.events & BPX_CONTACT_ENDED != 0)
+        .map(|e| {
+            let mut ids = [(e.collider0, e.body0), (e.collider1, e.body1)];
+            ids.sort_unstable();
+            ids
+        })
+        .collect();
+    assert_eq!(ended, vec![[(101, 100), (301, 300)]]);
+
+    // SAFETY: each actor is released once.
+    unsafe {
+        bpx_actor_release(ghost);
+        bpx_actor_release(trigger);
+        bpx_actor_release(ground);
+        assert_ok(bpx_scene_step(scene, dt), "cleanup step");
+    }
 }

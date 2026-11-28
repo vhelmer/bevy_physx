@@ -43,6 +43,84 @@ pub struct ShapeDesc {
     pub local_pose: Isometry3d,
     pub material: PhysicsMaterial,
     pub density: f32,
+    /// A trigger shape: reports overlaps, takes no part in the simulation or in scene
+    /// queries, and adds no mass.
+    pub sensor: bool,
+    pub filter: ShapeFilter,
+}
+
+/// Collision filtering and event reporting of a shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeFilter {
+    /// Two shapes interact only if each one's `memberships` intersect the other's
+    /// `filters`.
+    pub memberships: u32,
+    pub filters: u32,
+    /// Report contact starts and ends of pairs with this shape.
+    pub events: bool,
+    /// Report contact points of pairs with this shape in every step they touch.
+    pub contact_points: bool,
+}
+
+impl Default for ShapeFilter {
+    fn default() -> Self {
+        Self {
+            memberships: !0,
+            filters: !0,
+            events: false,
+            contact_points: false,
+        }
+    }
+}
+
+impl ShapeFilter {
+    fn raw(&self) -> sys::BpxFilter {
+        let mut flags = 0;
+        if self.events {
+            flags |= sys::BPX_FILTER_EVENTS;
+        }
+        if self.contact_points {
+            flags |= sys::BPX_FILTER_CONTACT_POINTS;
+        }
+        sys::BpxFilter {
+            memberships: self.memberships,
+            filters: self.filters,
+            flags,
+        }
+    }
+}
+
+/// A change in the contact between two shapes during the last step. The entities may
+/// have been despawned since.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContactEvent {
+    pub colliders: [Entity; 2],
+    pub bodies: [Entity; 2],
+    pub started: bool,
+    pub ended: bool,
+    /// Range of this pair's points in [`Scene::contact_points`].
+    pub points: std::ops::Range<usize>,
+}
+
+/// A contact point; the normal points from the second shape of its pair towards the
+/// first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContactPoint {
+    pub position: Vec3,
+    pub normal: Vec3,
+    /// Negative when the shapes penetrate.
+    pub separation: f32,
+    /// Impulse the solver applied along the normal in the last step.
+    pub impulse: f32,
+}
+
+/// A shape entered or left a trigger shape during the last step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerEvent {
+    /// The trigger first.
+    pub colliders: [Entity; 2],
+    pub bodies: [Entity; 2],
+    pub entered: bool,
 }
 
 /// Motion properties of a dynamic or kinematic body.
@@ -56,6 +134,7 @@ pub struct BodyProperties {
     /// `BPX_LOCK_*` bits: linear X, Y, Z, then angular X, Y, Z.
     pub locked_axes: u8,
     pub ccd: bool,
+    pub speculative_ccd: bool,
     pub gravity: bool,
 }
 
@@ -164,6 +243,12 @@ pub struct Scene {
     #[cfg(feature = "debug-render")]
     debug_raw: Vec<sys::BpxDebugLine>,
     sleep: Vec<(Entity, bool)>,
+    contacts_raw: Vec<sys::BpxContactEvent>,
+    points_raw: Vec<sys::BpxContactPoint>,
+    triggers_raw: Vec<sys::BpxTriggerEvent>,
+    contacts: Vec<ContactEvent>,
+    points: Vec<ContactPoint>,
+    triggers: Vec<TriggerEvent>,
     // Declared last so it is dropped after `Drop::drop` released everything above.
     physics: Arc<Physics>,
 }
@@ -216,6 +301,12 @@ impl Scene {
             #[cfg(feature = "debug-render")]
             debug_raw: Vec::new(),
             sleep: Vec::new(),
+            contacts_raw: Vec::new(),
+            points_raw: Vec::new(),
+            triggers_raw: Vec::new(),
+            contacts: Vec::new(),
+            points: Vec::new(),
+            triggers: Vec::new(),
             physics,
         })
     }
@@ -489,6 +580,9 @@ impl Scene {
     ) -> Result<(), BackendError> {
         let raw = self.dynamic_raw(entity)?;
         let mut flags = 0;
+        if p.speculative_ccd {
+            flags |= sys::BPX_BODY_FLAG_SPECULATIVE_CCD;
+        }
         if p.ccd {
             flags |= sys::BPX_BODY_FLAG_CCD;
         }
@@ -574,6 +668,74 @@ impl Scene {
         }
     }
 
+    /// Contact changes of the last step, with their points (see
+    /// [`ContactEvent::points`]).
+    pub fn contact_events(&mut self) -> (&[ContactEvent], &[ContactPoint]) {
+        let raw = self.raw.as_ptr();
+        // SAFETY: `raw` is live; the bridge writes at most `capacity` elements.
+        drain(&mut self.contacts_raw, |out, capacity| unsafe {
+            sys::bpx_scene_contact_events(raw, out, capacity)
+        });
+        // SAFETY: as above.
+        drain(&mut self.points_raw, |out, capacity| unsafe {
+            sys::bpx_scene_contact_points(raw, out, capacity)
+        });
+        self.points.clear();
+        self.points
+            .extend(self.points_raw.iter().map(|p| ContactPoint {
+                position: convert::to_vec3(p.position),
+                normal: convert::to_vec3(p.normal),
+                separation: p.separation,
+                impulse: p.impulse,
+            }));
+        let points = self.points.len();
+        self.contacts.clear();
+        self.contacts
+            .extend(self.contacts_raw.iter().filter_map(|e| {
+                let start = (e.point_start as usize).min(points);
+                let end = (start + e.point_count as usize).min(points);
+                Some(ContactEvent {
+                    colliders: [
+                        Entity::try_from_bits(e.collider0)?,
+                        Entity::try_from_bits(e.collider1)?,
+                    ],
+                    bodies: [
+                        Entity::try_from_bits(e.body0)?,
+                        Entity::try_from_bits(e.body1)?,
+                    ],
+                    started: e.events & sys::BPX_CONTACT_STARTED != 0,
+                    ended: e.events & sys::BPX_CONTACT_ENDED != 0,
+                    points: start..end,
+                })
+            }));
+        (&self.contacts, &self.points)
+    }
+
+    /// Trigger enters and exits of the last step.
+    pub fn trigger_events(&mut self) -> &[TriggerEvent] {
+        let raw = self.raw.as_ptr();
+        // SAFETY: `raw` is live; the bridge writes at most `capacity` elements.
+        drain(&mut self.triggers_raw, |out, capacity| unsafe {
+            sys::bpx_scene_trigger_events(raw, out, capacity)
+        });
+        self.triggers.clear();
+        self.triggers
+            .extend(self.triggers_raw.iter().filter_map(|e| {
+                Some(TriggerEvent {
+                    colliders: [
+                        Entity::try_from_bits(e.trigger)?,
+                        Entity::try_from_bits(e.other)?,
+                    ],
+                    bodies: [
+                        Entity::try_from_bits(e.trigger_body)?,
+                        Entity::try_from_bits(e.other_body)?,
+                    ],
+                    entered: e.entered != 0,
+                })
+            }));
+        &self.triggers
+    }
+
     /// Mass of a dynamic or kinematic body.
     #[cfg(test)]
     pub fn mass(&self, entity: Entity) -> Option<f32> {
@@ -617,6 +779,21 @@ impl Scene {
     // --- Shapes -------------------------------------------------------------------
 
     /// The body `collider`'s shape is attached to.
+    /// Changes the filtering of an attached shape; pairs are filtered again in the
+    /// next step.
+    pub fn set_filter(
+        &mut self,
+        collider: Entity,
+        filter: &ShapeFilter,
+    ) -> Result<(), BackendError> {
+        let shape = self
+            .shapes
+            .get(&collider)
+            .ok_or(BackendError::InvalidArgument)?;
+        // SAFETY: `shape.raw` is live and `&mut self` guarantees exclusive access.
+        BackendError::check(unsafe { sys::bpx_shape_set_filter(shape.raw.as_ptr(), filter.raw()) })
+    }
+
     pub fn shape_body(&self, collider: Entity) -> Option<Entity> {
         self.shapes.get(&collider).map(|s| s.body)
     }
@@ -650,13 +827,17 @@ impl Scene {
             } => (sys::BPX_GEOMETRY_CAPSULE, [radius, half_height, 0.0]),
             Geometry::Plane => (sys::BPX_GEOMETRY_PLANE, [0.0; 3]),
         };
+        let flags = if desc.sensor {
+            sys::BPX_SHAPE_FLAG_TRIGGER
+        } else {
+            sys::BPX_SHAPE_FLAG_SIMULATION | sys::BPX_SHAPE_FLAG_SCENE_QUERY
+        };
         let raw_desc = sys::BpxShapeDesc {
             geometry: sys::BpxGeometry { kind, params },
             local_pose: convert::pose(desc.local_pose),
             material: material.as_ptr(),
-            flags: sys::BPX_SHAPE_FLAG_SIMULATION
-                | sys::BPX_SHAPE_FLAG_SCENE_QUERY
-                | sys::BPX_SHAPE_FLAG_VISUALIZATION,
+            flags: flags | sys::BPX_SHAPE_FLAG_VISUALIZATION,
+            filter: desc.filter.raw(),
             user_data: collider.to_bits(),
         };
         let mut raw = ptr::null_mut();
@@ -744,6 +925,21 @@ impl Scene {
     }
 }
 
+/// Fills `buffer` from a bridge function with the contract of `bpx_scene_active_actors`:
+/// it returns the total count and copies at most `capacity` elements.
+fn drain<T: Default + Clone>(buffer: &mut Vec<T>, mut copy: impl FnMut(*mut T, u32) -> u32) {
+    loop {
+        buffer.resize(buffer.capacity().max(16), T::default());
+        let capacity = buffer.len() as u32;
+        let total = copy(buffer.as_mut_ptr(), capacity);
+        if total <= capacity {
+            buffer.truncate(total as usize);
+            return;
+        }
+        buffer.resize(total as usize, T::default());
+    }
+}
+
 impl Drop for Scene {
     fn drop(&mut self) {
         // Release order: actors (with their shapes), materials, the scene; `physics`
@@ -804,6 +1000,8 @@ mod tests {
             local_pose: Isometry3d::IDENTITY,
             material: PhysicsMaterial::default(),
             density,
+            sensor: false,
+            filter: ShapeFilter::default(),
         }
     }
 
