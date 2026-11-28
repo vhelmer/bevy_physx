@@ -17,9 +17,8 @@ is in [architecture.md](architecture.md).
   step N times, assert".
 - **Exit:** an empty scene steps headlessly in CI on both tier-1 platforms with no
   leaks reported.
-- **Status (2026-11-28):** implemented. Locally on Linux, the tests pass in the debug
-  and release configurations, under ASan/LSan, and on the MSRV. The Windows CI job has
-  not run yet, so the exit criterion is met once the first CI run on GitHub is green.
+- **Status (2026-11-28): done.** The first CI run on `master` passed on Linux and
+  Windows (debug and release), on the MSRV, and under ASan/LSan.
 
 ## Phase 1: Core rigid bodies (MVP)
 
