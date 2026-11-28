@@ -190,6 +190,9 @@ fn build_sdk(sdk: &Path, out_dir: &Path, platform: &str, config: Config) -> Path
     if platform == "windows" {
         // Match Rust's default dynamic CRT (/MD).
         configure.arg("-DNV_USE_STATIC_WINCRT=OFF");
+        // PhysX defaults to /fp:fast on Windows only; precise math makes Windows
+        // simulate like Linux, which builds without fast-math.
+        configure.arg("-DPX_FLOAT_POINT_PRECISE_MATH=ON");
     }
     if let Some(generator) = &generator {
         configure.arg("-G").arg(generator);

@@ -249,3 +249,6 @@ serves many queries per system.
 | 1 (CI-tested) | Linux x86_64, Windows x86_64 (MSVC) | `gpu` feature built in CI, run on a self-hosted or manual runner |
 | 2 (builds) | Linux aarch64 | Same as upstream |
 | 3 (best effort) | macOS | CPU only |
+
+PhysX is built with precise floating-point math on every platform (it defaults to
+`/fp:fast` on Windows), so that tier-1 platforms produce the same simulation.
