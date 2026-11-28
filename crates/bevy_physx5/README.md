@@ -4,9 +4,9 @@ NVIDIA PhysX 5 physics for the [Bevy](https://bevy.org) game engine.
 
 **Early development.** The crate supports rigid bodies (dynamic, kinematic, static),
 primitive and compound colliders, materials, mass, velocities, damping, forces and
-impulses, CCD, sleep and scale, collision layers, sensors, collision events and
-spatial queries, with a gizmo debug render (feature `debug-render`). Mesh colliders
-and joints come next. See the
+impulses, CCD, sleep and scale, collision layers, sensors, collision events, spatial
+queries and mesh colliders, with a gizmo debug render (feature `debug-render`). Joints
+come next. See the
 [roadmap](https://github.com/vhelmer/bevy_physx/blob/master/docs/roadmap.md).
 
 ```rust,no_run

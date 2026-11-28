@@ -12,6 +12,7 @@ use std::fmt;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
+use bevy::math::Vec3;
 use bevy_physx5_sys as sys;
 
 mod convert;
@@ -20,8 +21,9 @@ mod scene;
 #[cfg(feature = "debug-render")]
 pub use scene::DebugLine;
 pub use scene::{
-    ActiveBody, BodyProperties, ContactEvent, ContactPoint, ForceMode, Geometry, MassOverride,
-    QueryFilterDesc, QueryHit, Ray, Scene, SceneDesc, ShapeDesc, ShapeFilter, TriggerEvent,
+    ActiveBody, BodyProperties, ContactEvent, ContactPoint, CookedMesh, ForceMode, Geometry,
+    MassOverride, MeshInfo, MeshKind, QueryFilterDesc, QueryHit, Ray, Scene, SceneDesc, ShapeDesc,
+    ShapeFilter, TriggerEvent,
 };
 
 /// Why a backend operation failed.
@@ -139,6 +141,66 @@ impl Physics {
         BackendError::check(unsafe { sys::bpx_physics_acquire(&desc, &mut raw) })?;
         let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
         Ok(Arc::new(Self { raw }))
+    }
+
+    /// Cooks the convex hull of `points`. Thread-safe; problems are also reported as
+    /// PhysX errors.
+    pub fn cook_convex(&self, points: &[Vec3]) -> Result<Vec<u8>, BackendError> {
+        let points: Vec<sys::BpxVec3> = points.iter().copied().map(convert::vec3).collect();
+        let count = u32::try_from(points.len()).map_err(|_| BackendError::InvalidArgument)?;
+        self.cook(|out| {
+            // SAFETY: `self.raw` is live; `points` has `count` elements; `out` is valid.
+            unsafe { sys::bpx_cook_convex(self.raw.as_ptr(), points.as_ptr(), count, out) }
+        })
+    }
+
+    /// Cooks a triangle mesh. Thread-safe; problems are also reported as PhysX errors.
+    pub fn cook_triangles(
+        &self,
+        vertices: &[Vec3],
+        triangles: &[[u32; 3]],
+    ) -> Result<Vec<u8>, BackendError> {
+        let vertices: Vec<sys::BpxVec3> = vertices.iter().copied().map(convert::vec3).collect();
+        let vertex_count =
+            u32::try_from(vertices.len()).map_err(|_| BackendError::InvalidArgument)?;
+        let triangle_count =
+            u32::try_from(triangles.len()).map_err(|_| BackendError::InvalidArgument)?;
+        self.cook(|out| {
+            // SAFETY: `self.raw` is live; `vertices` has `vertex_count` elements and
+            // `triangles` holds `3 * triangle_count` contiguous indices (`[u32; 3]` has
+            // no padding); `out` is valid.
+            unsafe {
+                sys::bpx_cook_triangle_mesh(
+                    self.raw.as_ptr(),
+                    vertices.as_ptr(),
+                    vertex_count,
+                    triangles.as_ptr().cast(),
+                    triangle_count,
+                    out,
+                )
+            }
+        })
+    }
+
+    fn cook(
+        &self,
+        cook: impl FnOnce(*mut sys::BpxBytes) -> sys::BpxStatus,
+    ) -> Result<Vec<u8>, BackendError> {
+        let mut bytes = sys::BpxBytes {
+            data: ptr::null_mut(),
+            len: 0,
+        };
+        BackendError::check(cook(&mut bytes))?;
+        if bytes.data.is_null() {
+            return Err(BackendError::CreationFailed);
+        }
+        // SAFETY: on success the bridge allocated `len` bytes at `data`; they are
+        // copied and then freed exactly once.
+        unsafe {
+            let copy = std::slice::from_raw_parts(bytes.data, bytes.len).to_vec();
+            sys::bpx_bytes_free(bytes);
+            Ok(copy)
+        }
     }
 
     /// Pops every queued PhysX error report, oldest first.

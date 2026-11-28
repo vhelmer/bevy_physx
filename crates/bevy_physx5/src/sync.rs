@@ -19,11 +19,12 @@ use bevy::math::{Isometry3d, Vec3A};
 use bevy::prelude::*;
 
 use crate::backend::{ActiveBody, BodyProperties, ForceMode, MassOverride, ShapeFilter};
-use crate::collider::{ColliderOf, PhysicsError, Sensor, shape_desc};
+use crate::collider::{ColliderOf, GeometryError, PhysicsError, Sensor, shape_desc};
 use crate::dynamics::SpeculativeCcd;
 use crate::dynamics::{BodyCommand, BodyCommands};
 use crate::events::{CollisionEvents, ReportContacts};
 use crate::layers::CollisionLayers;
+use crate::mesh::MeshCooking;
 use crate::{
     AngularDamping, AngularInertia, AngularVelocity, Ccd, CenterOfMass, Collider, ColliderDensity,
     ConstantForce, ConstantTorque, DefaultMaterial, Gravity, GravityScale, LinearDamping,
@@ -46,6 +47,12 @@ pub(crate) struct PendingChanges {
     properties: EntityHashSet,
     /// Colliders whose filtering or event reporting changed.
     filters: EntityHashSet,
+}
+
+impl PendingChanges {
+    pub(crate) fn mark_collider(&mut self, entity: Entity) {
+        self.colliders.insert(entity);
+    }
 }
 
 /// Change tick of the last read-back. Component changes after it were made by users.
@@ -316,6 +323,7 @@ pub(crate) fn apply_pending_changes(
     mut backend: ResMut<PhysicsBackend>,
     changes: ChangeFilters,
     ecs: EcsState,
+    cooking: Option<Res<MeshCooking>>,
     // World scale each collider was built with, to notice scale changes.
     mut built_scale: Local<EntityHashMap<Vec3>>,
 ) {
@@ -451,9 +459,12 @@ pub(crate) fn apply_pending_changes(
         }
     }
 
+    // Bodies whose shapes changed; PhysX does not wake them.
+    let mut reshaped = EntityHashSet::default();
     for collider in std::mem::take(&mut pending.colliders) {
         if let Some(old) = scene.detach_shape(collider) {
             mass_dirty.insert(old);
+            reshaped.insert(old);
         }
         let Ok((shape, density)) = ecs.colliders.get(collider) else {
             // The collider is gone.
@@ -510,6 +521,7 @@ pub(crate) fn apply_pending_changes(
             kind,
             ecs.material(collider, body),
             density.copied().unwrap_or_default().0,
+            |id| scene.mesh_info(id),
         )
         .and_then(|(mut desc, warning)| {
             (desc.sensor, desc.filter) = ecs.filter(collider);
@@ -518,18 +530,41 @@ pub(crate) fn apply_pending_changes(
             }
             scene
                 .attach_shape(collider, body, &desc)
-                .map_err(|e| format!("PhysX rejected the shape: {e}"))
+                .map_err(|e| GeometryError::Invalid(format!("PhysX rejected the shape: {e}")))
         });
         match result {
             Ok(()) => {
                 mass_dirty.insert(body);
+                reshaped.insert(body);
                 built_scale.insert(collider, collider_world.to_scale_rotation_translation().0);
                 outcomes.0.push((collider, Outcome::Attached(body)));
             }
-            Err(message) => {
+            Err(GeometryError::Invalid(message)) => {
                 built_scale.remove(&collider);
+                // A collider whose rebuild failed no longer belongs to its body.
+                outcomes
+                    .0
+                    .push((collider, Outcome::ColliderRemoved { clear_error: false }));
                 outcomes.error(collider, message);
             }
+            Err(GeometryError::Pending(id)) => {
+                built_scale.remove(&collider);
+                outcomes
+                    .0
+                    .push((collider, Outcome::ColliderRemoved { clear_error: false }));
+                // Otherwise built once the mesh is cooked (see `mesh::cook_meshes`).
+                if let Some(failure) = cooking.as_deref().and_then(|c| c.failure(id)) {
+                    outcomes.error(collider, failure.to_string());
+                }
+            }
+        }
+    }
+
+    for body in reshaped {
+        if scene.body_kind(body) == Some(RigidBody::Dynamic)
+            && let Err(e) = scene.wake_up(body)
+        {
+            outcomes.error(body, format!("cannot wake the body: {e}"));
         }
     }
 

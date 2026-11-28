@@ -53,11 +53,12 @@ is in [architecture.md](architecture.md).
 - Speculative CCD (swept CCD exists since Phase 1).
 - **Exit:** a safe event and query API with no raw pointers in examples. The ported
   `detect_contacts` and `raycast` examples work, and the tests cover filtering.
-- **Status (2026-11-28): in progress.** 2a is done: collision layers, sensors,
-  collision events and contact reports (ADR 0006), speculative CCD, and the
-  `detect_contacts` example. 2b is done: `SpatialQuery` with ray casts, batched ray
-  casts, shape casts and overlaps, and the `raycast` example. Next is 2c (mesh
-  colliders).
+- **Status (2026-11-28): done.** 2a: collision layers, sensors, collision events and
+  contact reports (ADR 0006), speculative CCD, and the `detect_contacts` example. 2b:
+  `SpatialQuery` with ray casts, batched ray casts, shape casts and overlaps, and the
+  `raycast` example. 2c: the `ColliderMesh` asset with convex hulls, triangle meshes
+  and height fields cooked in the background (ADR 0007), `ColliderConstructor`, and
+  the `mesh_colliders` example.
 
 ## Phase 3: Constraints and articulated bodies
 

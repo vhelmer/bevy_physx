@@ -1,0 +1,355 @@
+//! Mesh colliders: convex hulls, triangle meshes and height fields.
+
+mod common;
+
+use bevy::asset::AssetPlugin;
+use bevy::ecs::system::RunSystemOnce;
+use bevy::prelude::*;
+use bevy_physx5::prelude::*;
+use common::*;
+
+/// A test app with assets, so that mesh colliders are cooked.
+fn app() -> App {
+    let mut app = test_app_with_plugins(
+        PhysicsPlugin {
+            worker_threads: 0,
+            ..default()
+        },
+        AssetPlugin::default(),
+    );
+    app.init_asset::<Mesh>();
+    app
+}
+
+fn spawn(app: &mut App, bundle: impl Bundle) -> Entity {
+    app.world_mut().spawn(bundle).id()
+}
+
+fn add(app: &mut App, mesh: ColliderMesh) -> Handle<ColliderMesh> {
+    app.world_mut()
+        .resource_mut::<Assets<ColliderMesh>>()
+        .add(mesh)
+}
+
+/// Steps until every collider is built or has an error. Cooking runs on another
+/// thread, so this waits in real time as well.
+fn wait_for(app: &mut App, colliders: &[Entity]) {
+    for _ in 0..500 {
+        if colliders
+            .iter()
+            .all(|&c| has::<ColliderOf>(app, c) || has::<PhysicsError>(app, c))
+        {
+            return;
+        }
+        step(app, 1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("colliders were never built");
+}
+
+fn unit_cube_points() -> Vec<Vec3> {
+    (0..8)
+        .map(|i| {
+            let c = |bit| if i & bit == 0 { -0.5 } else { 0.5 };
+            Vec3::new(c(1), c(2), c(4))
+        })
+        .collect()
+}
+
+/// A static floor of two triangles, 20 x 20, at y = 0.
+fn floor_mesh() -> ColliderMesh {
+    ColliderMesh::triangles(
+        [
+            Vec3::new(-10.0, 0.0, -10.0),
+            Vec3::new(10.0, 0.0, -10.0),
+            Vec3::new(10.0, 0.0, 10.0),
+            Vec3::new(-10.0, 0.0, 10.0),
+        ],
+        [[0, 2, 1], [0, 3, 2]],
+    )
+}
+
+fn error(app: &App, entity: Entity) -> String {
+    get::<PhysicsError>(app, entity).message
+}
+
+#[test]
+fn convex_hulls_behave_like_their_primitive() {
+    let mut app = app();
+    let hull = add(&mut app, ColliderMesh::convex_hull(unit_cube_points()));
+    let ground = spawn(&mut app, Collider::half_space(Dir3::Y));
+    let mesh_cube = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::Mesh(hull.clone()),
+            Transform::from_xyz(0.0, 2.0, 0.0),
+        ),
+    );
+    let box_cube = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::cuboid(1.0, 1.0, 1.0),
+            Transform::from_xyz(3.0, 2.0, 0.0),
+        ),
+    );
+    // Twice the size: eight times the mass.
+    let big = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::Mesh(hull),
+            Transform::from_xyz(-3.0, 2.0, 0.0).with_scale(Vec3::splat(2.0)),
+        ),
+    );
+    wait_for(&mut app, &[mesh_cube, big, ground]);
+    step(&mut app, 128);
+
+    assert!((translation(&app, mesh_cube).y - 0.5).abs() < 0.02);
+    assert!((translation(&app, box_cube).y - 0.5).abs() < 0.02);
+    assert!((translation(&app, big).y - 1.0).abs() < 0.02);
+
+    for e in [mesh_cube, box_cube, big] {
+        app.world_mut()
+            .commands()
+            .entity(e)
+            .apply_impulse(Vec3::Y * 8.0);
+    }
+    app.world_mut().flush();
+    step(&mut app, 1);
+    let v = |e| get::<LinearVelocity>(&app, e).0.y;
+    assert!((v(mesh_cube) - v(box_cube)).abs() < 1e-3, "same mass");
+    // Gravity takes the same from both; the impulse gives an eighth to the big one.
+    assert!(
+        (v(mesh_cube) - v(big) - 7.0).abs() < 1e-2,
+        "{} {}",
+        v(mesh_cube),
+        v(big)
+    );
+}
+
+#[test]
+fn bodies_rest_on_triangle_meshes_and_roll_down_height_fields() {
+    let mut app = app();
+    let floor = add(&mut app, floor_mesh());
+    // Rises by 4 m along X over 10 m.
+    let (rows, columns) = (11, 3);
+    let heights: Vec<f32> = (0..rows * columns)
+        .map(|i| (i / columns) as f32 * 0.4)
+        .collect();
+    let slope = add(
+        &mut app,
+        ColliderMesh::height_field(rows, columns, heights, Vec2::new(10.0, 4.0)),
+    );
+    let floor = spawn(&mut app, Collider::Mesh(floor));
+    let slope = spawn(
+        &mut app,
+        (Collider::Mesh(slope), Transform::from_xyz(30.0, 0.0, 0.0)),
+    );
+    let resting = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            Transform::from_xyz(0.0, 1.0, 0.0),
+        ),
+    );
+    // Above the middle of the slope, at a height of 2 m.
+    let rolling = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            Transform::from_xyz(30.0, 3.0, 0.0),
+        ),
+    );
+    wait_for(&mut app, &[floor, slope]);
+    assert_eq!(get::<ColliderOf>(&app, floor).body(), floor);
+    step(&mut app, 128);
+
+    assert!((translation(&app, resting).y - 0.5).abs() < 0.02);
+    let p = translation(&app, rolling);
+    assert!(p.x < 28.0, "rolled down towards -X: {p}");
+    assert!(p.y > 0.0 && p.y < 3.0, "on the slope: {p}");
+}
+
+#[test]
+fn colliders_wait_for_cooking_without_errors() {
+    let mut app = app();
+    let hull = add(&mut app, ColliderMesh::convex_hull(unit_cube_points()));
+    let cube = spawn(&mut app, (RigidBody::Dynamic, Collider::Mesh(hull)));
+    for _ in 0..500 {
+        assert!(!has::<PhysicsError>(&app, cube));
+        if has::<ColliderOf>(&app, cube) {
+            return;
+        }
+        step(&mut app, 1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the collider was never built");
+}
+
+#[test]
+fn invalid_meshes_report_errors() {
+    let mut app = app();
+    let meshes = [
+        ColliderMesh::convex_hull([Vec3::ZERO, Vec3::X, Vec3::Y]),
+        ColliderMesh::convex_hull([Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::NAN]),
+        ColliderMesh::triangles([Vec3::ZERO, Vec3::X, Vec3::Y], [[0, 1, 3]]),
+        ColliderMesh::height_field(2, 2, [0.0; 3], Vec2::ONE),
+        ColliderMesh::height_field(2, 2, [0.0; 4], Vec2::ZERO),
+    ];
+    let colliders: Vec<Entity> = meshes
+        .into_iter()
+        .map(|mesh| {
+            let handle = add(&mut app, mesh);
+            spawn(&mut app, Collider::Mesh(handle))
+        })
+        .collect();
+    wait_for(&mut app, &colliders);
+    for c in colliders {
+        assert!(has::<PhysicsError>(&app, c), "{c}");
+        assert!(!has::<ColliderOf>(&app, c));
+    }
+}
+
+#[test]
+fn triangle_meshes_are_only_for_static_and_kinematic_bodies() {
+    let mut app = app();
+    let floor = add(&mut app, floor_mesh());
+    let body = spawn(&mut app, (RigidBody::Dynamic, Collider::Mesh(floor)));
+    wait_for(&mut app, &[body]);
+    assert!(
+        error(&app, body).contains("static or kinematic"),
+        "{}",
+        error(&app, body)
+    );
+
+    app.world_mut()
+        .entity_mut(body)
+        .insert(RigidBody::Kinematic);
+    step(&mut app, 1);
+    assert!(!has::<PhysicsError>(&app, body));
+    assert!(has::<ColliderOf>(&app, body));
+
+    app.world_mut().entity_mut(body).insert(RigidBody::Dynamic);
+    step(&mut app, 1);
+    assert!(has::<PhysicsError>(&app, body));
+    assert!(!has::<ColliderOf>(&app, body));
+    assert_eq!(stats(&app).physx_reports, 0, "rejected before PhysX");
+}
+
+#[test]
+fn changing_the_asset_rebuilds_its_colliders() {
+    let mut app = app();
+    let hull = add(&mut app, ColliderMesh::convex_hull(unit_cube_points()));
+    spawn(&mut app, Collider::half_space(Dir3::Y));
+    let cube = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::Mesh(hull.clone()),
+            Transform::from_xyz(0.0, 0.5, 0.0),
+        ),
+    );
+    wait_for(&mut app, &[cube]);
+    step(&mut app, 32);
+    assert!((translation(&app, cube).y - 0.5).abs() < 0.02);
+
+    // Twice as tall: the cube is pushed up to rest on its new bottom face.
+    let tall: Vec<Vec3> = unit_cube_points()
+        .into_iter()
+        .map(|p| p * Vec3::new(1.0, 2.0, 1.0))
+        .collect();
+    *app.world_mut()
+        .resource_mut::<Assets<ColliderMesh>>()
+        .get_mut(&hull)
+        .unwrap() = ColliderMesh::convex_hull(tall);
+    for _ in 0..500 {
+        step(&mut app, 1);
+        if translation(&app, cube).y > 0.9 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    step(&mut app, 64);
+    assert!(
+        (translation(&app, cube).y - 1.0).abs() < 0.02,
+        "{}",
+        translation(&app, cube)
+    );
+}
+
+#[test]
+fn queries_hit_mesh_colliders() {
+    let mut app = app();
+    let floor_mesh = add(&mut app, floor_mesh());
+    let hull = add(&mut app, ColliderMesh::convex_hull(unit_cube_points()));
+    let floor = spawn(&mut app, Collider::Mesh(floor_mesh.clone()));
+    // Far away; only makes sure the hull is created before querying.
+    let far = spawn(
+        &mut app,
+        (
+            Collider::Mesh(hull.clone()),
+            Transform::from_xyz(100.0, 0.0, 0.0),
+        ),
+    );
+    wait_for(&mut app, &[floor, far]);
+    step(&mut app, 1);
+
+    let (ray, swept, triangles, unknown) = app
+        .world_mut()
+        .run_system_once(move |q: SpatialQuery| {
+            let filter = QueryFilter::default();
+            let cast = |shape: &Collider| {
+                q.cast_shape(
+                    shape,
+                    Isometry3d::from_translation(Vec3::Y * 5.0),
+                    Dir3::NEG_Y,
+                    10.0,
+                    &filter,
+                )
+            };
+            (
+                q.cast_ray(Vec3::Y * 5.0, Dir3::NEG_Y, 10.0, &filter),
+                cast(&Collider::Mesh(hull.clone())),
+                cast(&Collider::Mesh(floor_mesh.clone())),
+                cast(&Collider::Mesh(Handle::default())),
+            )
+        })
+        .unwrap();
+    let ray = ray.expect("the ray hits the floor");
+    assert_eq!(ray.collider, floor);
+    assert!((ray.distance - 5.0).abs() < 1e-4);
+    let swept = swept.expect("the hull hits the floor");
+    assert_eq!(swept.collider, floor);
+    assert!((swept.distance - 4.5).abs() < 5e-3, "{swept:?}");
+    assert_eq!(triangles, None, "triangle meshes cannot be cast");
+    assert_eq!(unknown, None, "a mesh that was never created finds nothing");
+}
+
+#[test]
+fn collider_constructors_build_colliders_from_render_meshes() {
+    let mut app = app();
+    let mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Cuboid::new(1.0, 1.0, 1.0));
+    spawn(&mut app, Collider::half_space(Dir3::Y));
+    let cube = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Mesh3d(mesh),
+            ColliderConstructor::ConvexHull,
+            Transform::from_xyz(0.0, 2.0, 0.0),
+        ),
+    );
+    step(&mut app, 1);
+    assert!(!has::<ColliderConstructor>(&app, cube));
+    assert!(matches!(get::<Collider>(&app, cube), Collider::Mesh(_)));
+    wait_for(&mut app, &[cube]);
+    step(&mut app, 128);
+    assert!((translation(&app, cube).y - 0.5).abs() < 0.02);
+}

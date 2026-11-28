@@ -17,6 +17,7 @@ cargo run --release --example cube_stacks
 | `fixed_timestep` | Physics driven by Bevy's fixed timestep at a custom rate |
 | `detect_contacts` | Collision events, a sensor and `CollidingEntities` |
 | `raycast` | `SpatialQuery`: picking under the cursor and a batch of rays |
+| `mesh_colliders` | Convex hulls, a triangle mesh and a height field |
 
 Controls in every example: drag with the left or right mouse button to orbit, scroll to
 zoom, `Space` to pause, `F1` to toggle the PhysX debug render, `Esc` to quit.

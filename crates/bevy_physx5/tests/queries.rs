@@ -251,7 +251,7 @@ fn shapes_cast_until_they_touch() {
             )
         })
     };
-    let hit = cast(&mut app, Vec3::ZERO, ball).expect("a hit");
+    let hit = cast(&mut app, Vec3::ZERO, ball.clone()).expect("a hit");
     assert_eq!(hit.collider, wall);
     assert!((hit.distance - 4.0).abs() < 1e-3, "{hit:?}");
     assert!(!hit.initial_overlap);

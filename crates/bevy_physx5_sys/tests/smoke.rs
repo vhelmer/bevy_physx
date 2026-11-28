@@ -135,6 +135,7 @@ fn bridge_end_to_end() {
         geometry: BpxGeometry {
             kind: BPX_GEOMETRY_SPHERE,
             params: [0.5, 0.0, 0.0],
+            mesh: ptr::null(),
         },
         local_pose: IDENTITY,
         material,
@@ -161,6 +162,7 @@ fn bridge_end_to_end() {
         geometry: BpxGeometry {
             kind: BPX_GEOMETRY_PLANE,
             params: [0.0; 3],
+            mesh: ptr::null(),
         },
         ..sphere
     };
@@ -407,6 +409,8 @@ fn bridge_end_to_end() {
     check_events(scene, material);
     check_queries(scene, material);
 
+    check_meshes(physics, scene, material, &baseline);
+
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");
 
@@ -481,7 +485,11 @@ fn trigger_events(scene: *mut BpxScene) -> Vec<BpxTriggerEvent> {
 fn check_events(scene: *mut BpxScene, material: *mut BpxMaterial) {
     let dt = 1.0 / 60.0;
     let shape = |kind, params, flags, filter, user_data| BpxShapeDesc {
-        geometry: BpxGeometry { kind, params },
+        geometry: BpxGeometry {
+            kind,
+            params,
+            mesh: ptr::null(),
+        },
         local_pose: IDENTITY,
         material,
         flags,
@@ -606,6 +614,7 @@ fn check_queries(scene: *mut BpxScene, material: *mut BpxMaterial) {
         geometry: BpxGeometry {
             kind: BPX_GEOMETRY_BOX,
             params: half,
+            mesh: ptr::null(),
         },
         local_pose: IDENTITY,
         material,
@@ -686,6 +695,7 @@ fn check_queries(scene: *mut BpxScene, material: *mut BpxMaterial) {
     let sphere = BpxGeometry {
         kind: BPX_GEOMETRY_SPHERE,
         params: [1.0, 0.0, 0.0],
+        mesh: ptr::null(),
     };
     let mut hit = BpxQueryHit::default();
     // SAFETY: `scene` is live; valid geometry and out-pointer.
@@ -706,6 +716,7 @@ fn check_queries(scene: *mut BpxScene, material: *mut BpxMaterial) {
     let plane = BpxGeometry {
         kind: BPX_GEOMETRY_PLANE,
         params: [0.0; 3],
+        mesh: ptr::null(),
     };
     // SAFETY: as above; planes are rejected.
     assert!(!unsafe {
@@ -743,4 +754,193 @@ fn check_queries(scene: *mut BpxScene, material: *mut BpxMaterial) {
         bpx_actor_release(ground);
         assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "query cleanup step");
     }
+}
+
+fn cook(cooked: impl FnOnce(*mut BpxBytes) -> BpxStatus) -> Vec<u8> {
+    let mut bytes = BpxBytes {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    assert_ok(cooked(&mut bytes), "cooking");
+    // SAFETY: the bridge allocated `len` bytes at `data`; they are copied and then
+    // freed once.
+    unsafe {
+        let copy = core::slice::from_raw_parts(bytes.data, bytes.len).to_vec();
+        bpx_bytes_free(bytes);
+        copy
+    }
+}
+
+/// Cooks and creates every kind of mesh, simulates with them, and checks that they
+/// are released with their last user (x = 300).
+fn check_meshes(
+    physics: *mut BpxPhysics,
+    scene: *mut BpxScene,
+    material: *mut BpxMaterial,
+    baseline: &BpxObjectCounts,
+) {
+    let v = |x, y, z| BpxVec3 { x, y, z };
+    let corners: Vec<BpxVec3> = (0..8)
+        .map(|i| {
+            let c = |bit| if i & bit == 0 { -0.5 } else { 0.5 };
+            v(c(1), c(2), c(4))
+        })
+        .collect();
+    // SAFETY: `physics` is live; `corners` has 8 points; `out` is valid.
+    let convex_bytes = cook(|out| unsafe { bpx_cook_convex(physics, corners.as_ptr(), 8, out) });
+    // SAFETY: as above, with too few points.
+    let status = unsafe {
+        bpx_cook_convex(
+            physics,
+            corners.as_ptr(),
+            3,
+            &mut BpxBytes {
+                data: ptr::null_mut(),
+                len: 0,
+            },
+        )
+    };
+    assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
+
+    // A 20 x 20 floor of two triangles.
+    let floor = [
+        v(-10.0, 0.0, -10.0),
+        v(10.0, 0.0, -10.0),
+        v(10.0, 0.0, 10.0),
+        v(-10.0, 0.0, 10.0),
+    ];
+    let indices = [0u32, 2, 1, 0, 3, 2];
+    // SAFETY: `physics` is live; 4 vertices, 2 triangles.
+    let floor_bytes = cook(|out| unsafe {
+        bpx_cook_triangle_mesh(physics, floor.as_ptr(), 4, indices.as_ptr(), 2, out)
+    });
+
+    let (mut convex, mut triangles, mut field) =
+        (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+    let heights = [0i16; 9];
+    // SAFETY: `physics` is live; the inputs and out-pointers are valid.
+    unsafe {
+        assert_ok(
+            bpx_mesh_create(
+                physics,
+                BPX_MESH_CONVEX,
+                convex_bytes.as_ptr(),
+                convex_bytes.len(),
+                &mut convex,
+            ),
+            "convex mesh",
+        );
+        assert_ok(
+            bpx_mesh_create(
+                physics,
+                BPX_MESH_TRIANGLES,
+                floor_bytes.as_ptr(),
+                floor_bytes.len(),
+                &mut triangles,
+            ),
+            "triangle mesh",
+        );
+        assert_ok(
+            bpx_height_field_create(physics, 3, 3, heights.as_ptr(), &mut field),
+            "height field",
+        );
+    }
+    let mut counts = BpxObjectCounts::default();
+    // SAFETY: live handle, valid out-pointer.
+    unsafe { bpx_physics_object_counts(physics, &mut counts) };
+    assert_eq!(counts.convex_meshes, baseline.convex_meshes + 1);
+    assert_eq!(counts.triangle_meshes, baseline.triangle_meshes + 1);
+    assert_eq!(counts.height_fields, baseline.height_fields + 1);
+
+    let shape = |kind, params, mesh: *mut BpxMesh| BpxShapeDesc {
+        geometry: BpxGeometry {
+            kind,
+            params,
+            mesh: mesh.cast_const(),
+        },
+        local_pose: IDENTITY,
+        material,
+        flags: BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY,
+        filter: ALL,
+        user_data: 0,
+    };
+    let ground = spawn(
+        scene,
+        BPX_BODY_STATIC,
+        at(300.0, 0.0),
+        700,
+        shape(BPX_GEOMETRY_TRIANGLE_MESH, [1.0; 3], triangles),
+    );
+    // The height field spans 2 x 2 at a height of 0, beside the floor's centre.
+    let terrain = spawn(
+        scene,
+        BPX_BODY_STATIC,
+        at(305.0, 0.0),
+        800,
+        shape(BPX_GEOMETRY_HEIGHT_FIELD, [1.0, 1.0, 1.0], field),
+    );
+    // A cube twice as tall as wide, dropped onto the floor.
+    let cube = spawn(
+        scene,
+        BPX_BODY_DYNAMIC,
+        at(300.0, 3.0),
+        900,
+        shape(BPX_GEOMETRY_CONVEX, [1.0, 2.0, 1.0], convex),
+    );
+    let mut rejected = ptr::null_mut();
+    // SAFETY: valid actor, descriptor and out-pointer; triangle meshes are rejected
+    // on dynamic bodies, and a convex mesh is not a triangle mesh.
+    unsafe {
+        let status = bpx_actor_attach_shape(
+            cube,
+            &shape(BPX_GEOMETRY_TRIANGLE_MESH, [1.0; 3], triangles),
+            &mut rejected,
+        );
+        assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
+        let status = bpx_actor_attach_shape(
+            ground,
+            &shape(BPX_GEOMETRY_TRIANGLE_MESH, [1.0; 3], convex),
+            &mut rejected,
+        );
+        assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
+    }
+
+    let mut mass = 0.0;
+    // SAFETY: live actor; the shape pointer is not needed for a density of 1.
+    unsafe {
+        assert_ok(
+            bpx_actor_update_mass(cube, ptr::null(), ptr::null(), 0, ptr::null()),
+            "convex mass",
+        );
+        assert_ok(bpx_actor_get_mass(cube, &mut mass), "mass");
+    }
+    assert!(
+        (mass - 2.0).abs() < 1e-3,
+        "a 1 x 2 x 1 box of density 1: {mass}"
+    );
+    for _ in 0..120 {
+        // SAFETY: `scene` is live.
+        unsafe { assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "mesh step") };
+    }
+    // SAFETY: live actor.
+    let y = unsafe { bpx_actor_get_pose(cube) }.translation.y;
+    assert!((y - 1.0).abs() < 0.05, "the cube rests on the floor: {y}");
+
+    // Shapes keep their meshes alive after the creator's references are released.
+    // SAFETY: each reference and actor is released once.
+    unsafe {
+        bpx_mesh_release(convex);
+        bpx_mesh_release(triangles);
+        bpx_mesh_release(field);
+        bpx_physics_object_counts(physics, &mut counts);
+        assert_eq!(counts.convex_meshes, baseline.convex_meshes + 1);
+        bpx_actor_release(cube);
+        bpx_actor_release(ground);
+        bpx_actor_release(terrain);
+        assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "mesh cleanup step");
+        bpx_physics_object_counts(physics, &mut counts);
+    }
+    assert_eq!(counts.convex_meshes, baseline.convex_meshes);
+    assert_eq!(counts.triangle_meshes, baseline.triangle_meshes);
+    assert_eq!(counts.height_fields, baseline.height_fields);
 }

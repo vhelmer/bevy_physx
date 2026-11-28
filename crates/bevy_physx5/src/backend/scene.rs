@@ -10,7 +10,8 @@ use bevy::math::{Isometry3d, Vec3};
 
 use super::convert;
 use super::{BackendError, BroadPhase, Physics, Solver};
-use crate::{CombineMode, PhysicsMaterial, RigidBody};
+use crate::{ColliderMesh, CombineMode, PhysicsMaterial, RigidBody};
+use bevy::asset::AssetId;
 use bevy_physx5_sys as sys;
 
 /// Parameters for [`Scene::new`].
@@ -29,25 +30,74 @@ pub struct SceneDesc {
 /// +X), already scaled.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Geometry {
-    Sphere { radius: f32 },
-    Box { half_extents: Vec3 },
-    Capsule { radius: f32, half_height: f32 },
+    Sphere {
+        radius: f32,
+    },
+    Box {
+        half_extents: Vec3,
+    },
+    Capsule {
+        radius: f32,
+        half_height: f32,
+    },
     Plane,
+    /// A mesh created with [`Scene::create_mesh`]. `scale` is the PhysX scale: for a
+    /// height field, the row (X), height (Y) and column (Z) spacing.
+    Mesh {
+        mesh: MeshId,
+        scale: Vec3,
+    },
 }
 
 impl Geometry {
-    fn raw(&self) -> sys::BpxGeometry {
-        let (kind, params) = match *self {
-            Geometry::Sphere { radius } => (sys::BPX_GEOMETRY_SPHERE, [radius, 0.0, 0.0]),
-            Geometry::Box { half_extents: h } => (sys::BPX_GEOMETRY_BOX, [h.x, h.y, h.z]),
-            Geometry::Capsule {
-                radius,
-                half_height,
-            } => (sys::BPX_GEOMETRY_CAPSULE, [radius, half_height, 0.0]),
-            Geometry::Plane => (sys::BPX_GEOMETRY_PLANE, [0.0; 3]),
-        };
-        sys::BpxGeometry { kind, params }
+    /// Triangle meshes and height fields, which only static and kinematic bodies may
+    /// have.
+    fn is_volumeless(&self, meshes: &HashMap<MeshId, Mesh>) -> bool {
+        match self {
+            Geometry::Mesh { mesh, .. } => meshes
+                .get(mesh)
+                .is_some_and(|m| m.info.kind != MeshKind::Convex),
+            _ => false,
+        }
     }
+}
+
+/// The asset a mesh was created from.
+pub type MeshId = AssetId<ColliderMesh>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeshKind {
+    Convex,
+    Triangles,
+    HeightField,
+}
+
+/// A mesh ready to be created on the main thread.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CookedMesh {
+    Convex(Vec<u8>),
+    Triangles(Vec<u8>),
+    HeightField {
+        rows: u32,
+        columns: u32,
+        /// `rows * columns` samples in row-major order.
+        heights: Vec<i16>,
+        info: MeshInfo,
+    },
+}
+
+/// How to place a mesh: its geometry is scaled by `scale` and offset by `offset`
+/// (both in the collider's frame, before the entity's scale).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshInfo {
+    pub kind: MeshKind,
+    pub scale: Vec3,
+    pub offset: Vec3,
+}
+
+struct Mesh {
+    raw: NonNull<sys::BpxMesh>,
+    info: MeshInfo,
 }
 
 /// What a scene query may hit.
@@ -299,6 +349,8 @@ struct Shape {
     body: Entity,
     density: f32,
     material: MaterialKey,
+    /// A triangle mesh or height field, which dynamic bodies cannot have.
+    volumeless: bool,
 }
 
 /// Materials are shared by value: equal [`PhysicsMaterial`]s use one PhysX material.
@@ -347,6 +399,8 @@ pub struct Scene {
     bodies: EntityHashMap<Body>,
     shapes: EntityHashMap<Shape>,
     materials: HashMap<MaterialKey, Material>,
+    /// One reference to each mesh; shapes hold their own.
+    meshes: HashMap<MeshId, Mesh>,
     kinematic: EntityHashSet,
     active_raw: Vec<sys::BpxActiveActor>,
     active: Vec<ActiveBody>,
@@ -405,6 +459,7 @@ impl Scene {
             bodies: EntityHashMap::default(),
             shapes: EntityHashMap::default(),
             materials: HashMap::new(),
+            meshes: HashMap::new(),
             kinematic: EntityHashSet::default(),
             active_raw: Vec::new(),
             active: Vec::new(),
@@ -571,6 +626,24 @@ impl Scene {
             return Ok(Vec::new());
         }
         if body.kind != RigidBody::Static && kind != RigidBody::Static {
+            // A dynamic body cannot keep triangle meshes or height fields; they are
+            // returned to be rebuilt, which then reports why they are invalid.
+            let mut detached = Vec::new();
+            if kind == RigidBody::Dynamic {
+                detached = body
+                    .colliders
+                    .iter()
+                    .copied()
+                    .filter(|c| self.shapes.get(c).is_some_and(|s| s.volumeless))
+                    .collect();
+                for &collider in &detached {
+                    self.detach_shape(collider);
+                }
+            }
+            let body = self
+                .bodies
+                .get_mut(&entity)
+                .expect("checked above and not removed by detaching shapes");
             // SAFETY: `body.raw` is a live dynamic actor of this exclusively borrowed scene.
             BackendError::check(unsafe {
                 sys::bpx_actor_set_body_type(body.raw.as_ptr(), body_type(kind))
@@ -581,7 +654,7 @@ impl Scene {
             } else {
                 self.kinematic.remove(&entity);
             }
-            return Ok(Vec::new());
+            return Ok(detached);
         }
         // SAFETY: `body.raw` is live; this is a read.
         let pose = convert::isometry(unsafe { sys::bpx_actor_get_pose(body.raw.as_ptr()) });
@@ -843,7 +916,8 @@ impl Scene {
         max_distance: f32,
         filter: &QueryFilterDesc,
     ) -> Option<QueryHit> {
-        let (raw_geometry, raw_filter) = (geometry.raw(), filter.raw());
+        let raw_geometry = self.raw_geometry(geometry).ok()?;
+        let raw_filter = filter.raw();
         let mut hit = sys::BpxQueryHit::default();
         // SAFETY: `self.raw` is live and queries only read it; all pointers are valid
         // for the call.
@@ -870,8 +944,10 @@ impl Scene {
         filter: &QueryFilterDesc,
         out: &mut Vec<QueryHit>,
     ) {
-        let (raw_geometry, raw_pose, raw_filter) =
-            (geometry.raw(), convert::pose(pose), filter.raw());
+        let Ok(raw_geometry) = self.raw_geometry(geometry) else {
+            return;
+        };
+        let (raw_pose, raw_filter) = (convert::pose(pose), filter.raw());
         collect_hits(out, |buffer, capacity| {
             // SAFETY: `self.raw` is live and queries only read it; `buffer` has
             // `capacity` elements; the other pointers are valid for the call.
@@ -999,6 +1075,105 @@ impl Scene {
     // --- Shapes -------------------------------------------------------------------
 
     /// The body `collider`'s shape is attached to.
+    /// Creates the PhysX mesh for `id` from cooked data, replacing any previous one.
+    /// Shapes built from the previous mesh keep it until they are rebuilt.
+    pub fn create_mesh(&mut self, id: MeshId, cooked: &CookedMesh) -> Result<(), BackendError> {
+        let physics = self.physics.raw.as_ptr();
+        let mut raw = ptr::null_mut();
+        let (status, info) = match cooked {
+            CookedMesh::Convex(bytes) | CookedMesh::Triangles(bytes) => {
+                let (kind, mesh_kind) = match cooked {
+                    CookedMesh::Convex(_) => (sys::BPX_MESH_CONVEX, MeshKind::Convex),
+                    _ => (sys::BPX_MESH_TRIANGLES, MeshKind::Triangles),
+                };
+                // SAFETY: `physics` is live (kept alive by `self.physics`); `bytes` is
+                // valid for its length; `raw` is a valid out-pointer.
+                let status = unsafe {
+                    sys::bpx_mesh_create(physics, kind, bytes.as_ptr(), bytes.len(), &mut raw)
+                };
+                let info = MeshInfo {
+                    kind: mesh_kind,
+                    scale: Vec3::ONE,
+                    offset: Vec3::ZERO,
+                };
+                (status, info)
+            }
+            CookedMesh::HeightField {
+                rows,
+                columns,
+                heights,
+                info,
+            } => {
+                if heights.len() as u64 != u64::from(*rows) * u64::from(*columns) {
+                    return Err(BackendError::InvalidArgument);
+                }
+                // SAFETY: `physics` is live; `heights` has `rows * columns` samples;
+                // `raw` is a valid out-pointer.
+                let status = unsafe {
+                    sys::bpx_height_field_create(
+                        physics,
+                        *rows,
+                        *columns,
+                        heights.as_ptr(),
+                        &mut raw,
+                    )
+                };
+                (status, *info)
+            }
+        };
+        BackendError::check(status)?;
+        let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
+        self.release_mesh(id);
+        self.meshes.insert(id, Mesh { raw, info });
+        Ok(())
+    }
+
+    /// Releases this scene's reference to the mesh of `id`.
+    pub fn release_mesh(&mut self, id: MeshId) {
+        if let Some(mesh) = self.meshes.remove(&id) {
+            // SAFETY: our own reference, released once; shapes hold their own.
+            unsafe { sys::bpx_mesh_release(mesh.raw.as_ptr()) };
+        }
+    }
+
+    /// How to place the mesh of `id`, if it was created.
+    pub fn mesh_info(&self, id: MeshId) -> Option<MeshInfo> {
+        self.meshes.get(&id).map(|m| m.info)
+    }
+
+    fn raw_geometry(&self, geometry: &Geometry) -> Result<sys::BpxGeometry, BackendError> {
+        let (kind, params, mesh) = match *geometry {
+            Geometry::Sphere { radius } => {
+                (sys::BPX_GEOMETRY_SPHERE, [radius, 0.0, 0.0], ptr::null())
+            }
+            Geometry::Box { half_extents: h } => {
+                (sys::BPX_GEOMETRY_BOX, [h.x, h.y, h.z], ptr::null())
+            }
+            Geometry::Capsule {
+                radius,
+                half_height,
+            } => (
+                sys::BPX_GEOMETRY_CAPSULE,
+                [radius, half_height, 0.0],
+                ptr::null(),
+            ),
+            Geometry::Plane => (sys::BPX_GEOMETRY_PLANE, [0.0; 3], ptr::null()),
+            Geometry::Mesh { mesh, scale } => {
+                let mesh = self
+                    .meshes
+                    .get(&mesh)
+                    .ok_or(BackendError::InvalidArgument)?;
+                let kind = match mesh.info.kind {
+                    MeshKind::Convex => sys::BPX_GEOMETRY_CONVEX,
+                    MeshKind::Triangles => sys::BPX_GEOMETRY_TRIANGLE_MESH,
+                    MeshKind::HeightField => sys::BPX_GEOMETRY_HEIGHT_FIELD,
+                };
+                (kind, scale.to_array(), mesh.raw.as_ptr().cast_const())
+            }
+        };
+        Ok(sys::BpxGeometry { kind, params, mesh })
+    }
+
     /// Changes the filtering of an attached shape; pairs are filtered again in the
     /// next step.
     pub fn set_filter(
@@ -1035,6 +1210,8 @@ impl Scene {
         if !(desc.density.is_finite() && desc.density > 0.0) {
             return Err(BackendError::InvalidArgument);
         }
+        let geometry = self.raw_geometry(&desc.geometry)?;
+        let volumeless = desc.geometry.is_volumeless(&self.meshes);
         let key = self.acquire_material(&desc.material)?;
         let material = self.materials[&key].raw;
 
@@ -1044,7 +1221,7 @@ impl Scene {
             sys::BPX_SHAPE_FLAG_SIMULATION | sys::BPX_SHAPE_FLAG_SCENE_QUERY
         };
         let raw_desc = sys::BpxShapeDesc {
-            geometry: desc.geometry.raw(),
+            geometry,
             local_pose: convert::pose(desc.local_pose),
             material: material.as_ptr(),
             flags: flags | sys::BPX_SHAPE_FLAG_VISUALIZATION,
@@ -1071,6 +1248,7 @@ impl Scene {
                 body,
                 density: desc.density,
                 material: key,
+                volumeless,
             },
         );
         self.bodies
@@ -1160,6 +1338,10 @@ impl Drop for Scene {
             self.release_body(entity);
         }
         debug_assert!(self.shapes.is_empty() && self.materials.is_empty());
+        for (_, mesh) in self.meshes.drain() {
+            // SAFETY: our own reference, released once; no shape is left.
+            unsafe { sys::bpx_mesh_release(mesh.raw.as_ptr()) };
+        }
         for (_, material) in self.materials.drain() {
             // SAFETY: our own reference, released once.
             unsafe { sys::bpx_material_release(material.raw.as_ptr()) };

@@ -223,7 +223,8 @@ layers (against `CollisionLayers` memberships), excludes colliders or bodies, an
 selects static or dynamic bodies. Exclusion runs in the bridge as a C++ pre-filter
 that binary-searches a sorted list of entity bits, so no Rust code runs inside PhysX.
 Results contain `Entity` values, never pointers. Sensors are not query shapes and are
-never hit.
+never hit. Convex meshes can be cast and overlapped; triangle meshes and height fields
+can only be hit.
 
 Queries see the state as of the last `fetchResults`. The bridge calls
 `flushQueryUpdates` right after it, so queries only read the scene. `SpatialQuery`
@@ -262,8 +263,11 @@ holds `Res<PhysicsBackend>`, and systems using it run in parallel with each othe
 - **Sync cost.** `benches/sync.rs` measures it. Read-back and writes scale with the
   number of active bodies (about 75 ns each on a desktop CPU). Every body also costs a
   change-detection tick comparison per query and step (about 6 ns in total).
-- **Cooking.** `ColliderMesh` assets are cooked on `AsyncComputeTaskPool`. They can
-  be serialized, so cooked data can be cached.
+- **Cooking.** `ColliderMesh` assets are cooked on `AsyncComputeTaskPool`, and the
+  PhysX meshes are created on the main thread in `Prepare` (ADR 0007). A collider
+  waits without an error until its mesh exists. Triangle meshes and height fields are
+  for static and kinematic bodies only. Cooked data can later be serialized and
+  cached.
 
 ## Platform support
 

@@ -49,10 +49,15 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
    `overlap`, filtered by `QueryFilter` (layer mask, excluded colliders or bodies,
    static or dynamic bodies)
  - the `raycast` example
+ - mesh colliders: the `ColliderMesh` asset (convex hulls, triangle meshes, height
+   fields), cooked in the background and used through `Collider::Mesh`, and
+   `ColliderConstructor` for colliders from render meshes; needs `AssetPlugin`
+ - the `mesh_colliders` example
 
 ### Changed
 
  - updated Bevy to 0.20
+ - `Collider` is no longer `Copy`, since `Collider::Mesh` holds an asset handle
  - license is now `MIT OR Apache-2.0` (the inherited code stays available under MIT)
  - PhysX is built with precise floating-point math on Windows too, so Windows and
    Linux simulate alike

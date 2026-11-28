@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 6u
+#define BPX_BRIDGE_ABI_VERSION 7u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -327,6 +327,8 @@ uint32_t bpx_scene_debug_lines(BpxScene* scene, BpxDebugLine* out, uint32_t capa
 
 typedef struct BpxActor BpxActor;
 typedef struct BpxShape BpxShape;
+/* A PxConvexMesh, PxTriangleMesh or PxHeightField. */
+typedef struct BpxMesh BpxMesh;
 
 #define BPX_BODY_STATIC 0u
 #define BPX_BODY_DYNAMIC 1u
@@ -435,10 +437,18 @@ BpxStatus bpx_actor_is_sleeping(const BpxActor* actor, bool* out_sleeping);
 #define BPX_GEOMETRY_BOX 1u     /* params[0..3] = half extents */
 #define BPX_GEOMETRY_CAPSULE 2u /* params[0] = radius, params[1] = half height (along X) */
 #define BPX_GEOMETRY_PLANE 3u   /* plane x = 0 with normal +X; static actors only */
+/* `mesh` is a convex mesh; params[0..3] = scale */
+#define BPX_GEOMETRY_CONVEX 4u
+/* `mesh` is a triangle mesh; params[0..3] = scale; static and kinematic actors only */
+#define BPX_GEOMETRY_TRIANGLE_MESH 5u
+/* `mesh` is a height field; params[0..3] = row (X), height (Y) and column (Z) scale;
+ * static and kinematic actors only */
+#define BPX_GEOMETRY_HEIGHT_FIELD 6u
 
 typedef struct BpxGeometry {
     uint32_t kind; /* BPX_GEOMETRY_* */
     float params[3];
+    const BpxMesh* mesh; /* for the mesh kinds, else null */
 } BpxGeometry;
 
 #define BPX_SHAPE_FLAG_SIMULATION (1u << 0)
@@ -540,6 +550,46 @@ bool bpx_scene_sweep(const BpxScene* scene, const BpxGeometry* geometry, BpxTran
  * set. Planes cannot be used. Copies at most `capacity` hits and returns the total. */
 uint32_t bpx_scene_overlap(const BpxScene* scene, const BpxGeometry* geometry, BpxTransform pose,
                            const BpxQueryFilter* filter, BpxQueryHit* out, uint32_t capacity);
+
+/* ------------------------------------------------------------------------- */
+/* Meshes                                                                     */
+/* ------------------------------------------------------------------------- */
+
+/* Bytes allocated by the bridge; release them with bpx_bytes_free. */
+typedef struct BpxBytes {
+    uint8_t* data;
+    size_t len;
+} BpxBytes;
+
+void bpx_bytes_free(BpxBytes bytes);
+
+/*
+ * Cooking turns input data into PhysX's binary format. It only computes, may run on
+ * any thread, concurrently with anything but the release of `physics`, and reports
+ * problems as PhysX errors.
+ */
+
+/* Cooks the convex hull of `count` points. */
+BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* points, uint32_t count, BpxBytes* out);
+
+/* Cooks a triangle mesh; `indices` holds three vertex indices per triangle. */
+BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const BpxVec3* vertices, uint32_t vertex_count,
+                                 const uint32_t* indices, uint32_t triangle_count, BpxBytes* out);
+
+#define BPX_MESH_CONVEX 0u
+#define BPX_MESH_TRIANGLES 1u
+
+/* Creates a mesh from cooked bytes of the given BPX_MESH_* kind. The caller owns one
+ * reference; shapes using the mesh hold their own. */
+BpxStatus bpx_mesh_create(BpxPhysics* physics, uint32_t kind, const uint8_t* data, size_t len, BpxMesh** out);
+
+/* Creates a height field from `rows * columns` samples in row-major order. Rows run
+ * along X and columns along Z. */
+BpxStatus bpx_height_field_create(BpxPhysics* physics, uint32_t rows, uint32_t columns, const int16_t* heights,
+                                  BpxMesh** out);
+
+/* Releases the caller's reference. */
+void bpx_mesh_release(BpxMesh* mesh);
 
 #ifdef __cplusplus
 } /* extern "C" */

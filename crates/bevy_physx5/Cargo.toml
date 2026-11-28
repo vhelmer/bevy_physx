@@ -19,7 +19,7 @@ debug-render = ["bevy/bevy_gizmos"]
 
 [dependencies]
 bevy_physx5_sys.workspace = true
-bevy = { workspace = true, features = ["std", "bevy_log"] }
+bevy = { workspace = true, features = ["std", "bevy_log", "bevy_asset", "bevy_mesh"] }
 
 [lints]
 workspace = true
@@ -28,7 +28,7 @@ workspace = true
 all-features = true
 
 [dev-dependencies]
-bevy = { workspace = true, features = ["std", "bevy_log"] }
+bevy = { workspace = true, features = ["std", "bevy_log", "bevy_asset", "bevy_mesh"] }
 
 [[bench]]
 name = "sync"

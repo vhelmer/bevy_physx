@@ -705,6 +705,11 @@ PxRigidDynamic* asDynamic(BpxActor* actor) {
 bool isKinematic(const PxRigidBody& body) {
     return body.getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC);
 }
+// Geometry PhysX can compute mass for and simulate on dynamic bodies.
+bool hasVolume(PxGeometryType::Enum type) {
+    return type != PxGeometryType::ePLANE && type != PxGeometryType::eTRIANGLEMESH &&
+           type != PxGeometryType::eHEIGHTFIELD;
+}
 }  // namespace
 
 extern "C" BpxStatus bpx_actor_set_global_pose(BpxActor* actor, BpxTransform pose, bool wake) {
@@ -728,6 +733,13 @@ extern "C" BpxStatus bpx_actor_set_body_type(BpxActor* actor, uint32_t body_type
     switch (body_type) {
         case BPX_BODY_DYNAMIC:
             if (isKinematic(*body)) {
+                PxShape* shapes[16];
+                for (PxU32 start = 0; start < body->getNbShapes(); start += 16) {
+                    const PxU32 n = body->getShapes(shapes, 16, start);
+                    for (PxU32 i = 0; i < n; ++i) {
+                        if (!hasVolume(shapes[i]->getGeometry().getType())) return BPX_ERR_INVALID_ARGUMENT;
+                    }
+                }
                 body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, false);
                 body->wakeUp();
             }
@@ -798,8 +810,10 @@ extern "C" BpxStatus bpx_actor_update_mass(BpxActor* actor, const BpxShape* cons
     body->getShapes(all, total);
 
     PxU32 simulated = 0;
+    bool volumeless = false;
     for (PxU32 i = 0; i < total; ++i) {
         if (!all[i]->getFlags().isSet(PxShapeFlag::eSIMULATION_SHAPE)) continue;
+        volumeless |= !hasVolume(all[i]->getGeometry().getType());
         PxReal density = 1.0f;
         for (uint32_t j = 0; j < count; ++j) {
             if (reinterpret_cast<const PxShape*>(shapes[j]) == all[i]) {
@@ -811,7 +825,9 @@ extern "C" BpxStatus bpx_actor_update_mass(BpxActor* actor, const BpxShape* cons
     }
 
     bool ok = true;
-    if (simulated == 0) {
+    // PhysX cannot compute mass from triangle meshes or height fields, which only
+    // kinematic bodies have; their mass does not affect the simulation.
+    if (simulated == 0 || volumeless) {
         body->setMass(1.0f);
         body->setMassSpaceInertiaTensor(PxVec3(1.0f));
         body->setCMassLocalPose(PxTransform(PxIdentity));
@@ -935,9 +951,39 @@ bool makeGeometry(const BpxGeometry& g, PxGeometryHolder& out) {
             out.storeAny(PxCapsuleGeometry(p[0], p[1]));
             return true;
         case BPX_GEOMETRY_PLANE: out.storeAny(PxPlaneGeometry()); return true;
+        default: break;
+    }
+    if (g.mesh == nullptr) return false;
+    const PxBase& mesh = *reinterpret_cast<const PxBase*>(g.mesh);
+    switch (g.kind) {
+        case BPX_GEOMETRY_CONVEX: {
+            const PxConvexMesh* convex = mesh.is<PxConvexMesh>();
+            if (convex == nullptr || !isPositive(p[0]) || !isPositive(p[1]) || !isPositive(p[2])) return false;
+            out.storeAny(PxConvexMeshGeometry(const_cast<PxConvexMesh*>(convex), PxMeshScale(PxVec3(p[0], p[1], p[2]))));
+            return true;
+        }
+        case BPX_GEOMETRY_TRIANGLE_MESH: {
+            const PxTriangleMesh* triangles = mesh.is<PxTriangleMesh>();
+            if (triangles == nullptr || !isPositive(p[0]) || !isPositive(p[1]) || !isPositive(p[2])) return false;
+            out.storeAny(
+                PxTriangleMeshGeometry(const_cast<PxTriangleMesh*>(triangles), PxMeshScale(PxVec3(p[0], p[1], p[2]))));
+            return true;
+        }
+        case BPX_GEOMETRY_HEIGHT_FIELD: {
+            const PxHeightField* field = mesh.is<PxHeightField>();
+            if (field == nullptr || !isPositive(p[0]) || !isPositive(p[1]) || !isPositive(p[2])) return false;
+            out.storeAny(PxHeightFieldGeometry(const_cast<PxHeightField*>(field), PxMeshGeometryFlags(), p[1], p[0], p[2]));
+            return true;
+        }
         default: return false;
     }
 }
+
+// Geometry that only static and kinematic actors may use.
+bool needsStaticOrKinematic(uint32_t kind) {
+    return kind == BPX_GEOMETRY_TRIANGLE_MESH || kind == BPX_GEOMETRY_HEIGHT_FIELD;
+}
+
 }  // namespace
 
 extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc* desc, BpxShape** out_shape) {
@@ -964,6 +1010,10 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
     if (!makeGeometry(desc->geometry, geometry)) return BPX_ERR_INVALID_ARGUMENT;
     if (desc->geometry.kind == BPX_GEOMETRY_PLANE && rigid.getConcreteType() != PxConcreteType::eRIGID_STATIC) {
         return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (needsStaticOrKinematic(desc->geometry.kind)) {
+        const PxRigidBody* body = rigid.is<PxRigidBody>();
+        if (body != nullptr && !isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
     }
     PxShape* shape = PxRigidActorExt::createExclusiveShape(rigid, geometry.any(), material, flags);
     if (shape == nullptr) return BPX_ERR_CREATION_FAILED;
@@ -1122,7 +1172,8 @@ bool validRay(const BpxRay& ray) {
 
 // Geometry for sweeps and overlaps, which PhysX does not support for planes.
 bool queryGeometry(const BpxGeometry* g, BpxTransform pose, PxGeometryHolder& out) {
-    return g != nullptr && g->kind != BPX_GEOMETRY_PLANE && isValid(pose) && makeGeometry(*g, out);
+    return g != nullptr && g->kind != BPX_GEOMETRY_PLANE && !needsStaticOrKinematic(g->kind) && isValid(pose) &&
+           makeGeometry(*g, out);
 }
 
 }  // namespace
@@ -1190,4 +1241,142 @@ extern "C" uint32_t bpx_scene_overlap(const BpxScene* scene, const BpxGeometry* 
     CollectAll<PxOverlapHit> hits;
     scene->scene->overlap(holder.any(), toPx(pose), hits, setup.data, setup.callback());
     return hits.copy(out, capacity);
+}
+
+// ---------------------------------------------------------------------------
+// Meshes
+// ---------------------------------------------------------------------------
+
+namespace {
+
+PxCookingParams cookingParams(const BpxPhysics& physics) {
+    PxCookingParams params(physics.scale);
+    // Meshes are created from the cooked bytes, so cooking does not need to build the
+    // run-time structures twice.
+    params.buildGPUData = false;
+    return params;
+}
+
+// Moves the stream's bytes into a malloc'd buffer the caller frees with bpx_bytes_free.
+BpxStatus takeBytes(PxDefaultMemoryOutputStream& stream, BpxBytes* out) {
+    const PxU32 size = stream.getSize();
+    if (size == 0) return BPX_ERR_CREATION_FAILED;
+    uint8_t* data = static_cast<uint8_t*>(std::malloc(size));
+    if (data == nullptr) return BPX_ERR_CREATION_FAILED;
+    std::memcpy(data, stream.getData(), size);
+    out->data = data;
+    out->len = size;
+    return BPX_OK;
+}
+
+bool validPoints(const BpxVec3* points, uint32_t count) {
+    if (points == nullptr) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!isFinite(points[i])) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+extern "C" void bpx_bytes_free(BpxBytes bytes) { std::free(bytes.data); }
+
+extern "C" BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* points, uint32_t count,
+                                     BpxBytes* out) {
+    if (physics == nullptr || out == nullptr || count < 4 || !validPoints(points, count)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    *out = BpxBytes{nullptr, 0};
+    PxConvexMeshDesc desc;
+    desc.points.count = count;
+    desc.points.stride = sizeof(BpxVec3);
+    desc.points.data = points;
+    desc.flags = PxConvexFlag::eCOMPUTE_CONVEX | PxConvexFlag::eSHIFT_VERTICES;
+    PxDefaultMemoryOutputStream stream;
+    PxConvexMeshCookingResult::Enum result;
+    if (!PxCookConvexMesh(cookingParams(*physics), desc, stream, &result) ||
+        result != PxConvexMeshCookingResult::eSUCCESS) {
+        return BPX_ERR_CREATION_FAILED;
+    }
+    return takeBytes(stream, out);
+}
+
+extern "C" BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const BpxVec3* vertices,
+                                            uint32_t vertex_count, const uint32_t* indices,
+                                            uint32_t triangle_count, BpxBytes* out) {
+    if (physics == nullptr || out == nullptr || vertex_count < 3 || triangle_count == 0 || indices == nullptr ||
+        !validPoints(vertices, vertex_count)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    for (uint64_t i = 0; i < uint64_t{triangle_count} * 3; ++i) {
+        if (indices[i] >= vertex_count) return BPX_ERR_INVALID_ARGUMENT;
+    }
+    *out = BpxBytes{nullptr, 0};
+    PxTriangleMeshDesc desc;
+    desc.points.count = vertex_count;
+    desc.points.stride = sizeof(BpxVec3);
+    desc.points.data = vertices;
+    desc.triangles.count = triangle_count;
+    desc.triangles.stride = 3 * sizeof(uint32_t);
+    desc.triangles.data = indices;
+    PxDefaultMemoryOutputStream stream;
+    PxTriangleMeshCookingResult::Enum result;
+    if (!PxCookTriangleMesh(cookingParams(*physics), desc, stream, &result) ||
+        result == PxTriangleMeshCookingResult::eFAILURE) {
+        return BPX_ERR_CREATION_FAILED;
+    }
+    return takeBytes(stream, out);
+}
+
+extern "C" BpxStatus bpx_mesh_create(BpxPhysics* physics, uint32_t kind, const uint8_t* data, size_t len,
+                                     BpxMesh** out) {
+    if (physics == nullptr || physics->physics == nullptr || data == nullptr || len == 0 || out == nullptr ||
+        len > UINT32_MAX) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    PxDefaultMemoryInputData input(const_cast<PxU8*>(data), static_cast<PxU32>(len));
+    PxBase* mesh = nullptr;
+    switch (kind) {
+        case BPX_MESH_CONVEX: mesh = physics->physics->createConvexMesh(input); break;
+        case BPX_MESH_TRIANGLES: mesh = physics->physics->createTriangleMesh(input); break;
+        default: return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (mesh == nullptr) return BPX_ERR_CREATION_FAILED;
+    *out = reinterpret_cast<BpxMesh*>(mesh);
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_height_field_create(BpxPhysics* physics, uint32_t rows, uint32_t columns,
+                                             const int16_t* heights, BpxMesh** out) {
+    if (physics == nullptr || physics->physics == nullptr || rows < 2 || columns < 2 || heights == nullptr ||
+        out == nullptr || uint64_t{rows} * columns > UINT32_MAX) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    std::vector<PxHeightFieldSample> samples(size_t{rows} * columns);
+    for (size_t i = 0; i < samples.size(); ++i) {
+        samples[i].height = heights[i];
+        samples[i].materialIndex0 = 0;
+        samples[i].materialIndex1 = 0;
+    }
+    PxHeightFieldDesc desc;
+    desc.nbRows = rows;
+    desc.nbColumns = columns;
+    desc.samples.data = samples.data();
+    desc.samples.stride = sizeof(PxHeightFieldSample);
+    PxHeightField* field = PxCreateHeightField(desc, physics->physics->getPhysicsInsertionCallback());
+    if (field == nullptr) return BPX_ERR_CREATION_FAILED;
+    *out = reinterpret_cast<BpxMesh*>(field);
+    return BPX_OK;
+}
+
+extern "C" void bpx_mesh_release(BpxMesh* mesh) {
+    if (mesh == nullptr) return;
+    PxBase* base = reinterpret_cast<PxBase*>(mesh);
+    if (PxConvexMesh* convex = base->is<PxConvexMesh>()) {
+        convex->release();
+    } else if (PxTriangleMesh* triangles = base->is<PxTriangleMesh>()) {
+        triangles->release();
+    } else if (PxHeightField* field = base->is<PxHeightField>()) {
+        field->release();
+    }
 }

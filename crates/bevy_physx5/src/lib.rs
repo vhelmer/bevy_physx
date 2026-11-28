@@ -44,6 +44,7 @@ mod dynamics;
 mod events;
 mod layers;
 mod material;
+mod mesh;
 mod query;
 mod schedule;
 mod sync;
@@ -65,6 +66,7 @@ pub use events::{
 };
 pub use layers::{CollisionLayers, LayerMask, PhysicsLayer};
 pub use material::{CombineMode, DefaultMaterial, PhysicsMaterial};
+pub use mesh::{ColliderConstructor, ColliderMesh, ColliderMeshKind};
 pub use query::{QueryFilter, RayCast, RayHit, ShapeHit, SpatialQuery};
 pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
 
@@ -72,14 +74,15 @@ pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
 pub mod prelude {
     pub use crate::{
         AngularDamping, AngularInertia, AngularVelocity, BroadPhase, Ccd, CenterOfMass, Collider,
-        ColliderDensity, ColliderOf, CollidingEntities, CollisionEnded, CollisionEvents,
-        CollisionLayers, CollisionStarted, CombineMode, ConstantForce, ConstantTorque,
-        ContactsReported, DefaultMaterial, Gravity, GravityScale, LayerMask, LinearDamping,
-        LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed,
-        PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
-        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems, QueryFilter,
-        RayCast, RayHit, ReportContacts, RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit,
-        SleepThreshold, Sleeping, Solver, SpatialQuery, SpeculativeCcd,
+        ColliderConstructor, ColliderDensity, ColliderMesh, ColliderMeshKind, ColliderOf,
+        CollidingEntities, CollisionEnded, CollisionEvents, CollisionLayers, CollisionStarted,
+        CombineMode, ConstantForce, ConstantTorque, ContactsReported, DefaultMaterial, Gravity,
+        GravityScale, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
+        MaxLinearSpeed, PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError,
+        PhysicsLayer, PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats,
+        PhysicsSystems, QueryFilter, RayCast, RayHit, ReportContacts, RigidBody, Sensor,
+        SensorEntered, SensorExited, ShapeHit, SleepThreshold, Sleeping, Solver, SpatialQuery,
+        SpeculativeCcd,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -244,6 +247,25 @@ impl Plugin for PhysicsPlugin {
                 (report_physx_errors, events::emit_events).in_set(PhysicsSystems::Events),
             ),
         );
+    }
+
+    fn finish(&self, app: &mut App) {
+        // Mesh colliders need assets. Without `AssetPlugin`, `Collider::Mesh` colliders
+        // simply wait forever.
+        if !app.world().contains_resource::<AssetServer>() {
+            return;
+        }
+        app.init_asset::<ColliderMesh>()
+            .register_type::<ColliderConstructor>()
+            .register_type::<ColliderMeshKind>()
+            .init_resource::<mesh::MeshCooking>()
+            .add_systems(PreUpdate, mesh::construct_colliders)
+            .add_systems(
+                PhysicsSchedule,
+                mesh::cook_meshes
+                    .in_set(PhysicsSystems::Prepare)
+                    .before(sync::apply_pending_changes),
+            );
     }
 }
 

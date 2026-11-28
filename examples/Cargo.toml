@@ -55,3 +55,7 @@ path = "detect_contacts.rs"
 [[example]]
 name = "raycast"
 path = "raycast.rs"
+
+[[example]]
+name = "mesh_colliders"
+path = "mesh_colliders.rs"

@@ -5,7 +5,7 @@ use bevy::math::Isometry3d;
 use bevy::prelude::*;
 
 use crate::backend::{self, QueryFilterDesc};
-use crate::collider::geometry;
+use crate::collider::{GeometryError, geometry};
 use crate::{Collider, LayerMask, PhysicsBackend};
 
 /// Queries against the physics scene.
@@ -102,7 +102,7 @@ impl SpatialQuery<'_> {
         max_distance: f32,
         filter: &QueryFilter,
     ) -> Option<ShapeHit> {
-        let (geometry, pose) = query_shape(shape, pose)?;
+        let (geometry, pose) = query_shape(shape, pose, &self.backend.scene)?;
         self.backend
             .scene
             .sweep(
@@ -134,7 +134,7 @@ impl SpatialQuery<'_> {
         out: &mut Vec<Entity>,
     ) {
         out.clear();
-        let Some((geometry, pose)) = query_shape(shape, pose) else {
+        let Some((geometry, pose)) = query_shape(shape, pose, &self.backend.scene) else {
             return;
         };
         let mut hits = Vec::new();
@@ -154,20 +154,24 @@ fn ray(origin: Vec3, direction: Dir3, max_distance: f32) -> backend::Ray {
 }
 
 /// The PhysX geometry and pose of a query shape.
-fn query_shape(shape: &Collider, pose: Isometry3d) -> Option<(backend::Geometry, Isometry3d)> {
+fn query_shape(
+    shape: &Collider,
+    pose: Isometry3d,
+    scene: &backend::Scene,
+) -> Option<(backend::Geometry, Isometry3d)> {
     if matches!(shape, Collider::HalfSpace(_)) {
         warn_once!("half-spaces cannot be used as query shapes");
         return None;
     }
-    match geometry(shape, Vec3::ONE) {
-        Ok((geometry, rotation, _)) => Some((
-            geometry,
-            Isometry3d {
-                rotation: pose.rotation * rotation,
-                translation: pose.translation,
-            },
-        )),
-        Err(e) => {
+    match geometry(shape, Vec3::ONE, |id| scene.mesh_info(id)) {
+        Ok(shape) if shape.volumeless => {
+            warn_once!("only convex meshes can be used as query shapes");
+            None
+        }
+        Ok(shape) => Some((shape.geometry, pose * shape.pose)),
+        // Not cooked yet.
+        Err(GeometryError::Pending(_)) => None,
+        Err(GeometryError::Invalid(e)) => {
             warn_once!("invalid query shape: {e}");
             None
         }

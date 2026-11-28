@@ -41,11 +41,19 @@ fn apps_release_their_physx_objects() {
 
         churn(&mut first, physics, &baseline);
     }
+    {
+        // Dropped with meshes still alive.
+        let mut app = mesh_app();
+        mesh_churn(&mut app, physics, &baseline);
+    }
 
     let after = object_counts(physics);
     assert_eq!(after.scenes, baseline.scenes);
     assert_eq!(after.shapes, baseline.shapes);
     assert_eq!(after.materials, baseline.materials);
+    assert_eq!(after.convex_meshes, baseline.convex_meshes);
+    assert_eq!(after.triangle_meshes, baseline.triangle_meshes);
+    assert_eq!(after.height_fields, baseline.height_fields);
 
     // SAFETY: releases the reference acquired above, exactly once.
     unsafe { sys::bpx_physics_release(physics) };
@@ -118,4 +126,99 @@ fn churn(app: &mut App, physics: *mut sys::BpxPhysics, baseline: &sys::BpxObject
     }
     assert_eq!(shapes(app), 1);
     assert_eq!(object_counts(physics).materials - baseline.materials, 1);
+}
+
+fn mesh_app() -> App {
+    test_app_with_plugins(
+        PhysicsPlugin {
+            worker_threads: 0,
+            ..default()
+        },
+        bevy::asset::AssetPlugin::default(),
+    )
+}
+
+/// Mesh counts: (convex, triangle, height field) above the baseline.
+fn mesh_counts(physics: *mut sys::BpxPhysics, baseline: &sys::BpxObjectCounts) -> [u32; 3] {
+    let c = object_counts(physics);
+    [
+        c.convex_meshes - baseline.convex_meshes,
+        c.triangle_meshes - baseline.triangle_meshes,
+        c.height_fields - baseline.height_fields,
+    ]
+}
+
+/// Meshes live while their asset or a shape uses them.
+fn mesh_churn(app: &mut App, physics: *mut sys::BpxPhysics, baseline: &sys::BpxObjectCounts) {
+    let mut assets = app.world_mut().resource_mut::<Assets<ColliderMesh>>();
+    let hull = assets.add(ColliderMesh::convex_hull([
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Y,
+        Vec3::Z,
+    ]));
+    let floor = assets.add(ColliderMesh::triangles(
+        [Vec3::ZERO, Vec3::X, Vec3::Z],
+        [[0, 2, 1]],
+    ));
+    let field = assets.add(ColliderMesh::height_field(2, 2, [0.0; 4], Vec2::ONE));
+
+    let mut colliders = Vec::new();
+    for i in 0..10 {
+        let x = i as f32 * 3.0;
+        colliders.push(
+            app.world_mut()
+                .spawn((
+                    RigidBody::Dynamic,
+                    Collider::Mesh(hull.clone()),
+                    Transform::from_xyz(x, 2.0, 0.0),
+                ))
+                .id(),
+        );
+        colliders.push(
+            app.world_mut()
+                .spawn((
+                    Collider::Mesh(floor.clone()),
+                    Transform::from_xyz(x, 0.0, 0.0),
+                ))
+                .id(),
+        );
+    }
+    let ground = app.world_mut().spawn(Collider::Mesh(field.clone())).id();
+    colliders.push(ground);
+    for _ in 0..500 {
+        step(app, 1);
+        if colliders.iter().all(|&c| has::<ColliderOf>(app, c)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(colliders.iter().all(|&c| has::<ColliderOf>(app, c)));
+    assert_eq!(object_counts(physics).shapes - baseline.shapes, 21);
+    assert_eq!(
+        mesh_counts(physics, baseline),
+        [1, 1, 1],
+        "shared by every shape"
+    );
+
+    // Removing an asset keeps the mesh while shapes use it.
+    app.world_mut()
+        .resource_mut::<Assets<ColliderMesh>>()
+        .remove(&floor);
+    step(app, 1);
+    assert_eq!(mesh_counts(physics, baseline), [1, 1, 1]);
+
+    for c in colliders.drain(..) {
+        if c != ground {
+            app.world_mut().despawn(c);
+        }
+    }
+    step(app, 1);
+    assert_eq!(object_counts(physics).shapes - baseline.shapes, 1);
+    assert_eq!(
+        mesh_counts(physics, baseline),
+        [1, 0, 1],
+        "the hull asset still exists"
+    );
+    assert_eq!(stats(app).physx_reports, 0);
 }
