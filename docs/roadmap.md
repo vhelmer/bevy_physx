@@ -120,7 +120,8 @@ that milestone reaches its exit criteria. The target design is in
   plugin and documents the behavior changes and gaps.
   Public plugin items are documented. The
   [API job](api-compatibility.md) builds the docs and checks both crates against
-  release tags. The first release establishes the automatic semver baseline.
+  release tags. The first tag without a pre-release suffix establishes the
+  automatic semver baseline.
 
 ## Later and research
 

@@ -6,9 +6,9 @@ part of the Rust API. `bevy_physx5_sys` exposes generated Rust bindings to the C
 bridge. The native bridge also reports `BPX_BRIDGE_ABI_VERSION`, which is
 incremented for incompatible changes to the bridge header.
 
-The first `bevy_physx5` release establishes the baseline for the rewritten
-plugin. Applications using the earlier crate can follow the
-[0.9 migration guide](migration-0.9.md).
+The first `bevy_physx5` tag without a pre-release suffix establishes the
+automatic baseline for the rewritten plugin. Applications using the earlier crate
+can follow the [0.9 migration guide](migration-0.9.md).
 
 ## Release lines
 

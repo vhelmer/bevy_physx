@@ -13,6 +13,15 @@ capsule character controllers and four-wheel Vehicle2 vehicles, with a gizmo deb
 For upgrades from `bevy_mod_physx` 0.9, see the
 [migration guide](https://github.com/vhelmer/bevy_physx/blob/master/docs/migration-0.9.md).
 
+Add the alpha to a Bevy 0.20 project:
+
+```sh
+cargo add bevy_physx5@0.10.0-alpha.1
+```
+
+The vendored SDK build requires CMake 3.21 or newer and a C++17 compiler
+(GCC or Clang on Linux, MSVC on Windows).
+
 The optional `gpu` feature builds the PhysX GPU module with the CUDA toolkit.
 Set `PhysicsPlugin { gpu_mode: GpuMode::Auto, ..default() }` to prefer CUDA with
 CPU fallback. `PhysicsStats::gpu_active` reports the selected backend.

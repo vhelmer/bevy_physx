@@ -6,14 +6,12 @@ PhysX objects through ECS handles.
 
 ## Dependencies and plugin setup
 
-Replace `bevy_mod_physx` with `bevy_physx5`. During development, point Cargo
-at a checkout containing the new workspace. This example assumes a sibling
-`bevy_physx` checkout.
+Replace `bevy_mod_physx` with the `bevy_physx5` alpha for Bevy 0.20.
 
 ```toml
 [dependencies]
 bevy = "0.20.1"
-bevy_physx5 = { path = "../bevy_physx/crates/bevy_physx5" }
+bevy_physx5 = "0.10.0-alpha.1"
 ```
 
 Build with Rust 1.97.1 or later, CMake 3.21 or later, and a C++17 compiler.

@@ -1,4 +1,6 @@
-## Unreleased - bevy_physx5 0.10.0 - bevy 0.20
+## Unreleased
+
+## 0.10.0-alpha.1 - Bevy 0.20 - 2026-11-29
 
 The crate is renamed to `bevy_physx5` and rewritten from scratch. The 0.9.0 code is kept
 in `legacy/` as a porting reference. See the [migration guide](docs/migration-0.9.md)
