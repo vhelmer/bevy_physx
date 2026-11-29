@@ -118,6 +118,9 @@ that milestone reaches its exit criteria. The target design is in
   data and install it in Bevy without runtime cooking.
   The [0.9 migration guide](migration-0.9.md) maps the legacy API to the current
   plugin and documents the behavior changes and gaps.
+  Public plugin items are documented. The
+  [API job](api-compatibility.md) builds the docs and checks both crates against
+  release tags. The first release establishes the automatic semver baseline.
 
 ## Later and research
 

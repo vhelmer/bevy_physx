@@ -77,6 +77,7 @@ and [roadmap](docs/roadmap.md).
    inspection from a recorded `.ovd` file
  - Offline cooking and serialization of convex, triangle and height-field
    colliders through `CookedColliderMesh`, with compatibility checks on load
+ - Documentation for public plugin items and CI semver checks against release tags
 
 ### Changed
 

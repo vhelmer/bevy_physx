@@ -51,10 +51,14 @@ impl PhysicsMaterial {
 #[derive(Reflect, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[reflect(Default, Debug, PartialEq, Hash)]
 pub enum CombineMode {
+    /// Uses the arithmetic mean of the two values.
     #[default]
     Average,
+    /// Uses the lower value.
     Min,
+    /// Uses the product of the two values.
     Multiply,
+    /// Uses the higher value.
     Max,
 }
 

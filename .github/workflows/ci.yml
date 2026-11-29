@@ -5,6 +5,11 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      semver_baseline:
+        description: Git tag or commit for the semver baseline
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -39,6 +44,48 @@ jobs:
         run: |
           cargo install bindgen-cli --version 0.73.2 --locked
           scripts/regen-bindings.sh --check
+
+  api:
+    name: Public API
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # Rustdoc needs Rust declarations only. Native code is built in the test jobs.
+      DOCS_RS: "1"
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Document public items with all features
+        run: cargo doc -p bevy_physx5 -p bevy_physx5_sys --all-features --no-deps
+      - name: Select semver baseline
+        id: baseline
+        env:
+          SEMVER_BASELINE: ${{ inputs.semver_baseline }}
+        run: python3 scripts/semver-baseline.py "$SEMVER_BASELINE" >> "$GITHUB_OUTPUT"
+      - name: Check API with default features
+        if: steps.baseline.outputs.revision != ''
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          baseline-rev: ${{ steps.baseline.outputs.revision }}
+          release-type: ${{ steps.baseline.outputs.release_type }}
+          package: bevy_physx5,bevy_physx5_sys
+          feature-group: default-features
+          rust-toolchain: manual
+          prefix-key: default
+      - name: Check API with all features
+        if: steps.baseline.outputs.revision != ''
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          baseline-rev: ${{ steps.baseline.outputs.revision }}
+          release-type: ${{ steps.baseline.outputs.release_type }}
+          package: bevy_physx5,bevy_physx5_sys
+          feature-group: all-features
+          rust-toolchain: manual
+          prefix-key: all
 
   test:
     name: Test (${{ matrix.os }})

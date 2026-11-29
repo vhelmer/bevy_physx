@@ -10,7 +10,9 @@ use bevy::prelude::*;
 pub struct LayerMask(pub u32);
 
 impl LayerMask {
+    /// A mask with no layers.
     pub const NONE: Self = Self(0);
+    /// A mask with every layer.
     pub const ALL: Self = Self(!0);
     /// The first layer, which colliders without [`CollisionLayers`] belong to.
     pub const DEFAULT: Self = Self(1);
@@ -103,7 +105,9 @@ pub trait PhysicsLayer {
 #[component(on_discard = crate::sync::mark_filter)]
 #[reflect(Component, Debug, PartialEq, Hash, Default)]
 pub struct CollisionLayers {
+    /// Layers this collider belongs to.
     pub memberships: LayerMask,
+    /// Layers this collider accepts for simulation.
     pub filters: LayerMask,
 }
 
@@ -123,6 +127,7 @@ impl CollisionLayers {
         filters: LayerMask::NONE,
     };
 
+    /// Sets the collider's layers and the layers it accepts for simulation.
     pub fn new(memberships: impl Into<LayerMask>, filters: impl Into<LayerMask>) -> Self {
         Self {
             memberships: memberships.into(),

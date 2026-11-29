@@ -44,6 +44,7 @@ pub struct ReportContacts;
 pub struct CollidingEntities(#[reflect(ignore)] pub(crate) EntityHashSet);
 
 impl CollidingEntities {
+    /// Whether this set contains the given collider entity.
     pub fn contains(&self, entity: Entity) -> bool {
         self.0.contains(&entity)
     }
@@ -53,12 +54,15 @@ impl CollidingEntities {
 #[derive(Message, EntityEvent, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
 #[reflect(Debug, PartialEq)]
 pub struct CollisionStarted {
+    /// First collider. This is the entity targeted by an observer event.
     #[event_target]
     pub collider1: Entity,
+    /// The collider that touched `collider1`.
     pub collider2: Entity,
     /// The body of `collider1`, which is `collider1` itself for a static collider
     /// without a [`RigidBody`](crate::RigidBody).
     pub body1: Entity,
+    /// The body of `collider2`, or the collider itself for an implicit static body.
     pub body2: Entity,
 }
 
@@ -66,10 +70,14 @@ pub struct CollisionStarted {
 #[derive(Message, EntityEvent, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
 #[reflect(Debug, PartialEq)]
 pub struct CollisionEnded {
+    /// First collider. This is the entity targeted by an observer event.
     #[event_target]
     pub collider1: Entity,
+    /// The collider that separated from `collider1`.
     pub collider2: Entity,
+    /// The body that owned `collider1` when the pair was tracked.
     pub body1: Entity,
+    /// The body that owned `collider2` when the pair was tracked.
     pub body2: Entity,
 }
 
@@ -77,10 +85,14 @@ pub struct CollisionEnded {
 #[derive(Message, EntityEvent, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
 #[reflect(Debug, PartialEq)]
 pub struct SensorEntered {
+    /// The sensor in a message, or the target collider in an observer event.
     #[event_target]
     pub collider1: Entity,
+    /// The other collider in the overlap.
     pub collider2: Entity,
+    /// The body of `collider1`, or the collider itself for an implicit static body.
     pub body1: Entity,
+    /// The body of `collider2`, or the collider itself for an implicit static body.
     pub body2: Entity,
 }
 
@@ -89,10 +101,14 @@ pub struct SensorEntered {
 #[derive(Message, EntityEvent, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
 #[reflect(Debug, PartialEq)]
 pub struct SensorExited {
+    /// The sensor in a message, or the target collider in an observer event.
     #[event_target]
     pub collider1: Entity,
+    /// The other collider in the ended overlap.
     pub collider2: Entity,
+    /// The body that owned `collider1` when the overlap was tracked.
     pub body1: Entity,
+    /// The body that owned `collider2` when the overlap was tracked.
     pub body2: Entity,
 }
 
@@ -101,11 +117,16 @@ pub struct SensorExited {
 #[derive(Message, EntityEvent, Reflect, Debug, Clone, PartialEq)]
 #[reflect(Debug, PartialEq)]
 pub struct ContactsReported {
+    /// First collider. Contact normals point towards this collider.
     #[event_target]
     pub collider1: Entity,
+    /// Second collider. Contact normals point away from this collider.
     pub collider2: Entity,
+    /// The body of `collider1`, or the collider itself for an implicit static body.
     pub body1: Entity,
+    /// The body of `collider2`, or the collider itself for an implicit static body.
     pub body2: Entity,
+    /// Contact locations, normals and normal impulses from this step.
     pub points: Vec<ContactPoint>,
 }
 

@@ -65,29 +65,39 @@ pub struct MaxAngularSpeed(pub f32);
 pub struct LockedAxes(u8);
 
 impl LockedAxes {
+    /// Prevents all translation.
     pub const TRANSLATION_LOCKED: Self = Self(0b000_111);
+    /// Prevents all rotation.
     pub const ROTATION_LOCKED: Self = Self(0b111_000);
+    /// Prevents all translation and rotation.
     pub const ALL_LOCKED: Self = Self(0b111_111);
 
+    /// Starts with every axis unlocked.
     pub const fn new() -> Self {
         Self(0)
     }
 
+    /// Also prevents translation along X.
     pub const fn lock_translation_x(self) -> Self {
         Self(self.0 | 1 << 0)
     }
+    /// Also prevents translation along Y.
     pub const fn lock_translation_y(self) -> Self {
         Self(self.0 | 1 << 1)
     }
+    /// Also prevents translation along Z.
     pub const fn lock_translation_z(self) -> Self {
         Self(self.0 | 1 << 2)
     }
+    /// Also prevents rotation around X.
     pub const fn lock_rotation_x(self) -> Self {
         Self(self.0 | 1 << 3)
     }
+    /// Also prevents rotation around Y.
     pub const fn lock_rotation_y(self) -> Self {
         Self(self.0 | 1 << 4)
     }
+    /// Also prevents rotation around Z.
     pub const fn lock_rotation_z(self) -> Self {
         Self(self.0 | 1 << 5)
     }
@@ -169,7 +179,9 @@ pub trait PhysicsEntityCommands {
     fn apply_impulse(&mut self, impulse: Vec3) -> &mut Self;
     /// Changes the angular momentum by `impulse` (world space).
     fn apply_angular_impulse(&mut self, impulse: Vec3) -> &mut Self;
+    /// Requests that a sleeping dynamic body resume simulation.
     fn wake_up(&mut self) -> &mut Self;
+    /// Requests that a dynamic body go to sleep and clears its velocities.
     fn put_to_sleep(&mut self) -> &mut Self;
 
     /// Requests a world-space displacement for a [`CharacterController`](crate::CharacterController).

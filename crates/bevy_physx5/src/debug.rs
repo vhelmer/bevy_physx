@@ -43,9 +43,13 @@ pub struct PhysicsGizmos {
     pub body_axes: bool,
     /// Principal axes of inertia at the center of mass.
     pub mass_axes: bool,
+    /// Linear velocity vectors.
     pub linear_velocity: bool,
+    /// Angular velocity vectors.
     pub angular_velocity: bool,
+    /// Locations of generated contacts.
     pub contact_points: bool,
+    /// Normals at generated contacts.
     pub contact_normals: bool,
     /// Length of axes, normals and velocity vectors (finite, `> 0`).
     pub scale: f32,
@@ -105,9 +109,13 @@ impl PhysicsGizmos {
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
 pub struct PhysicsDebugLine {
+    /// World-space position of the first endpoint.
     pub start: Vec3,
+    /// World-space position of the second endpoint.
     pub end: Vec3,
+    /// Color at [`Self::start`].
     pub start_color: Color,
+    /// Color at [`Self::end`].
     pub end_color: Color,
 }
 
@@ -122,6 +130,7 @@ pub struct PhysicsDebugLines {
 }
 
 impl PhysicsDebugLines {
+    /// The collected segments in draw order.
     pub fn lines(&self) -> &[PhysicsDebugLine] {
         &self.lines
     }

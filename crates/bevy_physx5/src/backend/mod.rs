@@ -327,15 +327,20 @@ fn c_buf_to_string(buf: &[std::ffi::c_char]) -> String {
 /// Constraint solver algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Solver {
+    /// Projected Gauss–Seidel, the default iterative solver.
     Pgs,
+    /// Temporal Gauss–Seidel, which can improve convergence for joints and large mass ratios.
     Tgs,
 }
 
 /// Broad-phase algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BroadPhase {
+    /// Parallel automatic box pruning.
     Pabp,
+    /// Automatic box pruning with regions managed by PhysX.
     Abp,
+    /// Sweep and prune.
     Sap,
 }
 

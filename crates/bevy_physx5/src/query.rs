@@ -208,6 +208,7 @@ impl Default for QueryFilter {
 }
 
 impl QueryFilter {
+    /// Only hits colliders whose memberships intersect this mask.
     pub fn with_mask(mut self, mask: impl Into<LayerMask>) -> Self {
         self.mask = mask.into();
         self
@@ -255,8 +256,11 @@ impl QueryFilter {
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
 pub struct RayCast {
+    /// Ray origin in world space.
     pub origin: Vec3,
+    /// Unit direction in world space.
     pub direction: Dir3,
+    /// Maximum distance from the origin in world units.
     pub max_distance: f32,
 }
 
@@ -264,6 +268,7 @@ pub struct RayCast {
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
 pub struct RayHit {
+    /// The collider entity struck by the ray.
     pub collider: Entity,
     /// The body of the collider; the collider itself if it has no
     /// [`RigidBody`](crate::RigidBody).
@@ -292,7 +297,9 @@ impl From<backend::QueryHit> for RayHit {
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
 pub struct ShapeHit {
+    /// The collider entity struck by the sweep.
     pub collider: Entity,
+    /// The body of the hit collider, or the collider itself for an implicit static body.
     pub body: Entity,
     /// How far the shape moved before touching.
     pub distance: f32,

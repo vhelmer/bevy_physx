@@ -176,7 +176,9 @@ impl From<CookedColliderMesh> for ColliderMesh {
 #[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
 #[reflect(Component, Debug, PartialEq)]
 pub enum ColliderConstructor {
+    /// Builds a convex hull from the render mesh's vertices.
     ConvexHull,
+    /// Builds a triangle collider from the render mesh's faces.
     Triangles,
 }
 

@@ -26,6 +26,7 @@
 //! and their [`Transform`] is updated after it. [`GlobalTransform`] follows in
 //! `PostUpdate`, as for any other entity.
 #![deny(unsafe_code)]
+#![deny(missing_docs)]
 
 use std::num::NonZero;
 use std::path::PathBuf;
@@ -169,6 +170,7 @@ pub struct PhysicsPlugin {
     /// Worker threads of the scene's PhysX CPU dispatcher. `0` runs the simulation on
     /// the thread that executes [`PhysicsSchedule`].
     pub worker_threads: u32,
+    /// Constraint solver used for contacts and joints.
     pub solver: Solver,
     /// CPU broad phase used for CPU scenes and GPU fallback.
     pub broad_phase: BroadPhase,

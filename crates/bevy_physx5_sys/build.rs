@@ -97,6 +97,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", bridge.display());
     println!("cargo:rerun-if-changed={}", vendored.display());
     for var in [
+        "DOCS_RS",
         "PHYSX5_CONFIG",
         "PHYSX5_PREBUILT_DIR",
         "PHYSX5_CMAKE_GENERATOR",

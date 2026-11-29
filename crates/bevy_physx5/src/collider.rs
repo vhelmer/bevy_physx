@@ -26,7 +26,9 @@ use crate::{ColliderMesh, RigidBody};
 #[reflect(Component, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Collider {
+    /// A sphere centered on the collider's origin.
     Sphere(Sphere),
+    /// A box aligned with the collider's local axes.
     Cuboid(Cuboid),
     /// A capsule along the local Y axis.
     Capsule(Capsule3d),
@@ -39,6 +41,7 @@ pub enum Collider {
 }
 
 impl Collider {
+    /// A sphere with the given radius.
     pub fn sphere(radius: f32) -> Self {
         Self::Sphere(Sphere::new(radius))
     }
@@ -58,6 +61,7 @@ impl Collider {
         Self::HalfSpace(InfinitePlane3d { normal })
     }
 
+    /// Uses the collision geometry of a [`ColliderMesh`] asset.
     pub fn mesh(mesh: Handle<ColliderMesh>) -> Self {
         Self::Mesh(mesh)
     }
@@ -131,6 +135,7 @@ impl ColliderOf {
 #[derive(Component, Reflect, Debug, Clone, PartialEq, Eq)]
 #[reflect(Component, Debug, PartialEq)]
 pub struct PhysicsError {
+    /// The reason physics could not use the entity's current configuration.
     pub message: String,
 }
 

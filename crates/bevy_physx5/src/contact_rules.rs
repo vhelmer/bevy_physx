@@ -82,6 +82,7 @@ pub struct ContactFriction {
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Default, Debug, PartialEq)]
 pub struct OneWayContact {
+    /// The outward direction of the solid side, in world space.
     pub normal: Dir3,
     /// Minimum dot product with the outward contact normal, in `[0, 1]`.
     pub min_alignment: f32,
