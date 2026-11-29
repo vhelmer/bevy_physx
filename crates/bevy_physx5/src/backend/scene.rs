@@ -12,8 +12,8 @@ use super::convert;
 use super::{BackendError, BroadPhase, Physics, Solver};
 use crate::joint::JointDescription;
 use crate::{
-    ArticulationJointState, ColliderMesh, CombineMode, GpuMode, GpuReadback, JointBroken,
-    PhysicsMaterial, RigidBody,
+    ArticulationJointState, ColliderMesh, CombineMode, ContactModification, GpuMode, GpuReadback,
+    JointBroken, PhysicsMaterial, RigidBody,
 };
 use bevy::asset::AssetId;
 use bevy_physx5_sys as sys;
@@ -232,6 +232,8 @@ pub struct ShapeFilter {
     pub events: bool,
     /// Report contact points of pairs with this shape in every step they touch.
     pub contact_points: bool,
+    pub exclusions: bool,
+    pub modify_contacts: bool,
 }
 
 impl Default for ShapeFilter {
@@ -241,12 +243,14 @@ impl Default for ShapeFilter {
             filters: !0,
             events: false,
             contact_points: false,
+            exclusions: false,
+            modify_contacts: false,
         }
     }
 }
 
 impl ShapeFilter {
-    fn raw(&self) -> sys::BpxFilter {
+    fn raw(&self, direct_gpu: bool) -> sys::BpxFilter {
         let mut flags = 0;
         if self.events {
             flags |= sys::BPX_FILTER_EVENTS;
@@ -254,12 +258,23 @@ impl ShapeFilter {
         if self.contact_points {
             flags |= sys::BPX_FILTER_CONTACT_POINTS;
         }
+        if self.exclusions {
+            flags |= sys::BPX_FILTER_EXCLUSIONS;
+        }
+        if self.modify_contacts && !direct_gpu {
+            flags |= sys::BPX_FILTER_MODIFY_CONTACTS;
+        }
         sys::BpxFilter {
             memberships: self.memberships,
             filters: self.filters,
             flags,
         }
     }
+}
+
+fn filter_id(collider: Entity) -> u32 {
+    // Bevy reserves u32::MAX as a raw entity index. Zero is reserved by the bridge.
+    collider.index_u32() + 1
 }
 
 /// A change in the contact between two shapes during the last step. The entities may
@@ -440,6 +455,8 @@ pub struct Scene {
     dirty_joints: EntityHashSet,
     joint_breaks_raw: Vec<u64>,
     shapes: EntityHashMap<Shape>,
+    pair_identities_dirty: bool,
+    pair_exclusions_active: bool,
     materials: HashMap<MaterialKey, Material>,
     /// One reference to each mesh; shapes hold their own.
     meshes: HashMap<MeshId, Mesh>,
@@ -523,6 +540,8 @@ impl Scene {
             dirty_joints: EntityHashSet::default(),
             joint_breaks_raw: Vec::new(),
             shapes: EntityHashMap::default(),
+            pair_identities_dirty: false,
+            pair_exclusions_active: false,
             materials: HashMap::new(),
             meshes: HashMap::new(),
             kinematic: EntityHashSet::default(),
@@ -791,6 +810,7 @@ impl Scene {
         self.kinematic.remove(&entity);
         for collider in &body.colliders {
             if let Some(shape) = self.shapes.remove(collider) {
+                self.pair_identities_dirty = true;
                 self.release_material_use(shape.material);
             }
         }
@@ -1382,6 +1402,77 @@ impl Scene {
         Ok(sys::BpxGeometry { kind, params, mesh })
     }
 
+    pub(crate) fn pair_rule_identities_changed(&self) -> bool {
+        self.pair_exclusions_active && self.pair_identities_dirty
+    }
+
+    pub(crate) fn set_pair_rules<'a>(
+        &mut self,
+        rules: impl Iterator<Item = (Entity, &'a [Entity], ContactModification)>,
+    ) -> Result<(), BackendError> {
+        let count = |len| u32::try_from(len).map_err(|_| BackendError::InvalidArgument);
+        let mut raw_rules = Vec::new();
+        let mut exclusions = Vec::new();
+        for (collider, excluded, contact) in rules {
+            if excluded.is_empty() && contact.is_empty() {
+                continue;
+            }
+            let mut rule = sys::BpxColliderRule {
+                collider: collider.to_bits(),
+                exclusion_start: count(exclusions.len())?,
+                exclusion_count: count(excluded.len())?,
+                ..Default::default()
+            };
+            exclusions.extend(excluded.iter().map(|entity| entity.to_bits()));
+            if let Some(friction) = contact.friction {
+                rule.flags |= sys::BPX_CONTACT_RULE_FRICTION;
+                rule.static_friction = friction.static_friction;
+                rule.dynamic_friction = friction.dynamic_friction;
+            }
+            if let Some(restitution) = contact.restitution {
+                rule.flags |= sys::BPX_CONTACT_RULE_RESTITUTION;
+                rule.restitution = restitution;
+            }
+            if let Some(one_way) = contact.one_way {
+                rule.flags |= sys::BPX_CONTACT_RULE_ONE_WAY;
+                rule.normal = convert::vec3(one_way.normal.as_vec3());
+                rule.min_alignment = one_way.min_alignment;
+            }
+            raw_rules.push(rule);
+        }
+        let rules_count = count(raw_rules.len())?;
+        let exclusions_count = count(exclusions.len())?;
+        let mut identities = Vec::new();
+        if exclusions_count != 0 {
+            identities.extend(
+                self.shapes
+                    .iter()
+                    .map(|(&collider, shape)| sys::BpxShapeIdentity {
+                        collider: collider.to_bits(),
+                        body: shape.body.to_bits(),
+                        filter_id: filter_id(collider),
+                    }),
+            );
+        }
+        let identity_count = count(identities.len())?;
+        // SAFETY: All slices remain valid for the call; the bridge copies them.
+        // Exclusive scene access ensures simulation is not running.
+        BackendError::check(unsafe {
+            sys::bpx_scene_set_pair_rules(
+                self.raw.as_ptr(),
+                raw_rules.as_ptr(),
+                rules_count,
+                exclusions.as_ptr(),
+                exclusions_count,
+                identities.as_ptr(),
+                identity_count,
+            )
+        })?;
+        self.pair_identities_dirty = false;
+        self.pair_exclusions_active = exclusions_count != 0;
+        Ok(())
+    }
+
     /// Changes the filtering of an attached shape; pairs are filtered again in the
     /// next step.
     pub fn set_filter(
@@ -1394,7 +1485,9 @@ impl Scene {
             .get(&collider)
             .ok_or(BackendError::InvalidArgument)?;
         // SAFETY: `shape.raw` is live and `&mut self` guarantees exclusive access.
-        BackendError::check(unsafe { sys::bpx_shape_set_filter(shape.raw.as_ptr(), filter.raw()) })
+        BackendError::check(unsafe {
+            sys::bpx_shape_set_filter(shape.raw.as_ptr(), filter.raw(self.uses_direct_gpu()))
+        })
     }
 
     pub fn shape_body(&self, collider: Entity) -> Option<Entity> {
@@ -1433,8 +1526,9 @@ impl Scene {
             local_pose: convert::pose(desc.local_pose),
             material: material.as_ptr(),
             flags: flags | sys::BPX_SHAPE_FLAG_VISUALIZATION,
-            filter: desc.filter.raw(),
+            filter: desc.filter.raw(self.uses_direct_gpu()),
             user_data: collider.to_bits(),
+            filter_id: filter_id(collider),
         };
         let mut raw = ptr::null_mut();
         // SAFETY: `actor` and `material` are live objects of this exclusively borrowed
@@ -1459,6 +1553,7 @@ impl Scene {
                 volumeless,
             },
         );
+        self.pair_identities_dirty = true;
         self.bodies
             .get_mut(&body)
             .expect("checked above")
@@ -1471,6 +1566,7 @@ impl Scene {
     /// to. Mass is not recomputed.
     pub fn detach_shape(&mut self, collider: Entity) -> Option<Entity> {
         let shape = self.shapes.remove(&collider)?;
+        self.pair_identities_dirty = true;
         let body = self
             .bodies
             .get_mut(&shape.body)

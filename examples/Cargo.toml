@@ -75,3 +75,7 @@ path = "character_controller.rs"
 [[example]]
 name = "vehicle"
 path = "vehicle.rs"
+
+[[example]]
+name = "contact_rules"
+path = "contact_rules.rs"

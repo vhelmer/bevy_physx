@@ -142,6 +142,30 @@ fn apps_release_their_physx_objects() {
             assert_eq!(stats(&app).rigid_actors, 0);
         }
     }
+    {
+        let mut app = weightless_app();
+        let target = app.world_mut().spawn(Collider::sphere(0.25)).id();
+        let platform = app
+            .world_mut()
+            .spawn((
+                Collider::cuboid(1.0, 0.2, 1.0),
+                CollisionExclusions(vec![target]),
+                ContactModification {
+                    one_way: Some(OneWayContact::default()),
+                    ..default()
+                },
+            ))
+            .id();
+        step(&mut app, 1);
+        assert_eq!(object_counts(physics).shapes, baseline.shapes + 2);
+        app.world_mut().despawn(target);
+        step(&mut app, 1);
+        assert_eq!(object_counts(physics).shapes, baseline.shapes + 1);
+        app.world_mut().despawn(platform);
+        step(&mut app, 1);
+        assert_eq!(object_counts(physics).shapes, baseline.shapes);
+        assert_eq!(object_counts(physics).materials, baseline.materials);
+    }
 
     let after = object_counts(physics);
     assert_eq!(after.scenes, baseline.scenes);

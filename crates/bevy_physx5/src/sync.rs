@@ -20,6 +20,7 @@ use bevy::prelude::*;
 
 use crate::backend::{ActiveBody, BodyProperties, ForceMode, MassOverride, ShapeFilter};
 use crate::collider::{ColliderOf, GeometryError, PhysicsError, Sensor, shape_desc};
+use crate::contact_rules::{CollisionExclusions, ContactModification};
 use crate::dynamics::SpeculativeCcd;
 use crate::dynamics::{BodyCommand, BodyCommands};
 use crate::events::{CollisionEvents, ReportContacts};
@@ -180,6 +181,8 @@ pub(crate) struct ChangeFilters<'w, 's> {
                 Changed<CollisionLayers>,
                 Changed<CollisionEvents>,
                 Changed<ReportContacts>,
+                Changed<CollisionExclusions>,
+                Changed<ContactModification>,
             )>,
         ),
     >,
@@ -215,6 +218,8 @@ pub(crate) struct EcsState<'w, 's> {
             Has<Sensor>,
             Has<CollisionEvents>,
             Has<ReportContacts>,
+            Option<&'static CollisionExclusions>,
+            Option<&'static ContactModification>,
         ),
     >,
     collider_entities: Query<'w, 's, Entity, With<Collider>>,
@@ -253,7 +258,7 @@ impl EcsState<'_, '_> {
 
     /// Whether `collider` is a sensor, and its filtering.
     fn filter(&self, collider: Entity) -> (bool, ShapeFilter) {
-        let (layers, sensor, events, contact_points) =
+        let (layers, sensor, events, contact_points, exclusions, modification) =
             self.filters.get(collider).unwrap_or_default();
         let layers = layers.copied().unwrap_or_default();
         let filter = ShapeFilter {
@@ -261,6 +266,8 @@ impl EcsState<'_, '_> {
             filters: layers.filters.0,
             events,
             contact_points,
+            exclusions: exclusions.is_some_and(|rule| !rule.0.is_empty()),
+            modify_contacts: modification.is_some_and(|rule| !rule.is_empty()),
         };
         (sensor, filter)
     }

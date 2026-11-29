@@ -144,6 +144,7 @@ fn bridge_end_to_end() {
         flags: BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY,
         filter: ALL,
         user_data: 7,
+        filter_id: 0,
     };
     // SAFETY: valid scene, descriptors and out-pointers; `ball` is live after create.
     unsafe {
@@ -498,6 +499,7 @@ fn check_events(scene: *mut BpxScene, material: *mut BpxMaterial) {
         flags,
         filter,
         user_data,
+        filter_id: 0,
     };
     let solid = BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY;
     let reporting = BpxFilter {
@@ -624,6 +626,7 @@ fn check_queries(scene: *mut BpxScene, material: *mut BpxMaterial) {
         flags: BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY,
         filter: BpxFilter { memberships, ..ALL },
         user_data: 0,
+        filter_id: 0,
     };
     let mut ground_shape = shape([10.0, 0.5, 10.0], 1);
     ground_shape.user_data = 501;
@@ -868,6 +871,7 @@ fn check_meshes(
         flags: BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY,
         filter: ALL,
         user_data: 0,
+        filter_id: 0,
     };
     let ground = spawn(
         scene,

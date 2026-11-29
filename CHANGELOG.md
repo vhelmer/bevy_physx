@@ -69,6 +69,9 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
    commands, collision layers, movement results and a keyboard-controlled example
  - Vehicle2 `Vehicle` with four-wheel raycast suspension, direct drive, steering,
    braking, and local wheel poses for rendering
+ - `CollisionExclusions` for collider and body pairs, including sensor overlaps
+ - `ContactModification` for friction, restitution and one-way contacts, with a
+   `contact_rules` example
 
 ### Changed
 

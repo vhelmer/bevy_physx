@@ -61,7 +61,7 @@ the document in the same change.
 - **Bridge, not full bindings.** `bridge/` is a curated C ABI written in C++. It
   exposes PhysX in units that suit the ECS: creation descriptors, batched state
   setters and getters, and drained event buffers. All C++ virtual interfaces live in
-  the bridge as C++ classes: `PxSimulationEventCallback`, the filter shader,
+  the bridge as C++ classes: `PxSimulationEventCallback`, the contact modifiers,
   `PxQueryFilterCallback`, the error callback, the allocator and `PxCpuDispatcher`.
   Rust never implements a C++ vtable.
 - **Bindgen runs only on the bridge headers, ahead of time.** They are small, plain
@@ -222,7 +222,8 @@ before writing our own.
 
 ## Events and filtering
 
-See ADR 0006.
+See [ADR 0006](adr/0006-contact-events-and-removed-shapes.md) and
+[ADR 0013](adr/0013-native-contact-rules.md).
 
 - The bridge's `PxSimulationEventCallback` copies contact and trigger pairs into POD
   buffers during `fetchResults`. These hold the entity bits of both colliders and
@@ -239,9 +240,15 @@ See ADR 0006.
   participating collider that still exists, which sees itself as `collider1`.
 - The bridge also buffers the entity bits of broken joints. Each break yields a
   `JointBroken` message and an entity event targeting the joint entity.
-- Per-pair user hooks (`PxSimulationFilterCallback`, contact modification) are opt-in.
-  They are `Send + Sync` Rust callbacks with no `World` access, and they are
-  documented as running on PhysX worker threads.
+- After collider reconciliation, `Prepare` publishes changed `CollisionExclusions`
+  and `ContactModification` as scene-owned native data. The shader checks explicit
+  collider and owning-body exclusions in either direction after the layer check.
+  The same filter serves solid pairs and sensor pairs. Entity generations are
+  checked in the snapshot.
+- PhysX contact modifiers run only for opted-in pairs. They apply one-way
+  rules and material overrides to discrete contacts and swept CCD impacts. Events
+  can still report touching when the solver ignores a contact. Contact modification
+  uses CPU or standard CUDA scenes. Pair exclusions also work with Direct GPU.
 
 ## Scene queries
 

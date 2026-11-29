@@ -109,6 +109,131 @@ private:
 
 uint64_t userData(const void* p) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)); }
 
+// Replaced between simulations and read by PhysX workers during simulation.
+class PairRules final : public PxContactModifyCallback,
+                        public PxCCDContactModifyCallback {
+    struct Rule {
+        BpxColliderRule contact;
+        std::vector<uint64_t> exclusions;
+    };
+    std::unordered_map<uint64_t, Rule> rules;
+    std::unordered_map<uint32_t, BpxShapeIdentity> identities;
+
+    const Rule* lookup(const PxShape* shape) const {
+        if (shape == nullptr) return nullptr;
+        const auto it = rules.find(userData(shape->userData));
+        return it == rules.end() ? nullptr : &it->second;
+    }
+
+    bool excludes(uint32_t source, uint32_t target) const {
+        const auto from = identities.find(source);
+        const auto to = identities.find(target);
+        if (from == identities.end() || to == identities.end()) return false;
+        const auto rule = rules.find(from->second.collider);
+        if (rule == rules.end()) return false;
+        const auto& excluded = rule->second.exclusions;
+        return std::binary_search(excluded.begin(), excluded.end(), to->second.collider) ||
+               std::binary_search(excluded.begin(), excluded.end(), to->second.body);
+    }
+
+    static bool allowsContact(const BpxColliderRule* rule, const PxContactModifyPair& pair,
+                              PxU32 point, PxU32 owner, bool swept) {
+        if (rule == nullptr || !(rule->flags & BPX_CONTACT_RULE_ONE_WAY)) return true;
+        const PxVec3 normal = toPx(rule->normal);
+        // Swept normals have the opposite sign from the discrete contact normals.
+        const PxVec3 outward = pair.contacts.getNormal(point) * ((owner == 0) != swept ? -1.0f : 1.0f);
+        // In a sweep the reported pose can already be past the impact surface.
+        return outward.dot(normal) >= rule->min_alignment &&
+               (swept || (pair.transform[1 - owner].p - pair.transform[owner].p).dot(normal) >= 0.0f);
+    }
+
+    static void modify(PxContactModifyPair& pair, const BpxColliderRule* first,
+                       const BpxColliderRule* second, bool swept) {
+        // Average each property symmetrically if both sides override it.
+        const uint32_t both = first && second ? first->flags & second->flags : 0;
+        const uint32_t firstFlags = first ? first->flags : 0;
+        const uint32_t flags = firstFlags | (second ? second->flags : 0);
+        const auto value = [&](uint32_t flag, float BpxColliderRule::*field) {
+            if (both & flag) return 0.5f * (first->*field) + 0.5f * (second->*field);
+            return ((firstFlags & flag) ? first : second)->*field;
+        };
+        for (PxU32 i = 0; i < pair.contacts.size(); ++i) {
+            if (!allowsContact(first, pair, i, 0, swept) || !allowsContact(second, pair, i, 1, swept)) {
+                pair.contacts.ignore(i);
+                continue;
+            }
+            if (flags & BPX_CONTACT_RULE_FRICTION) {
+                pair.contacts.setStaticFriction(i, value(BPX_CONTACT_RULE_FRICTION, &BpxColliderRule::static_friction));
+                pair.contacts.setDynamicFriction(i, value(BPX_CONTACT_RULE_FRICTION, &BpxColliderRule::dynamic_friction));
+            }
+            if (flags & BPX_CONTACT_RULE_RESTITUTION) {
+                pair.contacts.setRestitution(i, value(BPX_CONTACT_RULE_RESTITUTION, &BpxColliderRule::restitution));
+            }
+        }
+    }
+
+    void modifyPairs(PxContactModifyPair* pairs, PxU32 count, bool swept) const {
+        for (PxU32 i = 0; i < count; ++i) {
+            PxContactModifyPair& pair = pairs[i];
+            const Rule* first = lookup(pair.shape[0]);
+            const Rule* second = lookup(pair.shape[1]);
+            modify(pair, first ? &first->contact : nullptr, second ? &second->contact : nullptr, swept);
+        }
+    }
+
+public:
+    BpxStatus replace(const BpxColliderRule* entries, uint32_t count,
+                      const uint64_t* exclusions, uint32_t exclusionCount,
+                      const BpxShapeIdentity* shapes, uint32_t shapeCount) {
+        if ((count && !entries) || (exclusionCount && !exclusions) || (shapeCount && !shapes)) {
+            return BPX_ERR_INVALID_ARGUMENT;
+        }
+        decltype(rules) replacement;
+        replacement.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const BpxColliderRule& entry = entries[i];
+            constexpr uint32_t knownFlags = BPX_CONTACT_RULE_FRICTION | BPX_CONTACT_RULE_RESTITUTION |
+                                            BPX_CONTACT_RULE_ONE_WAY;
+            if (entry.exclusion_start > exclusionCount ||
+                entry.exclusion_count > exclusionCount - entry.exclusion_start ||
+                (entry.flags & ~knownFlags)) return BPX_ERR_INVALID_ARGUMENT;
+            if ((entry.flags & BPX_CONTACT_RULE_FRICTION) &&
+                !(isFinite(entry.static_friction) && entry.static_friction >= 0 &&
+                  isFinite(entry.dynamic_friction) && entry.dynamic_friction >= 0)) return BPX_ERR_INVALID_ARGUMENT;
+            if ((entry.flags & BPX_CONTACT_RULE_RESTITUTION) &&
+                !(entry.restitution >= 0 && entry.restitution <= 1)) return BPX_ERR_INVALID_ARGUMENT;
+            if ((entry.flags & BPX_CONTACT_RULE_ONE_WAY) &&
+                !(isFinite(entry.normal) && toPx(entry.normal).isNormalized() &&
+                  entry.min_alignment >= 0 && entry.min_alignment <= 1)) return BPX_ERR_INVALID_ARGUMENT;
+            Rule rule{entry, {}};
+            if (entry.exclusion_count != 0) {
+                const auto* start = exclusions + entry.exclusion_start;
+                rule.exclusions.assign(start, start + entry.exclusion_count);
+                std::sort(rule.exclusions.begin(), rule.exclusions.end());
+            }
+            if (!replacement.emplace(entry.collider, std::move(rule)).second) return BPX_ERR_INVALID_ARGUMENT;
+        }
+        decltype(identities) newIdentities;
+        newIdentities.reserve(shapeCount);
+        for (uint32_t i = 0; i < shapeCount; ++i) {
+            const auto& shape = shapes[i];
+            if (shape.filter_id == 0 || !newIdentities.emplace(shape.filter_id, shape).second) {
+                return BPX_ERR_INVALID_ARGUMENT;
+            }
+        }
+        rules.swap(replacement);
+        identities.swap(newIdentities);
+        return BPX_OK;
+    }
+
+    bool suppresses(const PxFilterData& a, const PxFilterData& b) const {
+        return ((a.word2 & BPX_FILTER_EXCLUSIONS) && excludes(a.word3, b.word3)) ||
+               ((b.word2 & BPX_FILTER_EXCLUSIONS) && excludes(b.word3, a.word3));
+    }
+    void onContactModify(PxContactModifyPair* const pairs, PxU32 count) override { modifyPairs(pairs, count, false); }
+    void onCCDContactModify(PxContactModifyPair* const pairs, PxU32 count) override { modifyPairs(pairs, count, true); }
+};
+
 class SimulationEvents final : public PxSimulationEventCallback {
 public:
     std::vector<BpxSleepEvent> sleep;
@@ -231,8 +356,14 @@ bool layersInteract(const PxFilterData& a, const PxFilterData& b) {
 // again. Swept CCD is permitted everywhere; it only runs for bodies that enable it.
 PxFilterFlags filterShader(PxFilterObjectAttributes attributes0, PxFilterData data0,
                            PxFilterObjectAttributes attributes1, PxFilterData data1, PxPairFlags& pairFlags,
-                           const void*, PxU32) {
+                           const void* data, PxU32 dataSize) {
     if (!layersInteract(data0, data1)) return PxFilterFlag::eSUPPRESS;
+    const PxU32 flags = data0.word2 | data1.word2;
+    if ((flags & BPX_FILTER_EXCLUSIONS) && dataSize == sizeof(const PairRules*)) {
+        const PairRules* rules;
+        std::memcpy(&rules, data, sizeof(rules));
+        if (rules->suppresses(data0, data1)) return PxFilterFlag::eSUPPRESS;
+    }
 
     const bool trigger0 = PxFilterObjectIsTrigger(attributes0);
     const bool trigger1 = PxFilterObjectIsTrigger(attributes1);
@@ -242,10 +373,10 @@ PxFilterFlags filterShader(PxFilterObjectAttributes attributes0, PxFilterData da
         return PxFilterFlag::eDEFAULT;
     }
 
-    const PxU32 flags = data0.word2 | data1.word2;
     if (isDynamic(attributes0) || isDynamic(attributes1)) {
         pairFlags = PxPairFlag::eCONTACT_DEFAULT | PxPairFlag::eDETECT_CCD_CONTACT;
-    } else if (flags != 0) {
+        if (flags & BPX_FILTER_MODIFY_CONTACTS) pairFlags |= PxPairFlag::eMODIFY_CONTACTS;
+    } else if (flags & (BPX_FILTER_EVENTS | BPX_FILTER_CONTACT_POINTS)) {
         // Kinematic and static bodies never respond, but may report touching.
         pairFlags = PxPairFlag::eDETECT_DISCRETE_CONTACT;
     } else {
@@ -292,7 +423,16 @@ struct BpxScene {
     void* scratch = nullptr;
     uint32_t scratchSize = 0;
     SimulationEvents events;
+    PairRules pairRules;
 };
+
+extern "C" BpxStatus bpx_scene_set_pair_rules(BpxScene* scene, const BpxColliderRule* rules,
+                                             uint32_t rule_count, const uint64_t* exclusions,
+                                             uint32_t exclusion_count, const BpxShapeIdentity* identities,
+                                             uint32_t identity_count) {
+    if (scene == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    return scene->pairRules.replace(rules, rule_count, exclusions, exclusion_count, identities, identity_count);
+}
 
 // BpxActor, BpxShape and BpxMaterial are never defined: they are the PhysX objects
 // themselves, reinterpreted at the boundary.
@@ -302,7 +442,7 @@ const PxRigidActor* px(const BpxActor* a) { return reinterpret_cast<const PxRigi
 PxMaterial* px(BpxMaterial* m) { return reinterpret_cast<PxMaterial*>(m); }
 const PxMaterial* px(const BpxMaterial* m) { return reinterpret_cast<const PxMaterial*>(m); }
 PxShape* px(BpxShape* s) { return reinterpret_cast<PxShape*>(s); }
-PxFilterData toFilterData(const BpxFilter& f) { return PxFilterData(f.memberships, f.filters, f.flags, 0); }
+PxFilterData toFilterData(const BpxFilter& f, uint32_t id) { return PxFilterData(f.memberships, f.filters, f.flags, id); }
 
 bool isValid(const BpxTransform& t) { return toPx(t).isSane(); }
 
@@ -580,6 +720,12 @@ extern "C" BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* d
     }
     sceneDesc.cpuDispatcher = state->dispatcher;
     sceneDesc.simulationEventCallback = &state->events;
+    // PhysX copies the constant block. The pointed-to rules live as long as the scene.
+    const PairRules* pairRules = &state->pairRules;
+    sceneDesc.filterShaderData = &pairRules;
+    sceneDesc.filterShaderDataSize = sizeof(pairRules);
+    sceneDesc.contactModifyCallback = &state->pairRules;
+    sceneDesc.ccdContactModifyCallback = &state->pairRules;
 
     if (!sceneDesc.isValid()) {
         state->dispatcher->release();
@@ -1871,7 +2017,7 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
 
     shape->setLocalPose(localPose);
     shape->userData = reinterpret_cast<void*>(static_cast<uintptr_t>(desc->user_data));
-    shape->setSimulationFilterData(toFilterData(desc->filter));
+    shape->setSimulationFilterData(toFilterData(desc->filter, desc->filter_id));
     shape->setQueryFilterData(PxFilterData(desc->filter.memberships, 0, 0, 0));
 
     *out_shape = reinterpret_cast<BpxShape*>(shape);
@@ -1903,7 +2049,7 @@ extern "C" BpxStatus bpx_shape_set_filter(BpxShape* shape, BpxFilter filter) {
             if (BpxScene* scene = actorScene(*actor)) scene->controllerFiltersChanged = true;
         }
     }
-    native.setSimulationFilterData(toFilterData(filter));
+    native.setSimulationFilterData(toFilterData(filter, previous.word3));
     native.setQueryFilterData(PxFilterData(filter.memberships, 0, 0, 0));
     return BPX_OK;
 }

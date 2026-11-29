@@ -8,7 +8,8 @@ Avian and Rapier that uses PhysX fully, including GPU-accelerated simulation.
 > **Early development.** The PhysX 5.13 SDK is vendored and built from source. The
 > plugin simulates rigid bodies with primitive and compound colliders, materials,
 > mass, damping, forces, CCD and sleep on Bevy 0.20's fixed timestep, with a gizmo
-> debug render, plus collision layers, sensors, collision events, spatial queries and
+> debug render, plus collision layers, sensors, collision events, spatial queries,
+> contact modification and explicit pair exclusions, as well as
 > mesh colliders, rigid-body joints, reduced-coordinate articulations, capsule
 > character controllers and four-wheel vehicles. Releases stay in the 0.x series
 > while real-world use informs the API. See the [roadmap](docs/roadmap.md).

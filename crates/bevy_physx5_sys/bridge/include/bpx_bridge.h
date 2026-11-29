@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 13u
+#define BPX_BRIDGE_ABI_VERSION 14u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -733,6 +733,36 @@ typedef struct BpxGeometry {
 #define BPX_FILTER_EVENTS (1u << 0)
 /* Also report contact points and impulses, in every step the shapes touch. */
 #define BPX_FILTER_CONTACT_POINTS (1u << 1)
+#define BPX_FILTER_EXCLUSIONS (1u << 2)
+#define BPX_FILTER_MODIFY_CONTACTS (1u << 3)
+
+#define BPX_CONTACT_RULE_FRICTION (1u << 0)
+#define BPX_CONTACT_RULE_RESTITUTION (1u << 1)
+#define BPX_CONTACT_RULE_ONE_WAY (1u << 2)
+
+typedef struct BpxColliderRule {
+    uint64_t collider;
+    uint32_t exclusion_start;
+    uint32_t exclusion_count;
+    uint32_t flags; /* BPX_CONTACT_RULE_* */
+    float static_friction;
+    float dynamic_friction;
+    float restitution;
+    BpxVec3 normal;
+    float min_alignment;
+} BpxColliderRule;
+
+typedef struct BpxShapeIdentity {
+    uint64_t collider;
+    uint64_t body;
+    uint32_t filter_id;
+} BpxShapeIdentity;
+
+/* Copies all arrays before returning. Call between simulation steps. */
+BpxStatus bpx_scene_set_pair_rules(BpxScene* scene, const BpxColliderRule* rules,
+                                   uint32_t rule_count, const uint64_t* exclusions,
+                                   uint32_t exclusion_count, const BpxShapeIdentity* identities,
+                                   uint32_t identity_count);
 
 /*
  * Collision filtering. Two shapes interact only if each one's `memberships` intersect
@@ -751,6 +781,7 @@ typedef struct BpxShapeDesc {
     uint32_t flags; /* BPX_SHAPE_FLAG_* */
     BpxFilter filter;
     uint64_t user_data;
+    uint32_t filter_id; /* Per-scene identity for pair filtering. Zero opts out. */
 } BpxShapeDesc;
 
 /* Creates a shape owned exclusively by `actor`. The returned pointer stays valid until

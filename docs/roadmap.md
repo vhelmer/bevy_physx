@@ -99,7 +99,7 @@ that milestone reaches its exit criteria. The target design is in
 - Character controller (PxController), and the Vehicle2 SDK.
 - Overlapped simulation (async step) and a dispatcher on Bevy's task pool, if the
   measurements justify them.
-- Contact modification and custom pair filtering hooks.
+- Contact modification and explicit collider/body pair exclusions.
 - OmniPVD support, serialization of cooked meshes, a migration guide from
   `bevy_mod_physx` 0.9, and an API review.
 - **Exit:** a 0.x release with documented public items, gameplay examples, and
@@ -109,6 +109,9 @@ that milestone reaches its exit criteria. The target design is in
   `character_controller` example demonstrates input, gravity and jumping.
   The `vehicle` example exercises four-wheel Vehicle2 direct drive, steering,
   braking and raycast suspension on CPU and standard CUDA scenes.
+  The `contact_rules` example compares one-way and solid platforms and pair
+  exclusions. Tests cover runtime rule changes, sensors, material overrides and
+  swept CCD on CPU and standard CUDA, plus pair exclusions with Direct GPU.
 
 ## Later and research
 
