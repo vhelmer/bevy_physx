@@ -99,6 +99,7 @@ fn bridge_end_to_end() {
         broad_phase: BPX_BROAD_PHASE_PABP,
         flags: 0,
         scratch_blocks: 4,
+        gpu_mode: BPX_GPU_OFF,
     };
     let mut scene = ptr::null_mut();
     // SAFETY: valid physics handle, descriptor and out-pointer.
@@ -128,6 +129,7 @@ fn bridge_end_to_end() {
             ..IDENTITY
         },
         user_data: 42,
+        ..Default::default()
     };
     let mut ball = ptr::null_mut();
     let mut shape = ptr::null_mut();
@@ -444,6 +446,7 @@ fn spawn(
         body_type,
         pose,
         user_data,
+        ..Default::default()
     };
     let (mut actor, mut raw_shape) = (ptr::null_mut(), ptr::null_mut());
     // SAFETY: valid scene, descriptors and out-pointers.
@@ -787,13 +790,15 @@ fn check_meshes(
         })
         .collect();
     // SAFETY: `physics` is live; `corners` has 8 points; `out` is valid.
-    let convex_bytes = cook(|out| unsafe { bpx_cook_convex(physics, corners.as_ptr(), 8, out) });
+    let convex_bytes =
+        cook(|out| unsafe { bpx_cook_convex(physics, corners.as_ptr(), 8, false, out) });
     // SAFETY: as above, with too few points.
     let status = unsafe {
         bpx_cook_convex(
             physics,
             corners.as_ptr(),
             3,
+            false,
             &mut BpxBytes {
                 data: ptr::null_mut(),
                 len: 0,
@@ -812,7 +817,7 @@ fn check_meshes(
     let indices = [0u32, 2, 1, 0, 3, 2];
     // SAFETY: `physics` is live; 4 vertices, 2 triangles.
     let floor_bytes = cook(|out| unsafe {
-        bpx_cook_triangle_mesh(physics, floor.as_ptr(), 4, indices.as_ptr(), 2, out)
+        bpx_cook_triangle_mesh(physics, floor.as_ptr(), 4, indices.as_ptr(), 2, false, out)
     });
 
     let (mut convex, mut triangles, mut field) =

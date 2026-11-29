@@ -23,6 +23,14 @@ Environment variables (see `build.rs`):
 | `PHYSX5_CONFIG` | `debug`, `checked`, `profile` or `release`. Defaults to `checked` in Cargo's debug profile and to `release` otherwise. |
 | `PHYSX5_PREBUILT_DIR` | Link a prebuilt SDK (`include/` with `PxConfig.h`, plus static libraries) instead of building one. It must match the vendored version and config. |
 | `PHYSX5_CMAKE_GENERATOR` | Override the CMake generator. |
+| `CUDAToolkit_ROOT`, `CUDACXX` | Locate the CUDA toolkit and compiler for the optional `gpu` feature. |
+| `CUDAARCHS` | Override the SDK's GPU targets with a semicolon-separated list of CMake CUDA architectures. |
+
+With the `gpu` feature, the build also produces `libPhysXGpu_64.so` on Linux or
+`PhysXGpu_64.dll` on Windows. A prebuilt SDK for that feature must contain the
+matching module as well as the static CPU libraries. The host executable loads the
+module when it requests a GPU scene. See the deployment details in
+[ADR 0009](../../docs/adr/0009-loadable-physx-gpu.md).
 
 ## License
 

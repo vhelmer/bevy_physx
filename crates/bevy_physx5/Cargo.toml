@@ -16,6 +16,8 @@ categories.workspace = true
 default = []
 ## Draws PhysX's debug visualization with gizmos (`PhysicsDebugPlugin`).
 debug-render = ["bevy/bevy_gizmos"]
+## Builds the PhysX GPU module from source using the CUDA Toolkit.
+gpu = ["bevy_physx5_sys/gpu"]
 
 [dependencies]
 bevy_physx5_sys.workspace = true

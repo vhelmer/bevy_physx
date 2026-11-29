@@ -4,6 +4,7 @@
 //! Run with `cargo bench -p bevy_physx5 --bench sync`. The synchronization should grow
 //! with the number of *active* bodies; the total body count only adds change
 //! detection, which is a tick comparison per entity.
+//! Add `--features gpu -- --gpu` to compare CPU, GPU and Direct GPU with 10k–100k active bodies.
 
 use std::time::Duration;
 
@@ -22,14 +23,16 @@ struct Sample {
     schedule: Duration,
 }
 
-fn app() -> App {
+fn app(mode: GpuMode, readback: GpuReadback, worker_threads: u32) -> App {
     let mut app = App::new();
     app.add_plugins((
         TaskPoolPlugin::default(),
         TimePlugin,
         TransformPlugin,
         PhysicsPlugin {
-            worker_threads: 0,
+            worker_threads,
+            gpu_mode: mode,
+            gpu_readback: readback,
             ..default()
         },
     ))
@@ -45,8 +48,14 @@ fn app() -> App {
 
 /// `bodies` boxes on a grid, out of contact. `moving` of them spin forever; the rest
 /// fall asleep during the warm-up.
-fn run(bodies: usize, moving: usize) -> Sample {
-    let mut app = app();
+fn run(
+    bodies: usize,
+    moving: usize,
+    mode: GpuMode,
+    readback: GpuReadback,
+    worker_threads: u32,
+) -> Sample {
+    let mut app = app(mode, readback, worker_threads);
     let side = (bodies as f32).cbrt().ceil() as usize;
     let world = app.world_mut();
     for i in 0..bodies {
@@ -73,6 +82,12 @@ fn run(bodies: usize, moving: usize) -> Sample {
         schedule += stats.schedule_time;
         active = active.max(stats.active_bodies);
     }
+    let stats = app.world().resource::<PhysicsStats>();
+    assert_eq!(stats.gpu_active, mode == GpuMode::Required);
+    assert_eq!(stats.direct_gpu_active, readback == GpuReadback::Direct);
+    assert_eq!(stats.rigid_actors as usize, bodies);
+    assert_eq!(active as usize, moving);
+    assert_eq!(stats.physx_reports, 0, "PhysX reported a benchmark error");
     Sample {
         bodies,
         active,
@@ -82,6 +97,22 @@ fn run(bodies: usize, moving: usize) -> Sample {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--gpu") {
+        let worker_threads = PhysicsPlugin::default().worker_threads;
+        println!("CPU, GPU and Direct GPU, {worker_threads} PhysX dispatcher workers each");
+        print_header();
+        for bodies in [10_000, 30_000, 100_000] {
+            for (backend, mode, readback) in [
+                ("CPU", GpuMode::Off, GpuReadback::Standard),
+                ("GPU", GpuMode::Required, GpuReadback::Standard),
+                ("Direct", GpuMode::Required, GpuReadback::Direct),
+            ] {
+                print_sample(backend, run(bodies, bodies, mode, readback, worker_threads));
+            }
+        }
+        return;
+    }
+
     let cases = [
         (1_000, 100),
         (10_000, 100),
@@ -89,20 +120,30 @@ fn main() {
         (10_000, 1_000),
         (10_000, 10_000),
     ];
-    println!(
-        "{:>8} {:>8} {:>12} {:>12} {:>12}",
-        "bodies", "active", "step (ms)", "sync (ms)", "total (ms)"
-    );
+    print_header();
     for (bodies, moving) in cases {
-        let s = run(bodies, moving);
-        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        println!(
-            "{:>8} {:>8} {:>12.3} {:>12.3} {:>12.3}",
-            s.bodies,
-            s.active,
-            ms(s.step),
-            ms(s.schedule.saturating_sub(s.step)),
-            ms(s.schedule)
+        print_sample(
+            "CPU",
+            run(bodies, moving, GpuMode::Off, GpuReadback::Standard, 0),
         );
     }
+}
+
+fn print_header() {
+    println!(
+        "{:>7} {:>8} {:>8} {:>12} {:>12} {:>12}",
+        "backend", "bodies", "active", "step (ms)", "sync (ms)", "total (ms)"
+    );
+}
+
+fn print_sample(backend: &str, sample: Sample) {
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    println!(
+        "{backend:>7} {:>8} {:>8} {:>12.3} {:>12.3} {:>12.3}",
+        sample.bodies,
+        sample.active,
+        ms(sample.step),
+        ms(sample.schedule.saturating_sub(sample.step)),
+        ms(sample.schedule)
+    );
 }

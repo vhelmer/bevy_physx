@@ -14,6 +14,9 @@ use crate::{Collider, LayerMask, PhysicsBackend};
 /// since then is found only after the next step. [`Sensor`](crate::Sensor)s are never
 /// hit. Queries only read, so systems using them run in parallel.
 ///
+/// With [Direct GPU readback](crate::GpuReadback::Direct), only static colliders
+/// participate in spatial queries.
+///
 /// Invalid arguments, such as a non-finite origin or a negative distance, find
 /// nothing.
 ///

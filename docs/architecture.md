@@ -56,8 +56,8 @@ the document in the same change.
   copied by `scripts/vendor-physx.sh` and recorded in `physx/VENDORED.toml`. `build.rs`
   copies it into `OUT_DIR` and builds it with PhysX's own CMake project
   (`PX_GENERATE_STATIC_LIBRARIES`, and the GPU projects when the `gpu` feature is on),
-  without packman. `PHYSX5_CONFIG` selects the PhysX configuration, and
-  `PHYSX5_PREBUILT_DIR` links a prebuilt SDK instead. See ADR 0004.
+  without packman. `PHYSX5_CONFIG` selects the PhysX configuration and its output
+  directory. `PHYSX5_PREBUILT_DIR` links a prebuilt SDK instead. See ADR 0004.
 - **Bridge, not full bindings.** `bridge/` is a curated C ABI written in C++. It
   exposes PhysX in units that suit the ECS: creation descriptors, batched state
   setters and getters, and drained event buffers. All C++ virtual interfaces live in
@@ -248,13 +248,19 @@ holds `Res<PhysicsBackend>`, and systems using it run in parallel with each othe
 
 ## GPU acceleration
 
-- The cargo feature **`gpu`** builds PhysX GPU code from source (CUDA toolkit
-  required) as a static library.
-- A runtime setting `GpuMode::{Off, Auto, Required}` controls GPU use. `Auto`
-  creates a `PxCudaContextManager`, enables GPU dynamics and the GPU broad phase, and
-  falls back to CPU with a warning.
-- For large scenes, **Direct GPU API** paths replace per-actor getters in
-  `ReadBackend` with bulk device-to-host copies.
+- The Cargo feature **`gpu`** builds PhysX's loadable GPU module from source with
+  CUDA. Loading it on demand lets a GPU-enabled application start on a host without
+  the NVIDIA driver ([ADR 0009](adr/0009-loadable-physx-gpu.md)).
+- `PhysicsPlugin::gpu_mode` selects `Off`, `Auto` or `Required` when the scene is
+  created. GPU scenes own their CUDA context and enable both GPU dynamics and the
+  GPU broad phase. `Auto` falls back to CPU with a warning. `Required` fails scene
+  initialization when the GPU cannot be selected. `PhysicsStats::gpu_active` reports
+  which backend PhysX selected. Enhanced determinism uses CPU simulation.
+- For large scenes, opting into `GpuReadback::Direct` makes `ReadBackend` gather
+  all dynamic and kinematic actor states from the device. The bridge reuses CUDA
+  and pinned host buffers for packed transfers. PhysX disables sleeping and swept
+  CCD, and the bridge limits spatial queries to static shapes. See
+  [ADR 0010](adr/0010-direct-gpu-readback.md) for the mode's supported operations.
 - Later research: GPU-only features (particles, deformables, SDF colliders) and
   CUDA–wgpu interop to render simulation buffers without a host round trip.
 

@@ -89,16 +89,50 @@ pub mod prelude {
         ColliderConstructor, ColliderDensity, ColliderMesh, ColliderMeshKind, ColliderOf,
         CollidingEntities, CollisionEnded, CollisionEvents, CollisionLayers, CollisionStarted,
         CombineMode, ConstantForce, ConstantTorque, ContactsReported, D6Axis, D6Drive, D6Joint,
-        D6Motion, DefaultMaterial, DistanceJoint, FixedJoint, Gravity, GravityScale, JointBroken,
-        JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass,
-        MaxAngularSpeed, MaxLinearSpeed, PhysicsDiagnosticsPlugin, PhysicsEntityCommands,
-        PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats,
-        PhysicsSystems, PrismaticJoint, QueryFilter, RayCast, RayHit, ReportContacts,
-        RevoluteDrive, RevoluteJoint, RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit,
-        SleepThreshold, Sleeping, Solver, SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone,
+        D6Motion, DefaultMaterial, DistanceJoint, FixedJoint, GpuMode, GpuReadback, Gravity,
+        GravityScale, JointBroken, JointLimit, JointSpring, LayerMask, LinearDamping,
+        LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed,
+        PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
+        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
+        PrismaticJoint, QueryFilter, RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint,
+        RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit, SleepThreshold, Sleeping, Solver,
+        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
+}
+
+/// Selects GPU rigid-body dynamics and broad phase at scene initialization.
+///
+/// GPU execution requires the `gpu` Cargo feature and a working CUDA device.
+/// Enhanced determinism requires a CPU scene.
+#[derive(Reflect, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[reflect(Default, Debug, PartialEq)]
+pub enum GpuMode {
+    /// Use CPU simulation.
+    #[default]
+    Off,
+    /// Try GPU simulation and warn before falling back to CPU.
+    Auto,
+    /// Require GPU simulation. Scene initialization fails when it is unavailable.
+    Required,
+}
+
+/// Selects the state readback used by a CUDA scene.
+#[derive(Reflect, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[reflect(Default, Debug, PartialEq)]
+pub enum GpuReadback {
+    /// Use PhysX's standard active-actor reporting, with sleeping.
+    #[default]
+    Standard,
+    /// Read rigid-body poses and velocities in bulk with the Direct GPU API.
+    ///
+    /// This applies only to GPU scenes. PhysX disables sleeping and swept CCD.
+    /// Spatial queries cover static colliders. Use [`Standard`](Self::Standard) for
+    /// collider events, contact reports, debug visualization, force and impulse
+    /// commands, gravity scales other than 0 and 1, body type changes, articulations,
+    /// or joints other than D6.
+    Direct,
 }
 
 /// Adds PhysX simulation to an [`App`].
@@ -110,7 +144,8 @@ pub mod prelude {
 ///
 /// Panics while building the app if PhysX cannot be initialized, for example because
 /// another app in the same process initialized it with different
-/// [`length_scale`](Self::length_scale) or [`speed_scale`](Self::speed_scale).
+/// [`length_scale`](Self::length_scale) or [`speed_scale`](Self::speed_scale), or
+/// because [`GpuMode::Required`] could not select GPU simulation.
 #[derive(Debug, Clone)]
 pub struct PhysicsPlugin {
     /// Schedule that runs [`PhysicsSchedule`].
@@ -125,7 +160,12 @@ pub struct PhysicsPlugin {
     /// the thread that executes [`PhysicsSchedule`].
     pub worker_threads: u32,
     pub solver: Solver,
+    /// CPU broad phase used for CPU scenes and GPU fallback.
     pub broad_phase: BroadPhase,
+    /// Selects whether to use CUDA for dynamics and broad phase.
+    pub gpu_mode: GpuMode,
+    /// Selects how GPU scenes read rigid-body state into Bevy.
+    pub gpu_readback: GpuReadback,
     /// Make results reproducible across runs of the same binary, at some cost.
     pub enhanced_determinism: bool,
     /// Simulation scratch memory, in 16 KiB blocks. Avoids allocations during steps.
@@ -143,6 +183,8 @@ impl Default for PhysicsPlugin {
             worker_threads: (cores / 2).clamp(1, 8),
             solver: Solver::Pgs,
             broad_phase: BroadPhase::Pabp,
+            gpu_mode: GpuMode::Off,
+            gpu_readback: GpuReadback::Standard,
             enhanced_determinism: false,
             scratch_blocks: 16,
         }
@@ -178,6 +220,8 @@ impl Plugin for PhysicsPlugin {
                 worker_threads: self.worker_threads,
                 solver: self.solver,
                 broad_phase: self.broad_phase,
+                gpu_mode: self.gpu_mode,
+                gpu_readback: self.gpu_readback,
                 enhanced_determinism: self.enhanced_determinism,
                 scratch_blocks: self.scratch_blocks,
             },
@@ -190,7 +234,15 @@ impl Plugin for PhysicsPlugin {
             }
         };
 
+        let gpu_active = scene.uses_gpu();
+        let direct_gpu_active = scene.uses_direct_gpu();
+        if self.gpu_mode == GpuMode::Auto && !gpu_active {
+            warn!("bevy_physx5: GPU simulation is unavailable, using the CPU");
+        }
+
         app.register_type::<Gravity>()
+            .register_type::<GpuMode>()
+            .register_type::<GpuReadback>()
             .register_type::<Articulation>()
             .register_type::<ArticulationLink>()
             .register_type::<ArticulationChildren>()
@@ -260,6 +312,11 @@ impl Plugin for PhysicsPlugin {
             .add_observer(sync::on_parent_inserted)
             .add_observer(sync::on_parent_discarded)
             .add_observer(articulation::on_link_discarded);
+        {
+            let mut stats = app.world_mut().resource_mut::<PhysicsStats>();
+            stats.gpu_active = gpu_active;
+            stats.direct_gpu_active = direct_gpu_active;
+        }
 
         schedule::configure(app, self.schedule);
 
@@ -334,13 +391,17 @@ impl Default for Gravity {
 #[derive(Resource, Reflect, Debug, Clone, Copy, Default, PartialEq)]
 #[reflect(Resource, Default, Debug, PartialEq)]
 pub struct PhysicsStats {
+    /// PhysX selected GPU dynamics and the GPU broad phase for this scene.
+    pub gpu_active: bool,
+    /// PhysX selected the Direct GPU API for this scene.
+    pub direct_gpu_active: bool,
     /// Completed simulation steps.
     pub steps: u64,
     /// Total simulated time in seconds.
     pub simulated_seconds: f64,
     /// Static and dynamic rigid actors in the scene after the last step.
     pub rigid_actors: u32,
-    /// Bodies that moved during the last step.
+    /// Bodies read back after the last step. Direct GPU mode also includes nonmoving bodies.
     pub active_bodies: u32,
     /// Error and warning reports received from PhysX.
     pub physx_reports: u64,

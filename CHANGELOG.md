@@ -13,6 +13,8 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
  - `PhysicsPlugin`: creates a PhysX scene and steps it in `FixedPostUpdate`, with the
    `PhysicsSchedule` and the ordered `PhysicsSystems` sets
  - `Gravity` and `PhysicsStats` resources
+ - optional `GpuReadback::Direct` for bulk CUDA rigid-body pose and velocity
+   readback, with the selected mode reported by `PhysicsStats::direct_gpu_active`
  - PhysX error and warning reports forwarded to `log` under the `physx` target
  - headless integration tests, a leak test, and CI with sanitizers
  - `RigidBody` (dynamic, kinematic, static) with `LinearVelocity` and
@@ -61,6 +63,8 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
  - reduced-coordinate `Articulation` trees with incremental link changes, fixed,
    revolute, prismatic and spherical joints, per-axis drives and joint-state read-back
  - `articulation` and `test_articulation_drives` examples
+ - optional `gpu` feature for CUDA dynamics and broad phase, with `GpuMode` scene
+   selection, CPU fallback and `PhysicsStats::gpu_active`
 
 ### Changed
 
@@ -72,6 +76,9 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
 
 ### Fixed
 
+ - Windows GPU module paths use the separators expected by the PhysX DLL loader
+ - source builds link libraries and load a GPU module from the selected
+   `PHYSX5_CONFIG` when other configurations also exist
  - damping and speed limits now apply to articulation links
  - the articulation chain example uses damping to prevent numerical instability
 

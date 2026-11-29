@@ -139,7 +139,7 @@ pub enum ColliderConstructor {
 }
 
 /// Validates the data and cooks it. Runs on a task pool thread.
-fn cook(physics: &Physics, data: &MeshData) -> Result<CookedMesh, String> {
+fn cook(physics: &Physics, data: &MeshData, gpu: bool) -> Result<CookedMesh, String> {
     let finite = |points: &[Vec3]| points.iter().all(|p| p.is_finite());
     match data {
         MeshData::ConvexHull { points } => {
@@ -150,7 +150,7 @@ fn cook(physics: &Physics, data: &MeshData) -> Result<CookedMesh, String> {
                 ));
             }
             physics
-                .cook_convex(points)
+                .cook_convex(points, gpu)
                 .map(CookedMesh::Convex)
                 .map_err(|e| format!("cannot cook the convex hull (are the points coplanar?): {e}"))
         }
@@ -174,7 +174,7 @@ fn cook(physics: &Physics, data: &MeshData) -> Result<CookedMesh, String> {
                 ));
             }
             physics
-                .cook_triangles(vertices, triangles)
+                .cook_triangles(vertices, triangles, gpu)
                 .map(CookedMesh::Triangles)
                 .map_err(|e| format!("cannot cook the triangle mesh: {e}"))
         }
@@ -255,6 +255,7 @@ pub(crate) fn cook_meshes(
 ) {
     let cooking = &mut *cooking;
     let physics = Arc::clone(backend.scene.physics());
+    let gpu = backend.scene.uses_gpu();
     for event in events.read() {
         match *event {
             AssetEvent::Added { id } | AssetEvent::Modified { id } => {
@@ -265,7 +266,7 @@ pub(crate) fn cook_meshes(
                 // Replacing a running task drops it, which cancels it.
                 cooking.tasks.insert(
                     id,
-                    AsyncComputeTaskPool::get().spawn(async move { cook(&physics, &data) }),
+                    AsyncComputeTaskPool::get().spawn(async move { cook(&physics, &data, gpu) }),
                 );
             }
             AssetEvent::Removed { id } => {

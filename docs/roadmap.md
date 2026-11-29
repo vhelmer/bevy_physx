@@ -77,12 +77,21 @@ is in [architecture.md](architecture.md).
 
 ## Phase 4: GPU acceleration
 
-- The `gpu` feature builds PhysX GPU code from source with CUDA. `GpuMode` controls
-  use at runtime, with fallback to CPU.
-- GPU dynamics and the GPU broad phase. Direct GPU API bulk read-back for large scenes.
+- The `gpu` feature builds the loadable PhysX GPU module from source with CUDA.
+  `GpuMode` controls use at runtime, with fallback to CPU
+  ([ADR 0009](adr/0009-loadable-physx-gpu.md)).
+- GPU dynamics and the GPU broad phase. Opt-in Direct GPU API bulk readback for
+  large rigid-body scenes ([ADR 0010](adr/0010-direct-gpu-readback.md)).
 - A benchmark suite comparing CPU and GPU at 10k–100k bodies.
 - **Exit:** the GPU path passes the same integration tests as the CPU path on a CUDA
   machine. The benchmarks are published.
+- **Status (2026-11-29): in progress.** The optional build and GPU scene selection
+  work on Linux. The ECS integration suite passed with GPU simulation required
+  on an RTX 5060 Ti. Dedicated Direct GPU tests cover bulk readback, actor changes
+  and teardown. [CPU and CUDA measurements](gpu-benchmark.md) cover 10,000 to
+  100,000 active bodies. `scripts/test-gpu.sh` runs the fallback, standard CUDA
+  and Direct GPU checks from Windows Git Bash or Linux. A native Windows
+  build and runtime test with a CUDA device are pending.
 
 ## Phase 5: Gameplay features and 1.0 hardening
 

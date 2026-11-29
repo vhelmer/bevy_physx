@@ -204,6 +204,7 @@ pub(crate) struct ChangeFilters<'w, 's> {
 #[derive(SystemParam)]
 pub(crate) struct EcsState<'w, 's> {
     bodies: Query<'w, 's, &'static RigidBody>,
+    velocities: Query<'w, 's, (&'static LinearVelocity, &'static AngularVelocity)>,
     articulation_bodies: Query<'w, 's, (), Or<(With<Articulation>, With<ArticulationLink>)>>,
     colliders: Query<'w, 's, (&'static Collider, Option<&'static ColliderDensity>)>,
     filters: Query<
@@ -428,7 +429,12 @@ pub(crate) fn apply_pending_changes(
                 if current != kind {
                     match scene.set_body_kind(entity, kind) {
                         Ok(detached) => pending.colliders.extend(detached),
-                        Err(e) => outcomes.error(entity, format!("cannot change body type: {e}")),
+                        Err(e) => {
+                            outcomes.error(entity, format!("cannot change body type: {e}"));
+                            if e == crate::backend::BackendError::DirectGpuUnsupported {
+                                continue;
+                            }
+                        }
                     }
                     mass_dirty.insert(entity);
                     properties_dirty.insert(entity);
@@ -451,7 +457,18 @@ pub(crate) fn apply_pending_changes(
                 // Either no body yet, or an implicit static one that a real body replaces.
                 pending.colliders.extend(scene.release_body(entity));
                 let world = world_transform(entity, &ecs.tree).unwrap_or_default();
-                match scene.create_body(entity, kind, pose(&world), false) {
+                let mut initial_velocities = (Vec3::ZERO, Vec3::ZERO);
+                if scene.uses_direct_gpu()
+                    && kind == RigidBody::Dynamic
+                    && let Ok((linear, angular)) = ecs.velocities.get(entity)
+                {
+                    if linear.0.is_finite() && angular.0.is_finite() {
+                        initial_velocities = (linear.0, angular.0);
+                    } else {
+                        warn!("{entity}: ignoring non-finite initial velocities");
+                    }
+                }
+                match scene.create_body(entity, kind, pose(&world), false, initial_velocities) {
                     Ok(()) => {
                         outcomes.ok(entity);
                         mass_dirty.insert(entity);
@@ -534,7 +551,13 @@ pub(crate) fn apply_pending_changes(
                 // No body anywhere above: the collider is its own static body.
                 if scene.body_kind(collider).is_none() {
                     let pose = pose(&collider_world);
-                    if let Err(e) = scene.create_body(collider, RigidBody::Static, pose, true) {
+                    if let Err(e) = scene.create_body(
+                        collider,
+                        RigidBody::Static,
+                        pose,
+                        true,
+                        (Vec3::ZERO, Vec3::ZERO),
+                    ) {
                         outcomes.error(collider, format!("cannot create a static body: {e}"));
                         continue;
                     }
@@ -562,6 +585,15 @@ pub(crate) fn apply_pending_changes(
         )
         .and_then(|(mut desc, warning)| {
             (desc.sensor, desc.filter) = ecs.filter(collider);
+            if scene.uses_direct_gpu()
+                && (desc.sensor || desc.filter.events || desc.filter.contact_points)
+            {
+                warn_once!(
+                    "bevy_physx5: use standard GPU readback for collider events and contact reports"
+                );
+                desc.filter.events = false;
+                desc.filter.contact_points = false;
+            }
             if let Some(warning) = warning {
                 warn!("{collider}: {warning}");
             }
@@ -735,7 +767,8 @@ pub(crate) fn apply_body_properties(
             ccd,
             speculative_ccd,
             // Scaled gravity is applied as an acceleration in `write_forces`.
-            gravity: gravity.is_none(),
+            // Direct GPU still supports switching the scene's gravity off per body.
+            gravity: gravity.is_none_or(|g| scene.uses_direct_gpu() && g.0 != 0.0),
         };
         match scene.set_properties(body, &p) {
             // PhysX does not wake sleeping bodies when, for example, gravity is
@@ -836,6 +869,14 @@ pub(crate) fn write_forces(
     for (entity, scale) in &scaled {
         if scale.0 != 0.0 && is_dynamic(scene, entity) && scene.articulation_owner(entity).is_none()
         {
+            if scene.uses_direct_gpu() {
+                if scale.0 != 1.0 {
+                    warn_once!(
+                        "bevy_physx5: only gravity scales 0 and 1 are supported with Direct GPU readback"
+                    );
+                }
+                continue;
+            }
             // Like gravity itself, this does not wake a sleeping body.
             let acceleration = gravity.0 * scale.0;
             if let Err(e) = scene.add_force(
@@ -861,7 +902,13 @@ pub(crate) fn write_forces(
         if (force != Vec3::ZERO || torque != Vec3::ZERO)
             && let Err(e) = scene.add_force(entity, force, torque, ForceMode::Force, wake)
         {
-            warn!("{entity}: ignoring constant force {force} / torque {torque}: {e}");
+            if scene.uses_direct_gpu() {
+                warn_once!(
+                    "bevy_physx5: constant forces and torques are unsupported with Direct GPU readback"
+                );
+            } else {
+                warn!("{entity}: ignoring constant force {force} / torque {torque}: {e}");
+            }
         }
     }
 
@@ -877,7 +924,7 @@ pub(crate) fn write_forces(
             BodyCommand::PutToSleep => scene.put_to_sleep(entity),
         };
         if let Err(e) = result {
-            warn!("{entity}: {command:?} needs a dynamic body: {e}");
+            warn!("{entity}: cannot apply {command:?}: {e}");
         }
     }
 
@@ -970,7 +1017,13 @@ pub(crate) fn read_active_bodies(
     active.clear();
     {
         let tree = queries.p0();
-        let bodies = backend.scene.active_bodies();
+        let bodies = match backend.scene.active_bodies() {
+            Ok(bodies) => bodies,
+            Err(error) => {
+                warn!("bevy_physx5: cannot read rigid-body state: {error}");
+                &[]
+            }
+        };
         let mut poses_indexed = false;
         active.extend(bodies.iter().map(|body| {
             // Bodies with a parent store their pose relative to it.

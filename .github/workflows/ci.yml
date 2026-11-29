@@ -61,7 +61,8 @@ jobs:
         shell: bash
       - run: scripts/ci-test.sh --workspace --exclude bevy_physx5_examples --release
         shell: bash
-      - run: cargo doc -p bevy_physx5 -p bevy_physx5_sys --no-deps --all-features
+      # These runners do not install a CUDA toolkit.
+      - run: cargo doc -p bevy_physx5 -p bevy_physx5_sys --no-deps --features debug-render
 
   msrv:
     name: MSRV

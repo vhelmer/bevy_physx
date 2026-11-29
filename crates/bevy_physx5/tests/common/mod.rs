@@ -27,6 +27,16 @@ pub fn test_app_with(plugin: PhysicsPlugin) -> App {
 
 /// A test app with `extra` plugins added after physics.
 pub fn test_app_with_plugins<M>(plugin: PhysicsPlugin, extra: impl Plugins<M>) -> App {
+    #[cfg(feature = "gpu")]
+    let plugin =
+        if plugin.gpu_mode == GpuMode::Off && std::env::var_os("BEVY_PHYSX_TEST_GPU").is_some() {
+            PhysicsPlugin {
+                gpu_mode: GpuMode::Required,
+                ..plugin
+            }
+        } else {
+            plugin
+        };
     let mut app = App::new();
     app.add_plugins((
         TaskPoolPlugin::default(),

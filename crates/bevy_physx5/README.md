@@ -9,6 +9,35 @@ queries, mesh colliders, six rigid-body joint types and reduced-coordinate artic
 with a gizmo debug render (feature `debug-render`). See the
 [roadmap](https://github.com/vhelmer/bevy_physx/blob/master/docs/roadmap.md).
 
+The optional `gpu` feature builds the PhysX GPU module with the CUDA toolkit.
+Set `PhysicsPlugin { gpu_mode: GpuMode::Auto, ..default() }` to prefer CUDA with
+CPU fallback. `PhysicsStats::gpu_active` reports the selected backend.
+
+For large scenes of awake rigid bodies, set `gpu_readback: GpuReadback::Direct`
+on that plugin. `PhysicsStats::direct_gpu_active` confirms that PhysX selected
+Direct GPU readback. The mode disables sleeping and swept CCD and exposes only
+static shapes to spatial queries. Use the default `GpuReadback::Standard` for
+collider events, contact reports, native debug drawing, forces and impulses,
+body type changes, articulations, and joints other than D6. Direct GPU supports
+gravity scales of 0 and 1.
+
+From a repository checkout, run the CUDA verification script with an installed
+toolkit. On Windows, use Git Bash and install the Visual Studio integration
+from the CUDA installer for the default CMake generator. Set `CUDAARCHS` if you
+want to build only for the compute capability of your test GPU.
+
+```sh
+scripts/test-gpu.sh
+cargo bench -p bevy_physx5 --features gpu --bench sync -- --gpu
+```
+
+The script tests CPU fallback and required-mode startup with an intentionally
+missing module, then runs the standard CUDA integration suite and Direct GPU
+tests. Use `scripts/test-gpu.sh --fallback-only` on a host with a toolkit and
+without a working CUDA device. Leave `PHYSX5_GPU_LIBRARY` unset to verify
+automatic module discovery, or set it to the absolute path of the matching
+module to verify an explicit deployment path.
+
 ```rust,no_run
 use bevy::prelude::*;
 use bevy_physx5::prelude::*;

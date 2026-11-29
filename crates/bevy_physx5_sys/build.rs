@@ -10,6 +10,8 @@
 //!   with the same `PHYSX5_CONFIG`.
 //! - `PHYSX5_CMAKE_GENERATOR`: override the CMake generator (default: Ninja if found,
 //!   except on Windows, where CMake picks Visual Studio).
+//! - `CUDAToolkit_ROOT` / `CUDACXX`: locate CUDA for GPU builds.
+//! - `CUDAARCHS`: comma-free CMake list of CUDA architectures separated by semicolons.
 
 use std::env;
 use std::fs;
@@ -102,6 +104,9 @@ fn main() {
         "PHYSX5_CONFIG",
         "PHYSX5_PREBUILT_DIR",
         "PHYSX5_CMAKE_GENERATOR",
+        "CUDAToolkit_ROOT",
+        "CUDACXX",
+        "CUDAARCHS",
         "CC",
         "CXX",
     ] {
@@ -126,8 +131,10 @@ fn main() {
     };
 
     let config = Config::from_env();
+    let gpu_enabled = cfg!(feature = "gpu");
 
-    let (include_dir, lib_root) = match env::var_os("PHYSX5_PREBUILT_DIR") {
+    let prebuilt = env::var_os("PHYSX5_PREBUILT_DIR");
+    let (include_dir, lib_root) = match &prebuilt {
         Some(dir) => {
             let dir = PathBuf::from(dir);
             (dir.join("include"), dir)
@@ -135,7 +142,7 @@ fn main() {
         None => {
             let sdk = out_dir.join("physx");
             sync_dir(&vendored, &sdk);
-            let lib_root = build_sdk(&sdk, &out_dir, platform, config);
+            let lib_root = build_sdk(&sdk, &bridge, &out_dir, platform, config, gpu_enabled);
             (sdk.join("include"), lib_root)
         }
     };
@@ -145,12 +152,35 @@ fn main() {
         include_dir.display()
     );
 
-    compile_bridge(&bridge, &include_dir, config, &target_os);
-    link_sdk(&lib_root, &target_os);
+    let mut libraries = Vec::new();
+    collect_files(&lib_root, &mut libraries);
+    if prebuilt.is_none() {
+        // Source builds put every configuration in its own directory. Visual Studio
+        // leaves the other configurations in place after PHYSX5_CONFIG changes.
+        libraries
+            .retain(|path| path.parent().and_then(Path::file_name) == Some(config.name().as_ref()));
+    }
+    let gpu_module = gpu_enabled.then(|| {
+        let name = if target_os == "windows" {
+            "PhysXGpu_64.dll"
+        } else {
+            "libPhysXGpu_64.so"
+        };
+        find_library(&libraries, &lib_root, name)
+    });
+    compile_bridge(&bridge, &include_dir, config, &target_os, gpu_module);
+    link_sdk(&libraries, &lib_root, &target_os);
 }
 
 /// Configures and builds the SDK. Returns the directory below which the libraries are.
-fn build_sdk(sdk: &Path, out_dir: &Path, platform: &str, config: Config) -> PathBuf {
+fn build_sdk(
+    sdk: &Path,
+    bridge: &Path,
+    out_dir: &Path,
+    platform: &str,
+    config: Config,
+    gpu_enabled: bool,
+) -> PathBuf {
     let build_dir = out_dir.join("physx-build");
     let lib_dir = out_dir.join("physx-lib");
     fs::create_dir_all(&build_dir).unwrap();
@@ -183,10 +213,41 @@ fn build_sdk(sdk: &Path, out_dir: &Path, platform: &str, config: Config) -> Path
         .arg(format!("-DPX_OUTPUT_LIB_DIR={}", cmake_path(&lib_dir)))
         .arg(format!("-DPX_OUTPUT_BIN_DIR={}", cmake_path(&lib_dir)))
         .arg("-DPX_GENERATE_STATIC_LIBRARIES=ON")
-        .arg("-DPX_GENERATE_GPU_PROJECTS=OFF")
+        .arg(if gpu_enabled {
+            "-DPX_GENERATE_GPU_PROJECTS=ON"
+        } else {
+            "-DPX_GENERATE_GPU_PROJECTS=OFF"
+        })
+        .arg("-DPX_GENERATE_GPU_STATIC_LIBRARIES=OFF")
         .arg("-DPX_BUILDSNIPPETS=OFF")
         .arg("-DPX_BUILDPVDRUNTIME=OFF")
         .arg(format!("-DCMAKE_BUILD_TYPE={}", config.name()));
+    if gpu_enabled {
+        if let Some(root) = env::var_os("CUDAToolkit_ROOT") {
+            configure.arg(format!(
+                "-DCUDAToolkit_ROOT={}",
+                cmake_path(Path::new(&root))
+            ));
+        }
+        let sdk_modules = sdk.join("source/compiler/cmake/modules");
+        if let Ok(architectures) = env::var("CUDAARCHS") {
+            configure
+                .arg(format!("-DCMAKE_CUDA_ARCHITECTURES={architectures}"))
+                .arg(format!(
+                    "-DPHYSX_CMAKE_MODULES_PATH={};{}",
+                    cmake_path(&bridge.join("cmake")),
+                    cmake_path(&sdk_modules),
+                ));
+        } else {
+            configure
+                .arg("-U")
+                .arg("CMAKE_CUDA_ARCHITECTURES")
+                .arg(format!(
+                    "-DPHYSX_CMAKE_MODULES_PATH={}",
+                    cmake_path(&sdk_modules)
+                ));
+        }
+    }
     if platform == "windows" {
         // Match Rust's default dynamic CRT (/MD).
         configure.arg("-DNV_USE_STATIC_WINCRT=OFF");
@@ -213,7 +274,13 @@ fn build_sdk(sdk: &Path, out_dir: &Path, platform: &str, config: Config) -> Path
     lib_dir
 }
 
-fn compile_bridge(bridge: &Path, include_dir: &Path, config: Config, target_os: &str) {
+fn compile_bridge(
+    bridge: &Path,
+    include_dir: &Path,
+    config: Config,
+    target_os: &str,
+    gpu_module: Option<&Path>,
+) {
     let mut build = cc::Build::new();
     build
         .cpp(true)
@@ -222,8 +289,13 @@ fn compile_bridge(bridge: &Path, include_dir: &Path, config: Config, target_os: 
         .include(bridge.join("include"))
         .include(include_dir)
         .define("PX_PHYSX_STATIC_LIB", None)
-        .define("DISABLE_CUDA_PHYSX", None)
         .warnings(true);
+    if let Some(module) = gpu_module {
+        let module = format!("\"{}\"", cmake_path(module).replace('"', "\\\""));
+        build.define("BPX_GPU_MODULE", module.as_str());
+    } else {
+        build.define("DISABLE_CUDA_PHYSX", None);
+    }
     for (name, value) in config.defines() {
         build.define(name, Some(*value));
     }
@@ -238,28 +310,29 @@ fn compile_bridge(bridge: &Path, include_dir: &Path, config: Config, target_os: 
     build.compile("bpx_bridge");
 }
 
-fn link_sdk(lib_root: &Path, target_os: &str) {
+fn link_sdk(libraries: &[PathBuf], lib_root: &Path, target_os: &str) {
     let (prefix, suffix) = if target_os == "windows" {
         ("", "_static_64.lib")
     } else {
         ("lib", "_static_64.a")
     };
 
-    let mut found = Vec::new();
-    collect_files(lib_root, &mut found);
-
     for lib in PHYSX_LIBS {
         let file_name = format!("{prefix}{lib}{suffix}");
-        let path = found
-            .iter()
-            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(file_name.as_str()))
-            .unwrap_or_else(|| panic!("{file_name} not found below {}", lib_root.display()));
+        let path = find_library(libraries, lib_root, &file_name);
         println!(
             "cargo:rustc-link-search=native={}",
             path.parent().unwrap().display()
         );
         println!("cargo:rustc-link-lib=static={lib}_static_64");
     }
+}
+
+fn find_library<'a>(libraries: &'a [PathBuf], lib_root: &Path, name: &str) -> &'a Path {
+    libraries
+        .iter()
+        .find(|path| path.file_name().is_some_and(|file| file == name))
+        .unwrap_or_else(|| panic!("{name} not found below {}", lib_root.display()))
 }
 
 /// Copies `src` into `dst`, skipping files whose size and modification time are

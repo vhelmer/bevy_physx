@@ -18,6 +18,13 @@
 
 #include "PxPhysicsAPI.h"
 
+#if PX_SUPPORT_GPU_PHYSX
+#include <filesystem>
+#include <string>
+
+#include "direct_gpu.h"
+#endif
+
 using namespace physx;
 
 static_assert(sizeof(void*) == 8, "bevy_physx5 supports 64-bit targets only");
@@ -270,6 +277,10 @@ struct BpxScene {
     BpxPhysics* owner = nullptr;
     PxScene* scene = nullptr;
     PxDefaultCpuDispatcher* dispatcher = nullptr;
+#if PX_SUPPORT_GPU_PHYSX
+    PxCudaContextManager* cuda = nullptr;
+    bpx::DirectGpu* directGpu = nullptr;
+#endif
     void* scratch = nullptr;
     uint32_t scratchSize = 0;
     SimulationEvents events;
@@ -286,6 +297,21 @@ PxShape* px(BpxShape* s) { return reinterpret_cast<PxShape*>(s); }
 PxFilterData toFilterData(const BpxFilter& f) { return PxFilterData(f.memberships, f.filters, f.flags, 0); }
 
 bool isValid(const BpxTransform& t) { return toPx(t).isSane(); }
+
+BpxScene* actorScene(const PxRigidActor& actor) {
+    if (const PxScene* scene = actor.getScene()) return static_cast<BpxScene*>(scene->userData);
+    return nullptr;
+}
+
+bool usesDirectGpu(const PxRigidActor& actor) { return bpx_scene_uses_direct_gpu(actorScene(actor)); }
+
+#if PX_SUPPORT_GPU_PHYSX
+bpx::DirectGpu* initializedDirectGpu(const PxRigidActor& actor) {
+    const BpxScene* scene = actorScene(actor);
+    if (scene != nullptr && scene->directGpu != nullptr && scene->directGpu->hasStepped()) return scene->directGpu;
+    return nullptr;
+}
+#endif
 
 bool combineMode(uint32_t value, PxCombineMode::Enum* out) {
     switch (value) {
@@ -429,9 +455,80 @@ extern "C" void bpx_material_release(BpxMaterial* material) {
 // Scenes
 // ---------------------------------------------------------------------------
 
+#if PX_SUPPORT_GPU_PHYSX
+namespace {
+class GpuModule final : public PxGpuLoadHook {
+public:
+    GpuModule() {
+        const char* path = std::getenv("PHYSX5_GPU_LIBRARY");
+        if (path != nullptr && *path != '\0') {
+            name = path;
+        } else {
+            std::error_code error;
+            if (std::filesystem::is_regular_file(std::filesystem::u8path(BPX_GPU_MODULE), error)) {
+                name = BPX_GPU_MODULE;
+            } else {
+#if PX_WINDOWS_FAMILY
+                name = "PhysXGpu_64.dll";
+#else
+                name = "libPhysXGpu_64.so";
+#endif
+            }
+        }
+#if PX_WINDOWS_FAMILY
+        // The SDK passes this to LoadLibraryA, which expects Windows separators.
+        std::replace(name.begin(), name.end(), '/', '\\');
+#endif
+    }
+
+    const char* getPhysXGpuDllName() const override { return name.c_str(); }
+
+private:
+    std::string name;
+};
+
+void tryGpuScene(BpxScene& state, PxSceneDesc desc, bool direct) {
+    // The SDK's GPU loader writes process-wide function pointers.
+    static std::mutex loader_mutex;
+    std::lock_guard<std::mutex> lock(loader_mutex);
+    static const GpuModule module;
+    PxSetPhysXGpuLoadHook(&module);
+
+    state.cuda = PxCreateCudaContextManager(*state.owner->foundation, PxCudaContextManagerDesc());
+    if (state.cuda == nullptr) return;
+    if (state.cuda->contextIsValid()) {
+        desc.cudaContextManager = state.cuda;
+        desc.flags |= PxSceneFlag::eENABLE_GPU_DYNAMICS;
+        if (direct) {
+            desc.flags |= PxSceneFlag::eENABLE_DIRECT_GPU_API | PxSceneFlag::eDISABLE_SLEEPING;
+            desc.flags.clear(PxSceneFlag::eENABLE_CCD);
+            desc.flags.clear(PxSceneFlag::eENABLE_ACTIVE_ACTORS);
+        }
+        desc.broadPhaseType = PxBroadPhaseType::eGPU;
+        if (desc.isValid()) {
+            state.scene = state.owner->physics->createScene(desc);
+            if (bpx_scene_uses_gpu(&state)) {
+                if (!direct) return;
+                if (state.scene->getFlags().isSet(PxSceneFlag::eENABLE_DIRECT_GPU_API)) {
+                    state.directGpu = new (std::nothrow) bpx::DirectGpu(*state.cuda);
+                    if (state.directGpu != nullptr) return;
+                }
+            }
+            if (state.scene != nullptr) {
+                state.scene->release();
+                state.scene = nullptr;
+            }
+        }
+    }
+    state.cuda->release();
+    state.cuda = nullptr;
+}
+}  // namespace
+#endif
+
 extern "C" BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* desc, BpxScene** out_scene) {
     if (physics == nullptr || desc == nullptr || out_scene == nullptr) return BPX_ERR_INVALID_ARGUMENT;
-    if (!isFinite(desc->gravity)) return BPX_ERR_INVALID_ARGUMENT;
+    if (!isFinite(desc->gravity) || desc->gpu_mode > BPX_GPU_REQUIRED) return BPX_ERR_INVALID_ARGUMENT;
 
     PxSceneDesc sceneDesc(physics->physics->getTolerancesScale());
     sceneDesc.gravity = toPx(desc->gravity);
@@ -474,7 +571,17 @@ extern "C" BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* d
         return BPX_ERR_INVALID_ARGUMENT;
     }
 
-    state->scene = physics->physics->createScene(sceneDesc);
+    // PhysX documents enhanced determinism for CPU simulation only.
+#if PX_SUPPORT_GPU_PHYSX
+    if (desc->gpu_mode != BPX_GPU_OFF && !(desc->flags & BPX_SCENE_FLAG_ENHANCED_DETERMINISM)) {
+        tryGpuScene(*state, sceneDesc, (desc->flags & BPX_SCENE_FLAG_DIRECT_GPU) != 0);
+    }
+#endif
+    if (state->scene == nullptr && desc->gpu_mode == BPX_GPU_REQUIRED) {
+        bpx_scene_release(state);
+        return BPX_ERR_GPU_UNAVAILABLE;
+    }
+    if (state->scene == nullptr) state->scene = physics->physics->createScene(sceneDesc);
     if (state->scene != nullptr) state->scene->userData = state;
     if (state->scene == nullptr) {
         state->dispatcher->release();
@@ -493,11 +600,30 @@ extern "C" BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* d
     return BPX_OK;
 }
 
+extern "C" bool bpx_scene_uses_gpu(const BpxScene* scene) {
+    return scene != nullptr && scene->scene != nullptr &&
+           scene->scene->getFlags().isSet(PxSceneFlag::eENABLE_GPU_DYNAMICS) &&
+           scene->scene->getBroadPhaseType() == PxBroadPhaseType::eGPU;
+}
+
+extern "C" bool bpx_scene_uses_direct_gpu(const BpxScene* scene) {
+#if PX_SUPPORT_GPU_PHYSX
+    return scene != nullptr && scene->directGpu != nullptr;
+#else
+    (void)scene;
+    return false;
+#endif
+}
+
 extern "C" void bpx_scene_release(BpxScene* scene) {
     if (scene == nullptr) return;
     // The dispatcher must outlive the scene.
     if (scene->scene != nullptr) scene->scene->release();
     if (scene->dispatcher != nullptr) scene->dispatcher->release();
+#if PX_SUPPORT_GPU_PHYSX
+    delete scene->directGpu;
+    if (scene->cuda != nullptr) scene->cuda->release();
+#endif
     if (scene->scratch != nullptr) scene->owner->allocator.deallocate(scene->scratch);
     delete scene;
 }
@@ -505,6 +631,12 @@ extern "C" void bpx_scene_release(BpxScene* scene) {
 extern "C" BpxStatus bpx_scene_step(BpxScene* scene, float dt) {
     if (scene == nullptr || !isPositive(dt)) return BPX_ERR_INVALID_ARGUMENT;
 
+#if PX_SUPPORT_GPU_PHYSX
+    if (scene->directGpu != nullptr) {
+        scene->directGpu->beginStep();
+        if (!scene->directGpu->apply(*scene->scene)) return BPX_ERR_GPU_TRANSFER;
+    }
+#endif
     scene->events.clear();
     if (!scene->scene->simulate(dt, nullptr, scene->scratch, scene->scratchSize)) return BPX_ERR_SIMULATION;
 
@@ -516,6 +648,9 @@ extern "C" BpxStatus bpx_scene_step(BpxScene* scene, float dt) {
     // and may run concurrently.
     scene->scene->flushQueryUpdates();
     if (!fetched || errorState != 0) return BPX_ERR_SIMULATION;
+#if PX_SUPPORT_GPU_PHYSX
+    if (scene->directGpu != nullptr) scene->directGpu->finishStep();
+#endif
     return BPX_OK;
 }
 
@@ -535,7 +670,7 @@ extern "C" BpxVec3 bpx_scene_get_gravity(const BpxScene* scene) {
 }
 
 extern "C" uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out, uint32_t capacity) {
-    if (scene == nullptr) return 0;
+    if (scene == nullptr || bpx_scene_uses_direct_gpu(scene)) return 0;
 
     PxU32 count = 0;
     PxActor** actors = scene->scene->getActiveActors(count);
@@ -554,10 +689,32 @@ extern "C" uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out
     return count;
 }
 
+extern "C" BpxStatus bpx_scene_read_direct_gpu(BpxScene* scene, BpxActiveActor* out, uint32_t capacity,
+                                               uint32_t* out_count) {
+    if (scene == nullptr || out_count == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+#if PX_SUPPORT_GPU_PHYSX
+    if (scene->directGpu != nullptr) {
+        const PxU32 count = scene->directGpu->canRead()
+            ? scene->scene->getNbActors(PxActorTypeFlag::eRIGID_DYNAMIC)
+            : 0;
+        if (count != 0 && out != nullptr && capacity >= count && !scene->directGpu->read(*scene->scene, out, count)) {
+            return BPX_ERR_GPU_TRANSFER;
+        }
+        *out_count = count;
+        return BPX_OK;
+    }
+#else
+    (void)out;
+    (void)capacity;
+#endif
+    return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
+}
+
 extern "C" BpxStatus bpx_scene_set_debug_visualization(BpxScene* scene, float scale, uint32_t flags) {
     if (scene == nullptr || !isFinite(scale) || scale < 0.0f || (flags & ~0xFFu) != 0) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
+    if (scale > 0.0f && bpx_scene_uses_direct_gpu(scene)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
     struct Mapping {
         uint32_t flag;
         PxVisualizationParameter::Enum parameter;
@@ -632,15 +789,15 @@ extern "C" uint32_t bpx_scene_sleep_events(BpxScene* scene, BpxSleepEvent* out, 
 }
 
 extern "C" uint32_t bpx_scene_contact_events(BpxScene* scene, BpxContactEvent* out, uint32_t capacity) {
-    return scene == nullptr ? 0 : copyEvents(scene->events.contacts, out, capacity);
+    return scene == nullptr || bpx_scene_uses_direct_gpu(scene) ? 0 : copyEvents(scene->events.contacts, out, capacity);
 }
 
 extern "C" uint32_t bpx_scene_contact_points(BpxScene* scene, BpxContactPoint* out, uint32_t capacity) {
-    return scene == nullptr ? 0 : copyEvents(scene->events.points, out, capacity);
+    return scene == nullptr || bpx_scene_uses_direct_gpu(scene) ? 0 : copyEvents(scene->events.points, out, capacity);
 }
 
 extern "C" uint32_t bpx_scene_trigger_events(BpxScene* scene, BpxTriggerEvent* out, uint32_t capacity) {
-    return scene == nullptr ? 0 : copyEvents(scene->events.triggers, out, capacity);
+    return scene == nullptr || bpx_scene_uses_direct_gpu(scene) ? 0 : copyEvents(scene->events.triggers, out, capacity);
 }
 
 extern "C" uint32_t bpx_scene_joint_breaks(BpxScene* scene, uint64_t* out, uint32_t capacity) {
@@ -654,7 +811,8 @@ extern "C" uint32_t bpx_scene_joint_breaks(BpxScene* scene, uint64_t* out, uint3
 extern "C" BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc, BpxActor** out_actor) {
     if (scene == nullptr || desc == nullptr || out_actor == nullptr) return BPX_ERR_INVALID_ARGUMENT;
 
-    if (!isValid(desc->pose)) return BPX_ERR_INVALID_ARGUMENT;
+    if (!isValid(desc->pose) || (desc->body_type == BPX_BODY_DYNAMIC &&
+        (!isFinite(desc->linear_velocity) || !isFinite(desc->angular_velocity)))) return BPX_ERR_INVALID_ARGUMENT;
     const PxTransform pose = toPx(desc->pose);
 
     PxPhysics& physics = *scene->owner->physics;
@@ -670,7 +828,14 @@ extern "C" BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc,
             // so velocities mean exactly what they say.
             body->setAngularDamping(0.0f);
             body->setActorFlag(PxActorFlag::eSEND_SLEEP_NOTIFIES, true);
-            if (desc->body_type == BPX_BODY_KINEMATIC) body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
+            if (desc->body_type == BPX_BODY_KINEMATIC) {
+                body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, true);
+            } else {
+                const PxVec3 linear = toPx(desc->linear_velocity);
+                const PxVec3 angular = toPx(desc->angular_velocity);
+                if (!linear.isZero()) body->setLinearVelocity(linear, false);
+                if (!angular.isZero()) body->setAngularVelocity(angular, false);
+            }
             actor = body;
             break;
         }
@@ -684,6 +849,11 @@ extern "C" BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc,
         actor->release();
         return BPX_ERR_CREATION_FAILED;
     }
+#if PX_SUPPORT_GPU_PHYSX
+    if (scene->directGpu != nullptr) {
+        if (auto* dynamic = actor->is<PxRigidDynamic>()) scene->directGpu->add(*dynamic);
+    }
+#endif
 
     *out_actor = reinterpret_cast<BpxActor*>(actor);
     return BPX_OK;
@@ -691,6 +861,11 @@ extern "C" BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc,
 
 extern "C" void bpx_actor_release(BpxActor* actor) {
     if (actor == nullptr) return;
+#if PX_SUPPORT_GPU_PHYSX
+    if (auto* body = px(actor)->is<PxRigidDynamic>()) {
+        if (auto* direct = initializedDirectGpu(*body)) direct->discard(*body);
+    }
+#endif
     recordRemovedShapes(*px(actor));
     px(actor)->release();
 }
@@ -763,6 +938,20 @@ extern "C" BpxStatus bpx_actor_set_global_pose(BpxActor* actor, BpxTransform pos
     }
     const PxRigidBody* body = asBody(actor);
     if (body != nullptr && isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
+#if PX_SUPPORT_GPU_PHYSX
+    if (auto* dynamic = asDynamic(actor)) {
+        if (auto* direct = initializedDirectGpu(*dynamic)) {
+            const PxTransform target = toPx(pose).getNormalized();
+            if (direct->isNew(*dynamic)) {
+                const PxTransform initial = dynamic->getGlobalPose();
+                return initial.p == target.p && PxAbs(initial.q.dot(target.q)) > 1.0f - 1e-6f
+                    ? BPX_OK : BPX_ERR_DIRECT_GPU_UNSUPPORTED;
+            }
+            direct->setPose(*dynamic, target);
+            return BPX_OK;
+        }
+    }
+#endif
     px(actor)->setGlobalPose(toPx(pose), wake);
     // PhysX ignores `wake` on a static actor. Its joint must still respond to the
     // new pose when the other endpoint is asleep.
@@ -780,6 +969,7 @@ extern "C" BpxStatus bpx_actor_set_kinematic_target(BpxActor* actor, BpxTransfor
 extern "C" BpxStatus bpx_actor_set_body_type(BpxActor* actor, uint32_t body_type) {
     PxRigidDynamic* body = asDynamic(actor);
     if (body == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    if (usesDirectGpu(*body)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
     switch (body_type) {
         case BPX_BODY_DYNAMIC:
             if (isKinematic(*body)) {
@@ -810,6 +1000,16 @@ extern "C" BpxStatus bpx_actor_set_velocities(BpxActor* actor, BpxVec3 linear, B
     if (body == nullptr || isKinematic(*body) || !isFinite(linear) || !isFinite(angular)) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
+#if PX_SUPPORT_GPU_PHYSX
+    if (auto* direct = initializedDirectGpu(*body)) {
+        if (direct->isNew(*body)) {
+            return body->getLinearVelocity() == toPx(linear) && body->getAngularVelocity() == toPx(angular)
+                ? BPX_OK : BPX_ERR_DIRECT_GPU_UNSUPPORTED;
+        }
+        direct->setVelocities(*body, toPx(linear), toPx(angular));
+        return BPX_OK;
+    }
+#endif
     body->setLinearVelocity(toPx(linear), wake);
     body->setAngularVelocity(toPx(angular), wake);
     return BPX_OK;
@@ -818,6 +1018,7 @@ extern "C" BpxStatus bpx_actor_set_velocities(BpxActor* actor, BpxVec3 linear, B
 extern "C" BpxStatus bpx_actor_get_velocities(const BpxActor* actor, BpxVec3* out_linear, BpxVec3* out_angular) {
     const PxRigidBody* body = asBody(actor);
     if (body == nullptr || out_linear == nullptr || out_angular == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    if (usesDirectGpu(*body)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
     *out_linear = fromPx(body->getLinearVelocity());
     *out_angular = fromPx(body->getAngularVelocity());
     return BPX_OK;
@@ -932,6 +1133,8 @@ extern "C" BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProp
         (rigid != nullptr && (!nonNegative(p.sleep_threshold) || (p.lock_flags & ~0x3Fu) != 0))) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
+    const bool ccd = (p.flags & BPX_BODY_FLAG_CCD) != 0;
+    const bool unsupportedCcd = ccd && usesDirectGpu(*body);
 
     body->setLinearDamping(p.linear_damping);
     body->setAngularDamping(p.angular_damping);
@@ -941,10 +1144,10 @@ extern "C" BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProp
         rigid->setSleepThreshold(p.sleep_threshold);
         rigid->setRigidDynamicLockFlags(PxRigidDynamicLockFlags(static_cast<PxU8>(p.lock_flags)));
         rigid->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, (p.flags & BPX_BODY_FLAG_DISABLE_GRAVITY) != 0);
-        rigid->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, (p.flags & BPX_BODY_FLAG_CCD) != 0 && !isKinematic(*rigid));
+        rigid->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, ccd && !unsupportedCcd && !isKinematic(*rigid));
         rigid->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, (p.flags & BPX_BODY_FLAG_SPECULATIVE_CCD) != 0);
     }
-    return BPX_OK;
+    return unsupportedCcd ? BPX_ERR_DIRECT_GPU_UNSUPPORTED : BPX_OK;
 }
 
 extern "C" BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3 torque, uint32_t mode, bool wake) {
@@ -952,6 +1155,7 @@ extern "C" BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3
     if (body == nullptr || isKinematic(*body) || !isFinite(force) || !isFinite(torque)) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
+    if (usesDirectGpu(*body)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
     if (body->is<PxArticulationLink>() &&
         (body->getScene() == nullptr || (mode != BPX_FORCE_MODE_FORCE && mode != BPX_FORCE_MODE_ACCELERATION))) {
         return BPX_ERR_INVALID_ARGUMENT;
@@ -993,6 +1197,7 @@ extern "C" BpxStatus bpx_actor_put_to_sleep(BpxActor* actor) {
     }
     PxRigidDynamic* body = asDynamic(actor);
     if (body == nullptr || isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
+    if (usesDirectGpu(*body)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
     body->putToSleep();
     return BPX_OK;
 }
@@ -1195,6 +1400,7 @@ extern "C" BpxStatus bpx_joint_create(BpxScene* scene, BpxActor* actor0, BpxActo
     PxRigidActor* a = px(actor0);
     PxRigidActor* b = px(actor1);
     const BpxFixedJointDesc& base = desc->base;
+    if (bpx_scene_uses_direct_gpu(scene) && desc->kind != BPX_JOINT_D6) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
     if (a->getScene() != scene->scene || b->getScene() != scene->scene ||
         (!a->is<PxRigidBody>() && !b->is<PxRigidBody>()) ||
         !isValid(base.local_frame0) || !isValid(base.local_frame1) ||
@@ -1310,6 +1516,7 @@ void recordArticulationShapes(PxArticulationReducedCoordinate& articulation) {
 extern "C" BpxStatus bpx_articulation_create(BpxScene* scene, bool fixed_base, bool self_collision,
                                               BpxArticulation** out) {
     if (scene == nullptr || out == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    if (bpx_scene_uses_direct_gpu(scene)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
     PxArticulationReducedCoordinate* articulation = scene->owner->physics->createArticulationReducedCoordinate();
     if (articulation == nullptr) return BPX_ERR_CREATION_FAILED;
     articulation->setArticulationFlag(PxArticulationFlag::eFIX_BASE, fixed_base);
@@ -1603,18 +1810,18 @@ struct QuerySetup {
     bool hasExclude;
     bool valid;
 
-    QuerySetup(const BpxQueryFilter* f, bool touches)
+    QuerySetup(const BpxScene* scene, const BpxQueryFilter* f, bool touches)
         : exclude(f != nullptr ? f->exclude : nullptr, f != nullptr && f->exclude != nullptr ? f->exclude_count : 0),
           hasExclude(f != nullptr && f->exclude != nullptr && f->exclude_count > 0),
           valid(f != nullptr) {
         if (!valid) return;
         PxQueryFlags flags;
         if (f->flags & BPX_QUERY_STATIC) flags |= PxQueryFlag::eSTATIC;
-        if (f->flags & BPX_QUERY_DYNAMIC) flags |= PxQueryFlag::eDYNAMIC;
+        // Direct GPU does not keep CPU scene-query poses current for moving actors.
+        if ((f->flags & BPX_QUERY_DYNAMIC) && !bpx_scene_uses_direct_gpu(scene)) flags |= PxQueryFlag::eDYNAMIC;
+        valid = f->mask != 0 && (flags.isSet(PxQueryFlag::eSTATIC) || flags.isSet(PxQueryFlag::eDYNAMIC));
         if (hasExclude) flags |= PxQueryFlag::ePREFILTER;
         if (touches) flags |= PxQueryFlag::eNO_BLOCK;
-        // An all-zero mask would disable PhysX's word0 test instead of matching nothing.
-        valid = f->mask != 0 && (f->flags & (BPX_QUERY_STATIC | BPX_QUERY_DYNAMIC)) != 0;
         data = PxQueryFilterData(PxFilterData(f->mask, 0, 0, 0), flags);
     }
 
@@ -1689,7 +1896,7 @@ bool queryGeometry(const BpxGeometry* g, BpxTransform pose, PxGeometryHolder& ou
 extern "C" uint32_t bpx_scene_raycast(const BpxScene* scene, const BpxRay* rays, uint32_t count,
                                       const BpxQueryFilter* filter, BpxQueryHit* out) {
     if (scene == nullptr || (count > 0 && (rays == nullptr || out == nullptr))) return 0;
-    QuerySetup setup(filter, false);
+    QuerySetup setup(scene, filter, false);
     uint32_t found = 0;
     for (uint32_t i = 0; i < count; ++i) {
         out[i] = BpxQueryHit{};
@@ -1709,7 +1916,7 @@ extern "C" uint32_t bpx_scene_raycast(const BpxScene* scene, const BpxRay* rays,
 extern "C" uint32_t bpx_scene_raycast_all(const BpxScene* scene, const BpxRay* ray, const BpxQueryFilter* filter,
                                           BpxQueryHit* out, uint32_t capacity) {
     if (scene == nullptr || ray == nullptr || !validRay(*ray)) return 0;
-    QuerySetup setup(filter, true);
+    QuerySetup setup(scene, filter, true);
     if (!setup.valid) return 0;
     CollectAll<PxRaycastHit> hits;
     scene->scene->raycast(toPx(ray->origin), toPx(ray->direction), ray->max_distance, hits, PxHitFlag::eDEFAULT,
@@ -1727,7 +1934,7 @@ extern "C" bool bpx_scene_sweep(const BpxScene* scene, const BpxGeometry* geomet
         !isFinite(max_distance) || max_distance < 0.0f) {
         return false;
     }
-    QuerySetup setup(filter, false);
+    QuerySetup setup(scene, filter, false);
     if (!setup.valid) return false;
     PxSweepBuffer hit;
     if (!scene->scene->sweep(holder.any(), toPx(pose), toPx(direction), max_distance, hit, PxHitFlag::eDEFAULT,
@@ -1744,7 +1951,7 @@ extern "C" uint32_t bpx_scene_overlap(const BpxScene* scene, const BpxGeometry* 
     if (scene == nullptr) return 0;
     PxGeometryHolder holder;
     if (!queryGeometry(geometry, pose, holder)) return 0;
-    QuerySetup setup(filter, true);
+    QuerySetup setup(scene, filter, true);
     if (!setup.valid) return 0;
     CollectAll<PxOverlapHit> hits;
     scene->scene->overlap(holder.any(), toPx(pose), hits, setup.data, setup.callback());
@@ -1757,11 +1964,10 @@ extern "C" uint32_t bpx_scene_overlap(const BpxScene* scene, const BpxGeometry* 
 
 namespace {
 
-PxCookingParams cookingParams(const BpxPhysics& physics) {
+PxCookingParams cookingParams(const BpxPhysics& physics, bool gpu) {
     PxCookingParams params(physics.scale);
-    // Meshes are created from the cooked bytes, so cooking does not need to build the
-    // run-time structures twice.
-    params.buildGPUData = false;
+    // Only a CUDA scene needs the extra narrow-phase data.
+    params.buildGPUData = gpu;
     return params;
 }
 
@@ -1790,7 +1996,7 @@ bool validPoints(const BpxVec3* points, uint32_t count) {
 extern "C" void bpx_bytes_free(BpxBytes bytes) { std::free(bytes.data); }
 
 extern "C" BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* points, uint32_t count,
-                                     BpxBytes* out) {
+                                    bool gpu, BpxBytes* out) {
     if (physics == nullptr || out == nullptr || count < 4 || !validPoints(points, count)) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
@@ -1802,7 +2008,7 @@ extern "C" BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* p
     desc.flags = PxConvexFlag::eCOMPUTE_CONVEX | PxConvexFlag::eSHIFT_VERTICES;
     PxDefaultMemoryOutputStream stream;
     PxConvexMeshCookingResult::Enum result;
-    if (!PxCookConvexMesh(cookingParams(*physics), desc, stream, &result) ||
+    if (!PxCookConvexMesh(cookingParams(*physics, gpu), desc, stream, &result) ||
         result != PxConvexMeshCookingResult::eSUCCESS) {
         return BPX_ERR_CREATION_FAILED;
     }
@@ -1811,7 +2017,7 @@ extern "C" BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* p
 
 extern "C" BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const BpxVec3* vertices,
                                             uint32_t vertex_count, const uint32_t* indices,
-                                            uint32_t triangle_count, BpxBytes* out) {
+                                            uint32_t triangle_count, bool gpu, BpxBytes* out) {
     if (physics == nullptr || out == nullptr || vertex_count < 3 || triangle_count == 0 || indices == nullptr ||
         !validPoints(vertices, vertex_count)) {
         return BPX_ERR_INVALID_ARGUMENT;
@@ -1829,7 +2035,7 @@ extern "C" BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const Bpx
     desc.triangles.data = indices;
     PxDefaultMemoryOutputStream stream;
     PxTriangleMeshCookingResult::Enum result;
-    if (!PxCookTriangleMesh(cookingParams(*physics), desc, stream, &result) ||
+    if (!PxCookTriangleMesh(cookingParams(*physics, gpu), desc, stream, &result) ||
         result == PxTriangleMeshCookingResult::eFAILURE) {
         return BPX_ERR_CREATION_FAILED;
     }

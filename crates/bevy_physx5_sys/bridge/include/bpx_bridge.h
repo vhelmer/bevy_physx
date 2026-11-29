@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 9u
+#define BPX_BRIDGE_ABI_VERSION 11u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -63,6 +63,12 @@ typedef uint32_t BpxStatus;
 #define BPX_ERR_INCOMPATIBLE 3u
 /* simulate() or fetchResults() failed; details are in the error queue. */
 #define BPX_ERR_SIMULATION 4u
+/* GPU dynamics were required and could not be enabled. */
+#define BPX_ERR_GPU_UNAVAILABLE 5u
+/* A Direct GPU API transfer failed. */
+#define BPX_ERR_GPU_TRANSFER 6u
+/* The operation is unavailable in a Direct GPU API scene. */
+#define BPX_ERR_DIRECT_GPU_UNSUPPORTED 7u
 
 /* ------------------------------------------------------------------------- */
 /* Versions                                                                  */
@@ -190,6 +196,11 @@ typedef struct BpxScene BpxScene;
 #define BPX_BROAD_PHASE_SAP 2u
 
 #define BPX_SCENE_FLAG_ENHANCED_DETERMINISM (1u << 0)
+#define BPX_SCENE_FLAG_DIRECT_GPU (1u << 1)
+
+#define BPX_GPU_OFF 0u
+#define BPX_GPU_AUTO 1u
+#define BPX_GPU_REQUIRED 2u
 
 typedef struct BpxSceneDesc {
     BpxVec3 gravity;
@@ -201,11 +212,16 @@ typedef struct BpxSceneDesc {
     uint32_t flags;       /* BPX_SCENE_FLAG_* */
     /* Size of the simulation scratch block in 16 KiB units; 0 disables it. */
     uint32_t scratch_blocks;
+    uint32_t gpu_mode;    /* BPX_GPU_* */
 } BpxSceneDesc;
 
-/* Active-actor reporting and sleep notifications are always enabled. CCD is enabled
- * on the scene; bodies opt in with BPX_BODY_FLAG_CCD. */
+/* Active-actor reporting, sleep notifications, and swept CCD are enabled for standard
+ * scenes. Direct GPU scenes use bpx_scene_read_direct_gpu and disable sleeping and
+ * swept CCD. */
 BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* desc, BpxScene** out_scene);
+/* True only if PhysX enabled GPU dynamics and the GPU broad phase. */
+bool bpx_scene_uses_gpu(const BpxScene* scene);
+bool bpx_scene_uses_direct_gpu(const BpxScene* scene);
 
 /* Releases the scene. All actors created in it must have been released first. */
 void bpx_scene_release(BpxScene* scene);
@@ -230,8 +246,15 @@ typedef struct BpxActiveActor {
  * Copies the actors that moved during the last step (at most `capacity` entries)
  * into `out`, and returns the total number of active actors. If the return value is
  * greater than `capacity`, call again with a larger buffer. Valid until the next step.
+ * Direct GPU scenes use bpx_scene_read_direct_gpu instead.
  */
 uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out, uint32_t capacity);
+
+/* Direct GPU readback after a successful step, before adding any more actors. If the
+ * buffer is too small or null, only the required count is returned. Otherwise all
+ * rigid dynamic states are copied, including kinematics. */
+BpxStatus bpx_scene_read_direct_gpu(BpxScene* scene, BpxActiveActor* out, uint32_t capacity,
+                                    uint32_t* out_count);
 
 typedef struct BpxSleepEvent {
     uint64_t user_data;
@@ -286,7 +309,7 @@ typedef struct BpxTriggerEvent {
 } BpxTriggerEvent;
 
 /* Each copies the events of the last step with the same buffer contract as
- * bpx_scene_active_actors. */
+ * bpx_scene_active_actors. Collider events are unavailable with Direct GPU. */
 uint32_t bpx_scene_contact_events(BpxScene* scene, BpxContactEvent* out, uint32_t capacity);
 uint32_t bpx_scene_contact_points(BpxScene* scene, BpxContactPoint* out, uint32_t capacity);
 uint32_t bpx_scene_trigger_events(BpxScene* scene, BpxTriggerEvent* out, uint32_t capacity);
@@ -343,6 +366,9 @@ typedef struct BpxActorDesc {
     BpxTransform pose;
     /* Opaque value returned in events and queries (the ECS entity). */
     uint64_t user_data;
+    /* Initial velocities for BPX_BODY_DYNAMIC, applied before insertion. */
+    BpxVec3 linear_velocity;
+    BpxVec3 angular_velocity;
 } BpxActorDesc;
 
 /* Creates the actor and inserts it into the scene. Bodies start without damping. */
@@ -351,10 +377,14 @@ BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc, BpxActor**
 /* Removes the actor from its scene and releases it together with its shapes. */
 void bpx_actor_release(BpxActor* actor);
 
+/* In Direct GPU mode, the CPU copy of nonstatic poses is not updated. Use
+ * bpx_scene_read_direct_gpu() for current simulated poses and velocities. */
 BpxTransform bpx_actor_get_pose(const BpxActor* actor);
 uint64_t bpx_actor_get_user_data(const BpxActor* actor);
 
-/* Teleports the actor. For kinematic bodies use bpx_actor_set_kinematic_target. */
+/* Teleports the actor. For kinematic bodies use bpx_actor_set_kinematic_target.
+ * Direct GPU dynamic uploads apply at the next step; newly added actors must
+ * first complete a step before their creation pose can be changed. */
 BpxStatus bpx_actor_set_global_pose(BpxActor* actor, BpxTransform pose, bool wake);
 
 /* Kinematic bodies only: the body moves to `pose` during the next step. */
@@ -364,7 +394,8 @@ BpxStatus bpx_actor_set_kinematic_target(BpxActor* actor, BpxTransform pose);
  * actors cannot change type; recreate them instead. */
 BpxStatus bpx_actor_set_body_type(BpxActor* actor, uint32_t body_type);
 
-/* Dynamic (non-kinematic) bodies only. */
+/* Dynamic (non-kinematic) bodies only. With Direct GPU, set creation velocities in
+ * BpxActorDesc and change them here after the actor's first step. */
 BpxStatus bpx_actor_set_velocities(BpxActor* actor, BpxVec3 linear, BpxVec3 angular, bool wake);
 
 /* Dynamic and kinematic bodies only. */
@@ -732,11 +763,12 @@ void bpx_bytes_free(BpxBytes bytes);
  */
 
 /* Cooks the convex hull of `count` points. */
-BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* points, uint32_t count, BpxBytes* out);
+BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* points, uint32_t count, bool gpu,
+                         BpxBytes* out);
 
 /* Cooks a triangle mesh; `indices` holds three vertex indices per triangle. */
 BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const BpxVec3* vertices, uint32_t vertex_count,
-                                 const uint32_t* indices, uint32_t triangle_count, BpxBytes* out);
+                                const uint32_t* indices, uint32_t triangle_count, bool gpu, BpxBytes* out);
 
 #define BPX_MESH_CONVEX 0u
 #define BPX_MESH_TRIANGLES 1u

@@ -12,7 +12,8 @@ use super::convert;
 use super::{BackendError, BroadPhase, Physics, Solver};
 use crate::joint::JointDescription;
 use crate::{
-    ArticulationJointState, ColliderMesh, CombineMode, JointBroken, PhysicsMaterial, RigidBody,
+    ArticulationJointState, ColliderMesh, CombineMode, GpuMode, GpuReadback, JointBroken,
+    PhysicsMaterial, RigidBody,
 };
 use bevy::asset::AssetId;
 use bevy_physx5_sys as sys;
@@ -27,6 +28,8 @@ pub struct SceneDesc {
     pub worker_threads: u32,
     pub solver: Solver,
     pub broad_phase: BroadPhase,
+    pub gpu_mode: GpuMode,
+    pub gpu_readback: GpuReadback,
     pub enhanced_determinism: bool,
     /// Simulation scratch memory in 16 KiB blocks.
     pub scratch_blocks: u32,
@@ -421,6 +424,8 @@ impl Joint {
 /// the entities they represent.
 pub struct Scene {
     raw: NonNull<sys::BpxScene>,
+    gpu_active: bool,
+    direct_gpu_active: bool,
     bodies: EntityHashMap<Body>,
     articulations: EntityHashMap<articulation::NativeArticulation>,
     articulation_states_raw: Vec<sys::BpxArticulationJointState>,
@@ -465,6 +470,9 @@ impl Scene {
         if desc.enhanced_determinism {
             flags |= sys::BPX_SCENE_FLAG_ENHANCED_DETERMINISM;
         }
+        if desc.gpu_readback == GpuReadback::Direct {
+            flags |= sys::BPX_SCENE_FLAG_DIRECT_GPU;
+        }
         let raw_desc = sys::BpxSceneDesc {
             gravity: convert::vec3(desc.gravity),
             worker_threads: desc.worker_threads,
@@ -477,6 +485,11 @@ impl Scene {
                 BroadPhase::Abp => sys::BPX_BROAD_PHASE_ABP,
                 BroadPhase::Sap => sys::BPX_BROAD_PHASE_SAP,
             },
+            gpu_mode: match desc.gpu_mode {
+                GpuMode::Off => sys::BPX_GPU_OFF,
+                GpuMode::Auto => sys::BPX_GPU_AUTO,
+                GpuMode::Required => sys::BPX_GPU_REQUIRED,
+            },
             flags,
             scratch_blocks: desc.scratch_blocks,
         };
@@ -487,8 +500,14 @@ impl Scene {
             sys::bpx_scene_create(physics.raw.as_ptr(), &raw_desc, &mut raw)
         })?;
         let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
+        // SAFETY: the scene is live and querying its flags is read-only.
+        let gpu_active = unsafe { sys::bpx_scene_uses_gpu(raw.as_ptr()) };
+        // SAFETY: the scene is live and querying its flags is read-only.
+        let direct_gpu_active = unsafe { sys::bpx_scene_uses_direct_gpu(raw.as_ptr()) };
         Ok(Self {
             raw,
+            gpu_active,
+            direct_gpu_active,
             bodies: EntityHashMap::default(),
             articulations: EntityHashMap::default(),
             articulation_states_raw: Vec::new(),
@@ -519,6 +538,14 @@ impl Scene {
 
     pub fn physics(&self) -> &Arc<Physics> {
         &self.physics
+    }
+
+    pub(crate) fn uses_gpu(&self) -> bool {
+        self.gpu_active
+    }
+
+    pub(crate) fn uses_direct_gpu(&self) -> bool {
+        self.direct_gpu_active
     }
 
     /// Advances the simulation by `dt` seconds and waits for the results.
@@ -694,6 +721,7 @@ impl Scene {
         kind: RigidBody,
         pose: Isometry3d,
         implicit: bool,
+        initial_velocities: (Vec3, Vec3),
     ) -> Result<(), BackendError> {
         if self.bodies.contains_key(&entity) {
             return Err(BackendError::InvalidArgument);
@@ -702,6 +730,8 @@ impl Scene {
             body_type: body_type(kind),
             pose: convert::pose(pose),
             user_data: entity.to_bits(),
+            linear_velocity: convert::vec3(initial_velocities.0),
+            angular_velocity: convert::vec3(initial_velocities.1),
         };
         let mut raw = ptr::null_mut();
         // SAFETY: `self.raw` is live and exclusively borrowed; `desc` and `raw` are
@@ -781,6 +811,9 @@ impl Scene {
         if body.kind == kind {
             return Ok(Vec::new());
         }
+        if self.direct_gpu_active {
+            return Err(BackendError::DirectGpuUnsupported);
+        }
         if body.kind != RigidBody::Static && kind != RigidBody::Static {
             // A dynamic body cannot keep triangle meshes or height fields; they are
             // returned to be rebuilt, which then reports why they are invalid.
@@ -816,7 +849,7 @@ impl Scene {
         let pose = convert::isometry(unsafe { sys::bpx_actor_get_pose(body.raw.as_ptr()) });
         let implicit = body.implicit;
         let colliders = self.release_body(entity);
-        self.create_body(entity, kind, pose, implicit)?;
+        self.create_body(entity, kind, pose, implicit, (Vec3::ZERO, Vec3::ZERO))?;
         Ok(colliders)
     }
 
@@ -1199,17 +1232,28 @@ impl Scene {
         BackendError::check(status).ok().map(|()| mass)
     }
 
-    /// The bodies that moved during the last step, with their new state.
-    pub fn active_bodies(&mut self) -> &[ActiveBody] {
+    /// The active bodies of the last step, or all nonstatic bodies in Direct GPU mode.
+    pub fn active_bodies(&mut self) -> Result<&[ActiveBody], BackendError> {
         loop {
             let capacity = self.active_raw.len() as u32;
             // SAFETY: `self.raw` is live; `active_raw` has `capacity` elements.
             let total = unsafe {
-                sys::bpx_scene_active_actors(
-                    self.raw.as_ptr(),
-                    self.active_raw.as_mut_ptr(),
-                    capacity,
-                )
+                if self.direct_gpu_active {
+                    let mut count = 0;
+                    BackendError::check(sys::bpx_scene_read_direct_gpu(
+                        self.raw.as_ptr(),
+                        self.active_raw.as_mut_ptr(),
+                        capacity,
+                        &mut count,
+                    ))?;
+                    count
+                } else {
+                    sys::bpx_scene_active_actors(
+                        self.raw.as_ptr(),
+                        self.active_raw.as_mut_ptr(),
+                        capacity,
+                    )
+                }
             };
             if total <= capacity {
                 self.active.clear();
@@ -1222,7 +1266,7 @@ impl Scene {
                             angular_velocity: convert::to_vec3(a.angular_velocity),
                         })
                     }));
-                return &self.active;
+                return Ok(&self.active);
             }
             self.active_raw
                 .resize(total as usize * 2, sys::BpxActiveActor::default());
@@ -1543,6 +1587,8 @@ mod tests {
                 worker_threads: 0,
                 solver: Solver::Pgs,
                 broad_phase: BroadPhase::Pabp,
+                gpu_mode: GpuMode::Off,
+                gpu_readback: GpuReadback::Standard,
                 enhanced_determinism: false,
                 scratch_blocks: 0,
             },
@@ -1569,10 +1615,22 @@ mod tests {
     fn shapes_attach_detach_and_share_materials() {
         let mut scene = scene();
         scene
-            .create_body(BODY, RigidBody::Dynamic, Isometry3d::IDENTITY, false)
+            .create_body(
+                BODY,
+                RigidBody::Dynamic,
+                Isometry3d::IDENTITY,
+                false,
+                (Vec3::ZERO, Vec3::ZERO),
+            )
             .unwrap();
         assert_eq!(
-            scene.create_body(BODY, RigidBody::Dynamic, Isometry3d::IDENTITY, false),
+            scene.create_body(
+                BODY,
+                RigidBody::Dynamic,
+                Isometry3d::IDENTITY,
+                false,
+                (Vec3::ZERO, Vec3::ZERO)
+            ),
             Err(BackendError::InvalidArgument)
         );
         scene.attach_shape(A, BODY, &sphere(1.0, 2.0)).unwrap();
@@ -1596,7 +1654,13 @@ mod tests {
         let mut scene = scene();
         let pose = Isometry3d::from_translation(Vec3::new(1.0, 2.0, 3.0));
         scene
-            .create_body(BODY, RigidBody::Dynamic, pose, false)
+            .create_body(
+                BODY,
+                RigidBody::Dynamic,
+                pose,
+                false,
+                (Vec3::ZERO, Vec3::ZERO),
+            )
             .unwrap();
         scene.attach_shape(A, BODY, &sphere(1.0, 1.0)).unwrap();
 
@@ -1611,7 +1675,13 @@ mod tests {
     fn invalid_shapes_leave_no_trace() {
         let mut scene = scene();
         scene
-            .create_body(BODY, RigidBody::Dynamic, Isometry3d::IDENTITY, false)
+            .create_body(
+                BODY,
+                RigidBody::Dynamic,
+                Isometry3d::IDENTITY,
+                false,
+                (Vec3::ZERO, Vec3::ZERO),
+            )
             .unwrap();
         let plane = ShapeDesc {
             geometry: Geometry::Plane,

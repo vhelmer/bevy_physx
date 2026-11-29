@@ -1,7 +1,6 @@
 //! Creating and dropping apps must not leak PhysX objects.
 //!
-//! This file has a single test: PhysX object counts are process-wide, so parallel tests
-//! in the same binary would disturb them.
+//! PhysX object counts are process-wide. Run separately or with a single test thread.
 
 mod common;
 
@@ -11,6 +10,59 @@ use bevy::prelude::*;
 use bevy_physx5::prelude::*;
 use bevy_physx5_sys as sys;
 use common::*;
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "requires a compatible NVIDIA GPU and CUDA driver; run separately for process-wide counts"]
+fn direct_gpu_releases_actors_and_scenes() {
+    let desc = sys::BpxPhysicsDesc {
+        length_scale: 1.0,
+        speed_scale: 10.0,
+    };
+    let mut physics = ptr::null_mut();
+    // SAFETY: valid descriptor and out-pointer. The reference keeps the counts observable.
+    let status = unsafe { sys::bpx_physics_acquire(&desc, &mut physics) };
+    assert_eq!(status, sys::BPX_OK);
+    let baseline = object_counts(physics);
+    for _ in 0..3 {
+        let mut app = test_app_with(PhysicsPlugin {
+            worker_threads: 0,
+            gpu_mode: GpuMode::Required,
+            gpu_readback: GpuReadback::Direct,
+            ..default()
+        });
+        let mut bodies = Vec::new();
+        // Grow the readback buffers between steps, then drop a scene with live bodies.
+        for n in [1, 32] {
+            for _ in 0..n {
+                let x = 2.0 * bodies.len() as f32;
+                bodies.push(
+                    app.world_mut()
+                        .spawn((
+                            RigidBody::Dynamic,
+                            Collider::sphere(0.25),
+                            Transform::from_xyz(x, 0.0, 0.0),
+                        ))
+                        .id(),
+                );
+            }
+            step(&mut app, 1);
+            assert_eq!(stats(&app).active_bodies as usize, bodies.len());
+        }
+        app.world_mut().despawn(bodies[0]);
+        step(&mut app, 1);
+        assert_eq!(stats(&app).rigid_actors, 32);
+        assert_eq!(object_counts(physics).shapes, baseline.shapes + 32);
+        assert_eq!(stats(&app).physx_reports, 0);
+        drop(app);
+        let after = object_counts(physics);
+        assert_eq!(after.scenes, baseline.scenes);
+        assert_eq!(after.shapes, baseline.shapes);
+        assert_eq!(after.materials, baseline.materials);
+    }
+    // SAFETY: releases the reference acquired above, exactly once.
+    unsafe { sys::bpx_physics_release(physics) };
+}
 
 fn object_counts(physics: *mut sys::BpxPhysics) -> sys::BpxObjectCounts {
     let mut counts = sys::BpxObjectCounts::default();

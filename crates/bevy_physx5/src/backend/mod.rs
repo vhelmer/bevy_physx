@@ -40,6 +40,12 @@ pub enum BackendError {
     Incompatible,
     /// Simulation failed; details were reported as PhysX errors.
     Simulation,
+    /// A required GPU scene could not be created.
+    GpuUnavailable,
+    /// Direct GPU state could not be transferred.
+    GpuTransfer,
+    /// PhysX cannot perform this operation in a Direct GPU scene.
+    DirectGpuUnsupported,
     /// The bridge returned a status code this crate does not know.
     Unknown(u32),
 }
@@ -52,6 +58,9 @@ impl BackendError {
             sys::BPX_ERR_CREATION_FAILED => Err(Self::CreationFailed),
             sys::BPX_ERR_INCOMPATIBLE => Err(Self::Incompatible),
             sys::BPX_ERR_SIMULATION => Err(Self::Simulation),
+            sys::BPX_ERR_GPU_UNAVAILABLE => Err(Self::GpuUnavailable),
+            sys::BPX_ERR_GPU_TRANSFER => Err(Self::GpuTransfer),
+            sys::BPX_ERR_DIRECT_GPU_UNSUPPORTED => Err(Self::DirectGpuUnsupported),
             other => Err(Self::Unknown(other)),
         }
     }
@@ -66,6 +75,9 @@ impl fmt::Display for BackendError {
                 f.write_str("PhysX is already initialized with different tolerances")
             }
             Self::Simulation => f.write_str("PhysX simulation step failed"),
+            Self::GpuUnavailable => f.write_str("GPU simulation unavailable (requires the gpu feature, a working CUDA device and disabled enhanced determinism)"),
+            Self::GpuTransfer => f.write_str("Direct GPU transfer failed"),
+            Self::DirectGpuUnsupported => f.write_str("unsupported with Direct GPU readback"),
             Self::Unknown(code) => write!(f, "unknown bridge status {code}"),
         }
     }
@@ -148,12 +160,12 @@ impl Physics {
 
     /// Cooks the convex hull of `points`. Thread-safe; problems are also reported as
     /// PhysX errors.
-    pub fn cook_convex(&self, points: &[Vec3]) -> Result<Vec<u8>, BackendError> {
+    pub fn cook_convex(&self, points: &[Vec3], gpu: bool) -> Result<Vec<u8>, BackendError> {
         let points: Vec<sys::BpxVec3> = points.iter().copied().map(convert::vec3).collect();
         let count = u32::try_from(points.len()).map_err(|_| BackendError::InvalidArgument)?;
         self.cook(|out| {
             // SAFETY: `self.raw` is live; `points` has `count` elements; `out` is valid.
-            unsafe { sys::bpx_cook_convex(self.raw.as_ptr(), points.as_ptr(), count, out) }
+            unsafe { sys::bpx_cook_convex(self.raw.as_ptr(), points.as_ptr(), count, gpu, out) }
         })
     }
 
@@ -162,6 +174,7 @@ impl Physics {
         &self,
         vertices: &[Vec3],
         triangles: &[[u32; 3]],
+        gpu: bool,
     ) -> Result<Vec<u8>, BackendError> {
         let vertices: Vec<sys::BpxVec3> = vertices.iter().copied().map(convert::vec3).collect();
         let vertex_count =
@@ -179,6 +192,7 @@ impl Physics {
                     vertex_count,
                     triangles.as_ptr().cast(),
                     triangle_count,
+                    gpu,
                     out,
                 )
             }
@@ -276,6 +290,8 @@ mod tests {
             worker_threads: 0,
             solver: Solver::Pgs,
             broad_phase: BroadPhase::Pabp,
+            gpu_mode: crate::GpuMode::Off,
+            gpu_readback: crate::GpuReadback::Standard,
             enhanced_determinism: false,
             scratch_blocks: 0,
         }
