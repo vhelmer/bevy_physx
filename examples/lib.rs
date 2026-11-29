@@ -46,7 +46,8 @@ impl Plugin for ExamplePlugin {
             },
         )
         .add_systems(Update, (orbit_camera, controls))
-        .add_observer(paint);
+        .add_observer(paint)
+        .add_observer(interpolate_dynamic_bodies);
         if let Ok(path) = std::env::var("EXAMPLE_SCREENSHOT") {
             app.add_systems(Update, screenshot_and_exit(path));
         }
@@ -149,6 +150,17 @@ fn controls(
     }
     if keys.just_pressed(KeyCode::Escape) {
         exit.write(AppExit::Success);
+    }
+}
+
+/// Smooths the rendered motion of every dynamic body between physics steps.
+fn interpolate_dynamic_bodies(
+    add: On<Add<RigidBody>>,
+    bodies: Query<&RigidBody>,
+    mut commands: Commands,
+) {
+    if bodies.get(add.entity) == Ok(&RigidBody::Dynamic) {
+        commands.entity(add.entity).insert(TransformInterpolation);
     }
 }
 

@@ -215,10 +215,12 @@ system that reads it.
 
 ### Rendering smoothness
 
-Transform interpolation between fixed steps is opt-in per entity
-(`TransformInterpolation`). It uses a stored previous and current pose and runs in
-`RunFixedMainLoop` / `PostUpdate`. We evaluate reusing `bevy_transform_interpolation`
-before writing our own.
+Transform interpolation between fixed steps is opt-in per body
+(`TransformInterpolation`). Read-back records the previous and current simulated
+pose. After the fixed main loop, the body's `Transform` shows the pose between them
+at the overstep fraction. Before the next fixed main loop, the simulated pose is put
+back without change detection, and values written by interpolation are never
+mistaken for teleports (ADR 0016).
 
 ## Events and filtering
 

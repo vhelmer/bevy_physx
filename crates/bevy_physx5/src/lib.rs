@@ -47,6 +47,7 @@ mod debug;
 mod diagnostics;
 mod dynamics;
 mod events;
+mod interpolation;
 mod joint;
 mod layers;
 mod material;
@@ -77,6 +78,7 @@ pub use events::{
     CollidingEntities, CollisionEnded, CollisionEvents, CollisionStarted, ContactPoint,
     ContactsReported, ReportContacts, SensorEntered, SensorExited,
 };
+pub use interpolation::TransformInterpolation;
 pub use joint::{
     D6Axis, D6Drive, D6Joint, D6Motion, DistanceJoint, FixedJoint, JointBroken, JointLimit,
     JointSpring, PrismaticJoint, RevoluteDrive, RevoluteJoint, SphericalJoint, SwingCone,
@@ -106,8 +108,8 @@ pub mod prelude {
         PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
         PrismaticJoint, QueryFilter, RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint,
         RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit, SleepThreshold, Sleeping, Solver,
-        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone, Vehicle, VehicleControls,
-        VehicleState, VehicleWheel, VehicleWheelState,
+        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone, TransformInterpolation, Vehicle,
+        VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -367,6 +369,15 @@ impl Plugin for PhysicsPlugin {
         }
 
         schedule::configure(app, self.schedule);
+        app.register_type::<TransformInterpolation>().add_systems(
+            RunFixedMainLoop,
+            (
+                interpolation::restore_transforms
+                    .in_set(RunFixedMainLoopSystems::BeforeFixedMainLoop),
+                interpolation::interpolate_transforms
+                    .in_set(RunFixedMainLoopSystems::AfterFixedMainLoop),
+            ),
+        );
 
         app.add_systems(
             PhysicsSchedule,
@@ -395,6 +406,7 @@ impl Plugin for PhysicsPlugin {
                 step_simulation.in_set(PhysicsSystems::Step),
                 (
                     sync::read_active_bodies,
+                    interpolation::settle_inactive,
                     controller::read_moves,
                     vehicle::read_state,
                     articulation::read_articulation_states,

@@ -1,5 +1,10 @@
 ## Unreleased
 
+### Added
+
+ - `TransformInterpolation`: smooths the rendered motion of a body between fixed
+   physics steps; the examples enable it for dynamic bodies
+
 ## 0.10.0-alpha.1 - Bevy 0.20 - 2026-11-29
 
 The crate is renamed to `bevy_physx5` and rewritten from scratch. The 0.9.0 code is kept

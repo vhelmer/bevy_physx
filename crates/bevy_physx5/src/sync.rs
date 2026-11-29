@@ -24,6 +24,7 @@ use crate::contact_rules::{CollisionExclusions, ContactModification};
 use crate::dynamics::SpeculativeCcd;
 use crate::dynamics::{BodyCommand, BodyCommands};
 use crate::events::{CollisionEvents, ReportContacts};
+use crate::interpolation::InterpolationState;
 use crate::layers::CollisionLayers;
 use crate::mesh::MeshCooking;
 use crate::{
@@ -798,8 +799,8 @@ pub(crate) fn write_user_changes(
     mut backend: ResMut<PhysicsBackend>,
     last_readback: Res<LastReadback>,
     ticks: SystemChangeTick,
-    poses: Query<
-        (Entity, Ref<Transform>),
+    mut poses: Query<
+        (Entity, Ref<Transform>, Option<&mut InterpolationState>),
         (
             Or<(With<RigidBody>, With<Articulation>)>,
             Changed<Transform>,
@@ -819,12 +820,19 @@ pub(crate) fn write_user_changes(
     let scene = &mut backend.scene;
     let user_changed = |tick: Tick| tick.is_newer_than(last_readback.0, ticks.this_run());
 
-    for (entity, transform) in &poses {
+    for (entity, transform, interpolation) in &mut poses {
         if !user_changed(transform.last_changed())
             || scene.is_implicit(entity)
             || scene.is_child_articulation_link(entity)
         {
             continue;
+        }
+        // Interpolation writes `Transform` every frame; only other values are teleports.
+        if let Some(mut state) = interpolation {
+            if state.is_own(&transform) {
+                continue;
+            }
+            state.reset();
         }
         if scene.body_kind(entity).is_none() {
             continue;
@@ -1020,6 +1028,7 @@ pub(crate) fn read_active_bodies(
     mut active: Local<Vec<(ActiveBody, Option<GlobalTransform>)>>,
     mut poses: Local<EntityHashMap<Isometry3d>>,
     mut sleep: Local<Vec<(Entity, bool)>>,
+    mut interpolated: Query<&mut InterpolationState>,
 ) {
     active.clear();
     {
@@ -1073,6 +1082,9 @@ pub(crate) fn read_active_bodies(
             new.rotation = local.rotation;
         }
         transform.set_if_neq(new);
+        if let Ok(mut state) = interpolated.get_mut(body.entity) {
+            state.record(&new, stats.steps);
+        }
         if kind.is_none_or(|kind| *kind == RigidBody::Dynamic) {
             linear.set_if_neq(LinearVelocity(body.linear_velocity));
             angular.set_if_neq(AngularVelocity(body.angular_velocity));

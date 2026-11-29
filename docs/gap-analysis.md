@@ -39,7 +39,7 @@ or it is a notable difference from O3DE; **low** means it is useful but optional
 
 | Area | Gap | Reference | Priority | Increment |
 |---|---|---|---|---|
-| Rendering | Transform interpolation between fixed steps. `architecture.md` describes `TransformInterpolation`, but it is not implemented. | O3DE `m_interpolateMotion`, Avian | high | 6b |
+| Rendering | Transform interpolation between fixed steps. `architecture.md` describes `TransformInterpolation`, but it is not implemented. | O3DE `m_interpolateMotion`, Avian | high | 6b (done) |
 | Colliders | Per-collider contact and rest offsets | O3DE `ColliderConfiguration` | high | 6c |
 | Colliders | Simulation-only and query-only colliders; disabling a collider without removing it | O3DE `m_isSimulated`, `m_isInSceneQueries`; Avian `ColliderDisabled` | high | 6c |
 | Bodies | Disabling a body without despawning it; starting asleep | O3DE `SetSimulationEnabled`, `m_startAsleep`; Avian `RigidBodyDisabled` | high | 6c |

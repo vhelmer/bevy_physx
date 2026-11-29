@@ -152,7 +152,7 @@ priorities.
 - **Exit:** every gap marked for Phase 6 in the gap analysis is closed or moved to
   Later with a reason. Each increment has headless tests, and lifecycle changes have
   leak checks.
-- **Status (2026-11-29): planned.**
+- **Status (2026-11-29): in progress.** 6a and 6b are done.
 
 ## Later and research
 
