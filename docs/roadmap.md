@@ -68,6 +68,11 @@ is in [architecture.md](architecture.md).
   addition, drives, joint state and correct release (fixes the inherited leak).
 - **Exit:** the articulation examples are ported, and joint and articulation
   lifecycle tests pass with no leaks.
+- **Status (2026-11-29): in progress.** All six rigid-body joint types support
+  local frames, break thresholds and breakage events. Revolute and D6 joints
+  support drives. Headless tests cover motion limits, drives and the native
+  constraint counts during removal, actor replacement and shutdown. Reduced-coordinate
+  articulations and their examples are next.
 
 ## Phase 4: GPU acceleration
 

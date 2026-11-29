@@ -53,6 +53,11 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
    fields), cooked in the background and used through `Collider::Mesh`, and
    `ColliderConstructor` for colliders from render meshes; needs `AssetPlugin`
  - the `mesh_colliders` example
+ - `FixedJoint` to lock two rigid bodies at their local frames, with optional force
+   and torque break thresholds and a `JointBroken` message and observer event
+ - `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` and
+   `D6Joint` with motion limits, native drives where supported, and the same break
+   thresholds and events as fixed joints
 
 ### Changed
 

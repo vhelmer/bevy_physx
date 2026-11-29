@@ -10,7 +10,8 @@ use bevy::math::{Isometry3d, Vec3};
 
 use super::convert;
 use super::{BackendError, BroadPhase, Physics, Solver};
-use crate::{ColliderMesh, CombineMode, PhysicsMaterial, RigidBody};
+use crate::joint::JointDescription;
+use crate::{ColliderMesh, CombineMode, JointBroken, PhysicsMaterial, RigidBody};
 use bevy::asset::AssetId;
 use bevy_physx5_sys as sys;
 
@@ -392,11 +393,33 @@ fn body_type(kind: RigidBody) -> u32 {
     }
 }
 
-/// A PhysX scene with its own CPU dispatcher, and the owner of every actor, shape and
-/// material in it. Bodies and shapes are keyed by the entity they represent.
+#[derive(Debug)]
+struct Joint {
+    bodies: [Entity; 2],
+    raw: Option<NonNull<sys::BpxJoint>>,
+    broken: bool,
+}
+
+impl Joint {
+    fn release(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            // SAFETY: this joint owns the handle and is released while both actors
+            // are live and the scene is exclusively borrowed.
+            unsafe { sys::bpx_joint_release(raw.as_ptr()) };
+        }
+    }
+}
+
+/// A PhysX scene with its own CPU dispatcher. Bodies, shapes and joints are keyed by
+/// the entities they represent.
 pub struct Scene {
     raw: NonNull<sys::BpxScene>,
     bodies: EntityHashMap<Body>,
+    joints: EntityHashMap<Joint>,
+    /// Includes joints still waiting for an actor to be created.
+    joints_by_body: EntityHashMap<EntityHashSet>,
+    dirty_joints: EntityHashSet,
+    joint_breaks_raw: Vec<u64>,
     shapes: EntityHashMap<Shape>,
     materials: HashMap<MaterialKey, Material>,
     /// One reference to each mesh; shapes hold their own.
@@ -457,6 +480,10 @@ impl Scene {
         Ok(Self {
             raw,
             bodies: EntityHashMap::default(),
+            joints: EntityHashMap::default(),
+            joints_by_body: EntityHashMap::default(),
+            dirty_joints: EntityHashSet::default(),
+            joint_breaks_raw: Vec::new(),
             shapes: EntityHashMap::default(),
             materials: HashMap::new(),
             meshes: HashMap::new(),
@@ -537,6 +564,102 @@ impl Scene {
         unsafe { sys::bpx_scene_rigid_actor_count(self.raw.as_ptr()) }
     }
 
+    // --- Joints -------------------------------------------------------------------
+
+    pub(crate) fn update_joint(&mut self, entity: Entity, bodies: Option<[Entity; 2]>) {
+        if let Some(mut joint) = self.joints.remove(&entity) {
+            joint.release();
+            for body in joint.bodies {
+                if let Some(joints) = self.joints_by_body.get_mut(&body) {
+                    joints.remove(&entity);
+                    if joints.is_empty() {
+                        self.joints_by_body.remove(&body);
+                    }
+                }
+            }
+        }
+
+        if let Some(bodies) = bodies {
+            for body in bodies {
+                self.joints_by_body.entry(body).or_default().insert(entity);
+            }
+            self.joints.insert(
+                entity,
+                Joint {
+                    bodies,
+                    raw: None,
+                    broken: false,
+                },
+            );
+            self.dirty_joints.insert(entity);
+        } else {
+            self.dirty_joints.remove(&entity);
+        }
+    }
+
+    pub(crate) fn take_dirty_joints(&mut self) -> EntityHashSet {
+        std::mem::take(&mut self.dirty_joints)
+    }
+
+    pub(crate) fn reconcile_joint(
+        &mut self,
+        entity: Entity,
+        desc: &JointDescription,
+    ) -> Result<(), BackendError> {
+        let joint = self
+            .joints
+            .get_mut(&entity)
+            .ok_or(BackendError::InvalidArgument)?;
+        if joint.broken || joint.raw.is_some() {
+            return Ok(());
+        }
+        let [a, b] = joint.bodies.map(|body| self.bodies.get(&body));
+        let (Some(a), Some(b)) = (a, b) else {
+            return Ok(());
+        };
+        if a.implicit || b.implicit {
+            return Ok(());
+        }
+        let desc = super::joint::descriptor(entity, desc);
+        let mut raw = ptr::null_mut();
+        // SAFETY: both actors are live in this exclusively borrowed scene, and
+        // the descriptor initializes the options selected by its kind, and it and
+        // the out-pointer remain valid for the call.
+        BackendError::check(unsafe {
+            sys::bpx_joint_create(
+                self.raw.as_ptr(),
+                a.raw.as_ptr(),
+                b.raw.as_ptr(),
+                &desc,
+                &mut raw,
+            )
+        })?;
+        joint.raw = Some(NonNull::new(raw).ok_or(BackendError::CreationFailed)?);
+        Ok(())
+    }
+
+    pub(crate) fn joint_breaks(&mut self) -> impl Iterator<Item = JointBroken> + '_ {
+        let raw = self.raw.as_ptr();
+        drain(&mut self.joint_breaks_raw, |out, capacity| {
+            // SAFETY: the scene is live and idle, and the buffer holds `capacity` entries.
+            unsafe { sys::bpx_scene_joint_breaks(raw, out, capacity) }
+        });
+        self.joint_breaks_raw.iter().filter_map(|&bits| {
+            let entity = Entity::try_from_bits(bits)?;
+            let joint = self.joints.get_mut(&entity)?;
+            if joint.broken || joint.raw.is_none() {
+                return None;
+            }
+            joint.broken = true;
+            let [body1, body2] = joint.bodies;
+            Some(JointBroken {
+                joint: entity,
+                body1,
+                body2,
+            })
+        })
+    }
+
     // --- Bodies -------------------------------------------------------------------
 
     pub fn body_kind(&self, entity: Entity) -> Option<RigidBody> {
@@ -584,6 +707,9 @@ impl Scene {
         if kind == RigidBody::Kinematic {
             self.kinematic.insert(entity);
         }
+        if !implicit && let Some(joints) = self.joints_by_body.get(&entity) {
+            self.dirty_joints.extend(joints);
+        }
         Ok(())
     }
 
@@ -592,12 +718,22 @@ impl Scene {
         &self.kinematic
     }
 
-    /// Releases the body of `entity` and its shapes. Returns the colliders that were
-    /// attached to it, so the caller can attach them elsewhere.
+    /// Releases the body of `entity`, its joints and its shapes. Returns the
+    /// colliders that were attached to it, so the caller can attach them elsewhere.
     pub fn release_body(&mut self, entity: Entity) -> Vec<Entity> {
         let Some(body) = self.bodies.remove(&entity) else {
             return Vec::new();
         };
+        if !body.implicit
+            && let Some(joints) = self.joints_by_body.get(&entity)
+        {
+            for joint in joints {
+                if let Some(joint) = self.joints.get_mut(joint) {
+                    joint.release();
+                }
+            }
+            self.dirty_joints.extend(joints);
+        }
         self.kinematic.remove(&entity);
         for collider in &body.colliders {
             if let Some(shape) = self.shapes.remove(collider) {
@@ -1331,8 +1467,12 @@ fn drain<T: Default + Clone>(buffer: &mut Vec<T>, mut copy: impl FnMut(*mut T, u
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        // Release order: actors (with their shapes), materials, the scene; `physics`
-        // is dropped afterwards as the last field.
+        // Release joints before actors (with their shapes), then release the
+        // remaining materials and meshes, the scene, and finally physics.
+        for (_, mut joint) in self.joints.drain() {
+            joint.release();
+        }
+        self.joints_by_body.clear();
         let bodies: Vec<Entity> = self.bodies.keys().copied().collect();
         for entity in bodies {
             self.release_body(entity);
@@ -1356,6 +1496,7 @@ impl fmt::Debug for Scene {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Scene")
             .field("bodies", &self.bodies.len())
+            .field("joints", &self.joints.len())
             .field("shapes", &self.shapes.len())
             .field("materials", &self.materials.len())
             .finish_non_exhaustive()

@@ -16,6 +16,7 @@ use bevy::math::Vec3;
 use bevy_physx5_sys as sys;
 
 mod convert;
+mod joint;
 mod scene;
 
 #[cfg(feature = "debug-render")]

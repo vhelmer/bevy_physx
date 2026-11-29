@@ -40,6 +40,7 @@ fn apps_release_their_physx_objects() {
         assert_eq!(object_counts(physics).scenes, baseline.scenes + 2);
 
         churn(&mut first, physics, &baseline);
+        joint_churn(&mut second, physics, &baseline);
     }
     {
         // Dropped with meshes still alive.
@@ -54,9 +55,56 @@ fn apps_release_their_physx_objects() {
     assert_eq!(after.convex_meshes, baseline.convex_meshes);
     assert_eq!(after.triangle_meshes, baseline.triangle_meshes);
     assert_eq!(after.height_fields, baseline.height_fields);
+    assert_eq!(after.constraints, baseline.constraints);
 
     // SAFETY: releases the reference acquired above, exactly once.
     unsafe { sys::bpx_physics_release(physics) };
+}
+
+fn joint_churn(app: &mut App, physics: *mut sys::BpxPhysics, baseline: &sys::BpxObjectCounts) {
+    let constraints = |app: &mut App| {
+        step(app, 1);
+        object_counts(physics).constraints - baseline.constraints
+    };
+    let a = app.world_mut().spawn(RigidBody::Static).id();
+    let b = app.world_mut().spawn(RigidBody::Dynamic).id();
+    let c = app.world_mut().spawn(RigidBody::Kinematic).id();
+    let first = app.world_mut().spawn(FixedJoint::new(a, b)).id();
+    let second = app.world_mut().spawn(RevoluteJoint::new(b, c)).id();
+    assert_eq!(constraints(app), 2);
+
+    // Swapping an endpoint leaves one constraint for that joint and moves its
+    // lifetime to the new actor.
+    app.world_mut().get_mut::<FixedJoint>(first).unwrap().body2 = c;
+    assert_eq!(constraints(app), 2);
+    app.world_mut().despawn(b);
+    assert_eq!(constraints(app), 1);
+    app.world_mut().despawn(second);
+    assert_eq!(constraints(app), 1);
+
+    // Both a failed and a successful type swap replace the native actor.
+    app.world_mut().entity_mut(c).insert(RigidBody::Static);
+    assert_eq!(constraints(app), 0);
+    app.world_mut().entity_mut(c).insert(RigidBody::Dynamic);
+    assert_eq!(constraints(app), 1);
+
+    app.world_mut().entity_mut(first).remove::<FixedJoint>();
+    assert_eq!(constraints(app), 0);
+
+    let joint = app.world_mut().spawn(FixedJoint::new(a, c)).id();
+    assert_eq!(constraints(app), 1);
+    app.world_mut().despawn(joint);
+    assert_eq!(constraints(app), 0);
+
+    // Drop the app with every kind still live to check the scene shutdown order.
+    app.world_mut().spawn(FixedJoint::new(a, c));
+    app.world_mut().spawn(RevoluteJoint::new(a, c));
+    app.world_mut().spawn(PrismaticJoint::new(a, c));
+    app.world_mut().spawn(SphericalJoint::new(a, c));
+    app.world_mut().spawn(DistanceJoint::new(a, c));
+    app.world_mut().spawn(D6Joint::new(a, c));
+    assert_eq!(constraints(app), 6);
+    assert_eq!(stats(app).physx_reports, 0);
 }
 
 /// Creates, changes and destroys bodies and colliders in every supported way, checking

@@ -107,6 +107,7 @@ public:
     std::vector<BpxContactEvent> contacts;
     std::vector<BpxContactPoint> points;
     std::vector<BpxTriggerEvent> triggers;
+    std::vector<uint64_t> jointBreaks;
 
     // Shapes released since the last step, with their user data and their actor's.
     // PhysX reports lost touches of removed shapes with dangling pointers, so they are
@@ -119,6 +120,7 @@ public:
         contacts.clear();
         points.clear();
         triggers.clear();
+        jointBreaks.clear();
     }
 
     void recordRemoved(const PxShape* shape, const PxRigidActor& actor) {
@@ -127,7 +129,15 @@ public:
 
     void onSleep(PxActor** actors, PxU32 count) override { record(actors, count, 1); }
     void onWake(PxActor** actors, PxU32 count) override { record(actors, count, 0); }
-    void onConstraintBreak(PxConstraintInfo*, PxU32) override {}
+    void onConstraintBreak(PxConstraintInfo* constraints, PxU32 count) override {
+        for (PxU32 i = 0; i < count; ++i) {
+            const PxConstraintInfo& info = constraints[i];
+            if (info.type == PxConstraintExtIDs::eJOINT && info.externalReference != nullptr) {
+                const auto* joint = static_cast<const PxJoint*>(info.externalReference);
+                jointBreaks.push_back(userData(joint->userData));
+            }
+        }
+    }
     void onAdvance(const PxRigidBody* const*, const PxTransform*, const PxU32) override {}
 
     void onContact(const PxContactPairHeader&, const PxContactPair* pairs, PxU32 count) override {
@@ -374,6 +384,7 @@ extern "C" void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCo
     out_counts->convex_meshes = p.getNbConvexMeshes();
     out_counts->triangle_meshes = p.getNbTriangleMeshes();
     out_counts->height_fields = p.getNbHeightFields();
+    out_counts->constraints = p.getNbConstraints();
 }
 
 extern "C" bool bpx_physics_pop_error(BpxPhysics* physics, BpxErrorReport* out_report) {
@@ -631,6 +642,10 @@ extern "C" uint32_t bpx_scene_trigger_events(BpxScene* scene, BpxTriggerEvent* o
     return scene == nullptr ? 0 : copyEvents(scene->events.triggers, out, capacity);
 }
 
+extern "C" uint32_t bpx_scene_joint_breaks(BpxScene* scene, uint64_t* out, uint32_t capacity) {
+    return scene == nullptr ? 0 : copyEvents(scene->events.jointBreaks, out, capacity);
+}
+
 // ---------------------------------------------------------------------------
 // Actors and shapes
 // ---------------------------------------------------------------------------
@@ -705,6 +720,30 @@ PxRigidDynamic* asDynamic(BpxActor* actor) {
 bool isKinematic(const PxRigidBody& body) {
     return body.getRigidBodyFlags().isSet(PxRigidBodyFlag::eKINEMATIC);
 }
+
+void wakeJointActor(PxRigidActor* actor) {
+    PxRigidDynamic* body = actor != nullptr ? actor->is<PxRigidDynamic>() : nullptr;
+    if (body != nullptr && body->getScene() != nullptr && !isKinematic(*body)) {
+        body->wakeUp();
+    }
+}
+
+void wakeConstrainedActors(const PxRigidActor& actor) {
+    PxConstraint* constraints[16];
+    const PxU32 total = actor.getNbConstraints();
+    for (PxU32 start = 0; start < total; start += 16) {
+        const PxU32 n = actor.getConstraints(constraints, 16, start);
+        for (PxU32 i = 0; i < n; ++i) {
+            const PxConstraint& constraint = *constraints[i];
+            if (constraint.getFlags().isSet(PxConstraintFlag::eBROKEN)) continue;
+            PxRigidActor* a = nullptr;
+            PxRigidActor* b = nullptr;
+            constraint.getActors(a, b);
+            wakeJointActor(a == &actor ? b : a);
+        }
+    }
+}
+
 // Geometry PhysX can compute mass for and simulate on dynamic bodies.
 bool hasVolume(PxGeometryType::Enum type) {
     return type != PxGeometryType::ePLANE && type != PxGeometryType::eTRIANGLEMESH &&
@@ -717,6 +756,9 @@ extern "C" BpxStatus bpx_actor_set_global_pose(BpxActor* actor, BpxTransform pos
     const PxRigidBody* body = asBody(actor);
     if (body != nullptr && isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
     px(actor)->setGlobalPose(toPx(pose), wake);
+    // PhysX ignores `wake` on a static actor. Its joint must still respond to the
+    // new pose when the other endpoint is asleep.
+    if (wake && body == nullptr) wakeConstrainedActors(*px(actor));
     return BPX_OK;
 }
 
@@ -931,6 +973,235 @@ extern "C" BpxStatus bpx_actor_is_sleeping(const BpxActor* actor, bool* out_slee
     if (body == nullptr || out_sleeping == nullptr) return BPX_ERR_INVALID_ARGUMENT;
     *out_sleeping = body->isSleeping();
     return BPX_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Joints
+// ---------------------------------------------------------------------------
+
+namespace {
+bool validBounds(float min, float max) {
+    return isFinite(min) && isFinite(max) && min <= max && isFinite(max - min);
+}
+
+bool validAngles(float min, float max, float bound) {
+    return validBounds(min, max) && min > -bound && max < bound;
+}
+
+bool nonnegative(float v) { return isFinite(v) && v >= 0.0f; }
+
+constexpr PxD6Axis::Enum kD6Axes[] = {
+    PxD6Axis::eX, PxD6Axis::eY, PxD6Axis::eZ, PxD6Axis::eTWIST, PxD6Axis::eSWING1, PxD6Axis::eSWING2,
+};
+constexpr PxD6Motion::Enum kD6Motions[] = {PxD6Motion::eLOCKED, PxD6Motion::eLIMITED, PxD6Motion::eFREE};
+constexpr PxD6Drive::Enum kD6Drives[] = {
+    PxD6Drive::eX, PxD6Drive::eY, PxD6Drive::eZ, PxD6Drive::eTWIST, PxD6Drive::eSWING1, PxD6Drive::eSWING2,
+};
+constexpr size_t kD6Twist = 3, kD6SwingY = 4, kD6SwingZ = 5;
+
+bool validD6Drive(const BpxD6Drive& drive) {
+    return !drive.enabled ||
+           (nonnegative(drive.stiffness) && nonnegative(drive.damping) && nonnegative(drive.force_limit));
+}
+
+bool validD6Swing(const BpxD6AxisMotion& swing, const BpxD6AxisMotion& other) {
+    if (swing.mode != BPX_D6_LIMITED) return true;
+    if (other.mode != BPX_D6_FREE) return validAngles(swing.min, swing.max, PxPi);
+    // PhysX uses a dual cone for a single limit with the other swing free.
+    return swing.min == -swing.max && swing.max > 0.0f && swing.max < PxPiDivTwo;
+}
+
+bool validD6(const BpxD6JointOptions& d) {
+    if (!isValid(d.drive_pose) || !isFinite(d.drive_linear_velocity) || !isFinite(d.drive_angular_velocity) ||
+        !validD6Drive(d.slerp_drive)) {
+        return false;
+    }
+    for (size_t i = 0; i < BPX_D6_AXIS_COUNT; ++i) {
+        const BpxD6AxisMotion& motion = d.motion[i];
+        const BpxD6Drive& drive = d.drives[i];
+        if (motion.mode > BPX_D6_FREE || !validD6Drive(drive) ||
+            (drive.enabled && motion.mode == BPX_D6_LOCKED) ||
+            (d.slerp_drive.enabled && i >= kD6Twist && (motion.mode == BPX_D6_LOCKED || drive.enabled))) {
+            return false;
+        }
+        if (motion.mode == BPX_D6_LIMITED && i < kD6Twist && !validBounds(motion.min, motion.max)) {
+            return false;
+        }
+    }
+    const BpxD6AxisMotion& twist = d.motion[kD6Twist];
+    return (twist.mode != BPX_D6_LIMITED || validAngles(twist.min, twist.max, PxTwoPi)) &&
+           validD6Swing(d.motion[kD6SwingY], d.motion[kD6SwingZ]) &&
+           validD6Swing(d.motion[kD6SwingZ], d.motion[kD6SwingY]);
+}
+
+PxD6JointDrive toPxDrive(const BpxD6Drive& drive) {
+    return PxD6JointDrive(drive.stiffness, drive.damping, drive.force_limit, drive.acceleration);
+}
+
+void configureD6(PxD6Joint& joint, const BpxD6JointOptions& d, const PxTolerancesScale& scale) {
+    joint.setAngularDriveConfig(d.slerp_drive.enabled ? PxD6AngularDriveConfig::eSLERP
+                                                     : PxD6AngularDriveConfig::eSWING_TWIST);
+    for (size_t i = 0; i < BPX_D6_AXIS_COUNT; ++i) {
+        const BpxD6AxisMotion& motion = d.motion[i];
+        joint.setMotion(kD6Axes[i], kD6Motions[motion.mode]);
+        if (motion.mode == BPX_D6_LIMITED && i < kD6Twist) {
+            joint.setLinearLimit(kD6Axes[i], PxJointLinearLimitPair(scale, motion.min, motion.max));
+        }
+        if (d.drives[i].enabled) joint.setDrive(kD6Drives[i], toPxDrive(d.drives[i]));
+    }
+    const BpxD6AxisMotion& twist = d.motion[kD6Twist];
+    if (twist.mode == BPX_D6_LIMITED) joint.setTwistLimit(PxJointAngularLimitPair(twist.min, twist.max));
+
+    const BpxD6AxisMotion& y = d.motion[kD6SwingY];
+    const BpxD6AxisMotion& z = d.motion[kD6SwingZ];
+    const bool limitY = y.mode == BPX_D6_LIMITED;
+    const bool limitZ = z.mode == BPX_D6_LIMITED;
+    if ((limitY && z.mode == BPX_D6_FREE) || (limitZ && y.mode == BPX_D6_FREE)) {
+        joint.setSwingLimit(PxJointLimitCone(limitY ? y.max : PxPiDivTwo, limitZ ? z.max : PxPiDivTwo));
+    } else if (limitY || limitZ) {
+        joint.setPyramidSwingLimit(PxJointLimitPyramid(limitY ? y.min : 0.0f, limitY ? y.max : 0.0f,
+                                                        limitZ ? z.min : 0.0f, limitZ ? z.max : 0.0f));
+    }
+    if (d.slerp_drive.enabled) joint.setDrive(PxD6Drive::eSLERP, toPxDrive(d.slerp_drive));
+    joint.setDrivePosition(toPx(d.drive_pose), false);
+    joint.setDriveVelocity(toPx(d.drive_linear_velocity), toPx(d.drive_angular_velocity), false);
+}
+
+BpxStatus createJoint(PxPhysics& physics, PxRigidActor* a, PxRigidActor* b, const BpxJointDesc& desc,
+                      PxJoint*& joint) {
+    const PxTransform f0 = toPx(desc.base.local_frame0);
+    const PxTransform f1 = toPx(desc.base.local_frame1);
+    switch (desc.kind) {
+        case BPX_JOINT_FIXED:
+            joint = PxFixedJointCreate(physics, a, f0, b, f1);
+            break;
+        case BPX_JOINT_REVOLUTE: {
+            const BpxRevoluteJointOptions& r = desc.options.revolute;
+            if ((r.limit.enabled && !validAngles(r.limit.min, r.limit.max, PxTwoPi)) ||
+                (r.drive_enabled && (!isFinite(r.target_velocity) || !nonnegative(r.torque_limit)))) {
+                return BPX_ERR_INVALID_ARGUMENT;
+            }
+            PxRevoluteJoint* revolute = PxRevoluteJointCreate(physics, a, f0, b, f1);
+            joint = revolute;
+            if (revolute == nullptr) break;
+            if (r.limit.enabled) {
+                revolute->setLimit(PxJointAngularLimitPair(r.limit.min, r.limit.max));
+                revolute->setRevoluteJointFlag(PxRevoluteJointFlag::eLIMIT_ENABLED, true);
+            }
+            if (r.drive_enabled) {
+                revolute->setDriveVelocity(r.target_velocity, false);
+                revolute->setDriveForceLimit(r.torque_limit);
+                revolute->setRevoluteJointFlag(PxRevoluteJointFlag::eDRIVE_FREESPIN, r.free_spin);
+                revolute->setRevoluteJointFlag(PxRevoluteJointFlag::eDRIVE_ENABLED, true);
+            }
+            break;
+        }
+        case BPX_JOINT_PRISMATIC: {
+            const BpxJointRange& limit = desc.options.prismatic;
+            if (limit.enabled && !validBounds(limit.min, limit.max)) return BPX_ERR_INVALID_ARGUMENT;
+            PxPrismaticJoint* prismatic = PxPrismaticJointCreate(physics, a, f0, b, f1);
+            joint = prismatic;
+            if (prismatic != nullptr && limit.enabled) {
+                prismatic->setLimit(PxJointLinearLimitPair(physics.getTolerancesScale(), limit.min, limit.max));
+                prismatic->setPrismaticJointFlag(PxPrismaticJointFlag::eLIMIT_ENABLED, true);
+            }
+            break;
+        }
+        case BPX_JOINT_SPHERICAL: {
+            const BpxSphericalJointOptions& s = desc.options.spherical;
+            const PxJointLimitCone cone(s.y_angle, s.z_angle);
+            if (s.cone_enabled && !cone.isValid()) return BPX_ERR_INVALID_ARGUMENT;
+            PxSphericalJoint* spherical = PxSphericalJointCreate(physics, a, f0, b, f1);
+            joint = spherical;
+            if (spherical != nullptr && s.cone_enabled) {
+                spherical->setLimitCone(cone);
+                spherical->setSphericalJointFlag(PxSphericalJointFlag::eLIMIT_ENABLED, true);
+            }
+            break;
+        }
+        case BPX_JOINT_DISTANCE: {
+            const BpxDistanceJointOptions& d = desc.options.distance;
+            if (!isPositive(d.tolerance) || (d.min_enabled && !nonnegative(d.min_distance)) ||
+                (d.max_enabled && !nonnegative(d.max_distance)) ||
+                (d.min_enabled && d.max_enabled && d.min_distance > d.max_distance) ||
+                (d.spring_enabled && (!nonnegative(d.stiffness) || !nonnegative(d.damping)))) {
+                return BPX_ERR_INVALID_ARGUMENT;
+            }
+            PxDistanceJoint* distance = PxDistanceJointCreate(physics, a, f0, b, f1);
+            joint = distance;
+            if (distance == nullptr) break;
+            if (d.min_enabled) distance->setMinDistance(d.min_distance);
+            if (d.max_enabled) distance->setMaxDistance(d.max_distance);
+            if (d.spring_enabled) {
+                distance->setStiffness(d.stiffness);
+                distance->setDamping(d.damping);
+            }
+            distance->setTolerance(d.tolerance);
+            distance->setDistanceJointFlag(PxDistanceJointFlag::eMIN_DISTANCE_ENABLED, d.min_enabled);
+            distance->setDistanceJointFlag(PxDistanceJointFlag::eMAX_DISTANCE_ENABLED, d.max_enabled);
+            distance->setDistanceJointFlag(PxDistanceJointFlag::eSPRING_ENABLED, d.spring_enabled);
+            break;
+        }
+        case BPX_JOINT_D6: {
+            const BpxD6JointOptions& d = desc.options.d6;
+            if (!validD6(d)) return BPX_ERR_INVALID_ARGUMENT;
+            PxD6Joint* d6 = PxD6JointCreate(physics, a, f0, b, f1);
+            joint = d6;
+            if (d6 != nullptr) configureD6(*d6, d, physics.getTolerancesScale());
+            break;
+        }
+        default:
+            return BPX_ERR_INVALID_ARGUMENT;
+    }
+    return joint != nullptr ? BPX_OK : BPX_ERR_CREATION_FAILED;
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_joint_create(BpxScene* scene, BpxActor* actor0, BpxActor* actor1,
+                                      const BpxJointDesc* desc, BpxJoint** out_joint) {
+    if (scene == nullptr || actor0 == nullptr || actor1 == nullptr || actor0 == actor1 || desc == nullptr ||
+        out_joint == nullptr) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    PxRigidActor* a = px(actor0);
+    PxRigidActor* b = px(actor1);
+    const BpxFixedJointDesc& base = desc->base;
+    if (a->getScene() != scene->scene || b->getScene() != scene->scene ||
+        (!a->is<PxRigidBody>() && !b->is<PxRigidBody>()) ||
+        !isValid(base.local_frame0) || !isValid(base.local_frame1) ||
+        !nonnegative(base.break_force) || !nonnegative(base.break_torque)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+
+    PxJoint* joint = nullptr;
+    const BpxStatus status = createJoint(*scene->owner->physics, a, b, *desc, joint);
+    if (status != BPX_OK) return status;
+    joint->userData = reinterpret_cast<void*>(static_cast<uintptr_t>(base.user_data));
+    joint->setBreakForce(base.break_force, base.break_torque);
+    wakeJointActor(a);
+    wakeJointActor(b);
+    *out_joint = reinterpret_cast<BpxJoint*>(joint);
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_fixed_joint_create(BpxScene* scene, BpxActor* actor0, BpxActor* actor1,
+                                             const BpxFixedJointDesc* desc, BpxJoint** out_joint) {
+    if (desc == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    BpxJointDesc joint{};
+    joint.base = *desc;
+    joint.kind = BPX_JOINT_FIXED;
+    return bpx_joint_create(scene, actor0, actor1, &joint, out_joint);
+}
+
+extern "C" void bpx_joint_release(BpxJoint* raw) {
+    if (raw == nullptr) return;
+    auto* joint = reinterpret_cast<PxJoint*>(raw);
+    PxRigidActor* a = nullptr;
+    PxRigidActor* b = nullptr;
+    joint->getActors(a, b);
+    joint->release();
+    wakeJointActor(a);
+    wakeJointActor(b);
 }
 
 namespace {

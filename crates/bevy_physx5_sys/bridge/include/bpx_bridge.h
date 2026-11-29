@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 7u
+#define BPX_BRIDGE_ABI_VERSION 8u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -110,6 +110,7 @@ typedef struct BpxObjectCounts {
     uint32_t convex_meshes;
     uint32_t triangle_meshes;
     uint32_t height_fields;
+    uint32_t constraints;
 } BpxObjectCounts;
 
 void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCounts* out_counts);
@@ -288,6 +289,8 @@ typedef struct BpxTriggerEvent {
 uint32_t bpx_scene_contact_events(BpxScene* scene, BpxContactEvent* out, uint32_t capacity);
 uint32_t bpx_scene_contact_points(BpxScene* scene, BpxContactPoint* out, uint32_t capacity);
 uint32_t bpx_scene_trigger_events(BpxScene* scene, BpxTriggerEvent* out, uint32_t capacity);
+/* User data of joints that broke in the last step; same buffer contract. */
+uint32_t bpx_scene_joint_breaks(BpxScene* scene, uint64_t* out, uint32_t capacity);
 
 /* What the debug visualization draws. */
 #define BPX_DEBUG_COLLISION_SHAPES (1u << 0)
@@ -432,6 +435,114 @@ BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3 torque, ui
 BpxStatus bpx_actor_wake_up(BpxActor* actor);
 BpxStatus bpx_actor_put_to_sleep(BpxActor* actor);
 BpxStatus bpx_actor_is_sleeping(const BpxActor* actor, bool* out_sleeping);
+
+/* ------------------------------------------------------------------------- */
+/* Joints                                                                    */
+/* ------------------------------------------------------------------------- */
+
+typedef struct BpxJoint BpxJoint;
+
+typedef struct BpxFixedJointDesc {
+    BpxTransform local_frame0;
+    BpxTransform local_frame1;
+    float break_force;
+    float break_torque;
+    uint64_t user_data;
+} BpxFixedJointDesc;
+
+/* Both actors must be distinct and in this scene, with at least one rigid dynamic
+ * actor (which may be kinematic). Frames are relative to the corresponding actor. */
+BpxStatus bpx_fixed_joint_create(BpxScene* scene, BpxActor* actor0, BpxActor* actor1,
+                                 const BpxFixedJointDesc* desc, BpxJoint** out_joint);
+
+#define BPX_JOINT_FIXED 0u
+#define BPX_JOINT_REVOLUTE 1u
+#define BPX_JOINT_PRISMATIC 2u
+#define BPX_JOINT_SPHERICAL 3u
+#define BPX_JOINT_DISTANCE 4u
+#define BPX_JOINT_D6 5u
+
+typedef struct BpxJointRange {
+    float min;
+    float max;
+    bool enabled;
+} BpxJointRange;
+
+typedef struct BpxRevoluteJointOptions {
+    BpxJointRange limit;
+    float target_velocity;
+    float torque_limit;
+    bool drive_enabled;
+    bool free_spin;
+} BpxRevoluteJointOptions;
+
+typedef struct BpxSphericalJointOptions {
+    float y_angle;
+    float z_angle;
+    bool cone_enabled;
+} BpxSphericalJointOptions;
+
+typedef struct BpxDistanceJointOptions {
+    float min_distance;
+    float max_distance;
+    float tolerance;
+    float stiffness;
+    float damping;
+    bool min_enabled;
+    bool max_enabled;
+    bool spring_enabled;
+} BpxDistanceJointOptions;
+
+#define BPX_D6_LOCKED 0u
+#define BPX_D6_LIMITED 1u
+#define BPX_D6_FREE 2u
+#define BPX_D6_AXIS_COUNT 6u
+
+typedef struct BpxD6AxisMotion {
+    uint32_t mode; /* BPX_D6_LOCKED, BPX_D6_LIMITED or BPX_D6_FREE */
+    float min;
+    float max;
+} BpxD6AxisMotion;
+
+typedef struct BpxD6Drive {
+    float stiffness;
+    float damping;
+    float force_limit;
+    bool enabled;
+    bool acceleration;
+} BpxD6Drive;
+
+typedef struct BpxD6JointOptions {
+    /* X, Y, Z, twist around X, swing around Y, swing around Z. */
+    BpxD6AxisMotion motion[BPX_D6_AXIS_COUNT];
+    BpxD6Drive drives[BPX_D6_AXIS_COUNT];
+    BpxD6Drive slerp_drive;
+    BpxTransform drive_pose;
+    BpxVec3 drive_linear_velocity;
+    BpxVec3 drive_angular_velocity;
+} BpxD6JointOptions;
+
+typedef union BpxJointOptions {
+    BpxRevoluteJointOptions revolute;
+    BpxJointRange prismatic;
+    BpxSphericalJointOptions spherical;
+    BpxDistanceJointOptions distance;
+    BpxD6JointOptions d6;
+} BpxJointOptions;
+
+typedef struct BpxJointDesc {
+    BpxFixedJointDesc base;
+    uint32_t kind; /* BPX_JOINT_* */
+    /* Initialize the option matching kind. Fixed joints ignore this field. */
+    BpxJointOptions options;
+} BpxJointDesc;
+
+/* Actor and frame requirements are the same as for bpx_fixed_joint_create. */
+BpxStatus bpx_joint_create(BpxScene* scene, BpxActor* actor0, BpxActor* actor1,
+                           const BpxJointDesc* desc, BpxJoint** out_joint);
+
+/* Release the joint before releasing either of its actors or the scene. */
+void bpx_joint_release(BpxJoint* joint);
 
 #define BPX_GEOMETRY_SPHERE 0u  /* params[0] = radius */
 #define BPX_GEOMETRY_BOX 1u     /* params[0..3] = half extents */

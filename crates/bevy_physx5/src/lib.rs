@@ -42,6 +42,7 @@ mod debug;
 mod diagnostics;
 mod dynamics;
 mod events;
+mod joint;
 mod layers;
 mod material;
 mod mesh;
@@ -64,6 +65,10 @@ pub use events::{
     CollidingEntities, CollisionEnded, CollisionEvents, CollisionStarted, ContactPoint,
     ContactsReported, ReportContacts, SensorEntered, SensorExited,
 };
+pub use joint::{
+    D6Axis, D6Drive, D6Joint, D6Motion, DistanceJoint, FixedJoint, JointBroken, JointLimit,
+    JointSpring, PrismaticJoint, RevoluteDrive, RevoluteJoint, SphericalJoint, SwingCone,
+};
 pub use layers::{CollisionLayers, LayerMask, PhysicsLayer};
 pub use material::{CombineMode, DefaultMaterial, PhysicsMaterial};
 pub use mesh::{ColliderConstructor, ColliderMesh, ColliderMeshKind};
@@ -76,13 +81,14 @@ pub mod prelude {
         AngularDamping, AngularInertia, AngularVelocity, BroadPhase, Ccd, CenterOfMass, Collider,
         ColliderConstructor, ColliderDensity, ColliderMesh, ColliderMeshKind, ColliderOf,
         CollidingEntities, CollisionEnded, CollisionEvents, CollisionLayers, CollisionStarted,
-        CombineMode, ConstantForce, ConstantTorque, ContactsReported, DefaultMaterial, Gravity,
-        GravityScale, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
-        MaxLinearSpeed, PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError,
-        PhysicsLayer, PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats,
-        PhysicsSystems, QueryFilter, RayCast, RayHit, ReportContacts, RigidBody, Sensor,
-        SensorEntered, SensorExited, ShapeHit, SleepThreshold, Sleeping, Solver, SpatialQuery,
-        SpeculativeCcd,
+        CombineMode, ConstantForce, ConstantTorque, ContactsReported, D6Axis, D6Drive, D6Joint,
+        D6Motion, DefaultMaterial, DistanceJoint, FixedJoint, Gravity, GravityScale, JointBroken,
+        JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass,
+        MaxAngularSpeed, MaxLinearSpeed, PhysicsDiagnosticsPlugin, PhysicsEntityCommands,
+        PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats,
+        PhysicsSystems, PrismaticJoint, QueryFilter, RayCast, RayHit, ReportContacts,
+        RevoluteDrive, RevoluteJoint, RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit,
+        SleepThreshold, Sleeping, Solver, SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -212,6 +218,14 @@ impl Plugin for PhysicsPlugin {
             .add_message::<SensorEntered>()
             .add_message::<SensorExited>()
             .add_message::<ContactsReported>()
+            .register_type::<FixedJoint>()
+            .register_type::<RevoluteJoint>()
+            .register_type::<PrismaticJoint>()
+            .register_type::<SphericalJoint>()
+            .register_type::<DistanceJoint>()
+            .register_type::<D6Joint>()
+            .register_type::<JointBroken>()
+            .add_message::<JointBroken>()
             .register_type::<GravityScale>()
             .register_type::<SleepThreshold>()
             .register_type::<ConstantForce>()
@@ -221,6 +235,7 @@ impl Plugin for PhysicsPlugin {
             .init_resource::<DefaultMaterial>()
             .init_resource::<PhysicsStats>()
             .init_resource::<sync::PendingChanges>()
+            .init_resource::<joint::PendingJoints>()
             .init_resource::<sync::LastReadback>()
             .init_resource::<dynamics::BodyCommands>()
             .insert_resource(PhysicsBackend {
@@ -236,7 +251,11 @@ impl Plugin for PhysicsPlugin {
         app.add_systems(
             PhysicsSchedule,
             (
-                (sync::apply_pending_changes, sync::apply_body_properties)
+                (
+                    sync::apply_pending_changes,
+                    sync::apply_body_properties,
+                    joint::reconcile_joints,
+                )
                     .chain()
                     .in_set(PhysicsSystems::Prepare),
                 (sync_gravity, sync::write_user_changes, sync::write_forces)
@@ -244,7 +263,12 @@ impl Plugin for PhysicsPlugin {
                     .in_set(PhysicsSystems::WriteBackend),
                 step_simulation.in_set(PhysicsSystems::Step),
                 sync::read_active_bodies.in_set(PhysicsSystems::ReadBackend),
-                (report_physx_errors, events::emit_events).in_set(PhysicsSystems::Events),
+                (
+                    report_physx_errors,
+                    events::emit_events,
+                    joint::emit_joint_breaks,
+                )
+                    .in_set(PhysicsSystems::Events),
             ),
         );
     }

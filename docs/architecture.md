@@ -98,7 +98,7 @@ components fill in defaults.
 | Events | `CollisionEvents` and `ReportContacts` (opt-in markers on colliders), `CollidingEntities` (maintained by physics) |
 | Forces | `ConstantForce` and `ConstantTorque` for persistent forces. Impulses are one-shot commands (`commands.entity(e).apply_impulse(..)`) and are never re-applied. |
 | Sleep | `Sleeping` (read-only marker maintained by physics), `SleepThreshold`, and the `WakeUp` / `PutToSleep` commands |
-| Joints | A joint is its own entity holding `FixedJoint`, `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` or `D6Joint`, each with `body1`/`body2` entities, local frames, limits, drives and break force |
+| Joints | A joint is its own entity holding one of `FixedJoint`, `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` or `D6Joint`. All have two body references, local frames and break thresholds. Revolute and D6 joints expose drives, and distance joints can use a spring. |
 | Articulations | `Articulation` on the root, `ArticulationLink` and `ArticulationJoint` on links, with the parent expressed through a Bevy **relationship**, so links can arrive over several ticks |
 | Controllers | `CharacterController` (PxController) with a move-and-slide command API |
 | Vehicles | Later: Vehicle2 SDK components |
@@ -146,13 +146,19 @@ Rules:
 
 Lifecycle is reconciliation of dirty entities (ADR 0005). Component hooks
 (`on_discard` on `RigidBody`, `Collider`, `ColliderDensity`, `PhysicsMaterial`, and
-later the joint components), observers on `ChildOf`, and change filters do no FFI
-work. They only mark entities in a `PendingChanges` resource. `PhysicsSystems::Prepare`
-then compares the ECS state of each dirty entity with the backend, in a fixed order:
-bodies (release, create, change type), then colliders (detach, re-resolve the body,
-attach), then mass and motion properties, and later joints and articulations. Despawn, component removal,
-type changes and re-parenting all go through the same path. This decouples FFI timing
-from ECS storage timing.
+joint components), observers on `ChildOf`, and change filters mark entities for
+reconciliation. `PhysicsSystems::Prepare` compares the ECS state of each dirty
+entity with the backend in this order. It processes bodies (release, create,
+change type), colliders (detach, re-resolve the body, attach), mass and motion
+properties, then joints. Articulations follow in a later increment. Despawn,
+component removal, type changes and re-parenting go through the same path. This
+decouples FFI timing from ECS storage timing.
+
+The backend indexes joints by both endpoint entities, including joints waiting for
+an explicit rigid body. It releases native joints before releasing an endpoint
+actor, then reconciles those joints against any recreated actors. A change to a
+static actor's pose wakes dynamic bodies connected to it by an active joint. A
+broken joint stays broken until its component changes.
 
 ## Schedule
 
@@ -170,7 +176,7 @@ this order:
    velocities and the `Sleeping` markers only for bodies that moved or changed state.
 5. **`Events`**: drain the bridge's event buffers into `Message`s and entity-targeted
    observer events (`CollisionStarted`, `CollisionEnded`, `SensorEntered`,
-   `SensorExited`, `ContactsReported`, and later `JointBroken`).
+   `SensorExited`, `ContactsReported`, and `JointBroken`).
 
 Users order their own systems against these sets. A later, optional
 **overlapped step** runs `simulate` at the end of one fixed tick and `fetchResults`
@@ -210,6 +216,8 @@ See ADR 0006.
 - Events are opt-in per collider (`CollisionEvents`, `ReportContacts`). Sensors always
   report. Each event is a `Message` once per pair and an `EntityEvent` on each
   participating collider that still exists, which sees itself as `collider1`.
+- The bridge also buffers the entity bits of broken joints. Each break yields a
+  `JointBroken` message and an entity event targeting the joint entity.
 - Per-pair user hooks (`PxSimulationFilterCallback`, contact modification) are opt-in.
   They are `Send + Sync` Rust callbacks with no `World` access, and they are
   documented as running on PhysX worker threads.
