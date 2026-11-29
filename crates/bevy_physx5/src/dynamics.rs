@@ -161,8 +161,8 @@ pub(crate) struct BodyCommands(pub(crate) Vec<(Entity, BodyCommand)>);
 
 /// Physics operations on an entity through [`Commands`].
 ///
-/// They act on dynamic bodies only and are applied once, in the next physics step.
-/// Impulses wake the body.
+/// Commands are applied once in the next physics step. Impulse and sleep commands
+/// act on dynamic bodies. Impulses wake the body.
 pub trait PhysicsEntityCommands {
     /// Changes the linear momentum by `impulse` (world space, applied at the center of
     /// mass).
@@ -171,6 +171,10 @@ pub trait PhysicsEntityCommands {
     fn apply_angular_impulse(&mut self, impulse: Vec3) -> &mut Self;
     fn wake_up(&mut self) -> &mut Self;
     fn put_to_sleep(&mut self) -> &mut Self;
+
+    /// Requests a world-space displacement for a [`CharacterController`](crate::CharacterController).
+    /// Multiple requests for one entity in a tick are summed before resolving collisions.
+    fn move_character(&mut self, displacement: Vec3) -> &mut Self;
 }
 
 impl PhysicsEntityCommands for EntityCommands<'_> {
@@ -188,6 +192,10 @@ impl PhysicsEntityCommands for EntityCommands<'_> {
 
     fn put_to_sleep(&mut self) -> &mut Self {
         queue(self, BodyCommand::PutToSleep)
+    }
+
+    fn move_character(&mut self, displacement: Vec3) -> &mut Self {
+        crate::controller::queue_move(self, displacement)
     }
 }
 

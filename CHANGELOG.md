@@ -65,6 +65,8 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
  - `articulation` and `test_articulation_drives` examples
  - optional `gpu` feature for CUDA dynamics and broad phase, with `GpuMode` scene
    selection, CPU fallback and `PhysicsStats::gpu_active`
+ - upright capsule `CharacterController` with one-shot world-space movement
+   commands, collision layers, movement results and a keyboard-controlled example
 
 ### Changed
 

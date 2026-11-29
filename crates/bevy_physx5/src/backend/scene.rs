@@ -19,6 +19,7 @@ use bevy::asset::AssetId;
 use bevy_physx5_sys as sys;
 
 mod articulation;
+mod controller;
 pub(crate) use articulation::{ArticulationNode, DesiredArticulation};
 
 /// Parameters for [`Scene::new`].
@@ -427,6 +428,7 @@ pub struct Scene {
     gpu_active: bool,
     direct_gpu_active: bool,
     bodies: EntityHashMap<Body>,
+    controllers: EntityHashMap<controller::NativeController>,
     articulations: EntityHashMap<articulation::NativeArticulation>,
     articulation_states_raw: Vec<sys::BpxArticulationJointState>,
     articulation_states: Vec<(Entity, ArticulationJointState)>,
@@ -509,6 +511,7 @@ impl Scene {
             gpu_active,
             direct_gpu_active,
             bodies: EntityHashMap::default(),
+            controllers: EntityHashMap::default(),
             articulations: EntityHashMap::default(),
             articulation_states_raw: Vec::new(),
             articulation_states: Vec::new(),
@@ -1539,6 +1542,7 @@ impl Drop for Scene {
         }
         self.joints_by_body.clear();
         self.release_all_articulations();
+        self.release_all_controllers();
         let bodies: Vec<Entity> = self.bodies.keys().copied().collect();
         for entity in bodies {
             self.release_body(entity);

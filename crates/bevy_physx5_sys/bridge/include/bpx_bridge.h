@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 11u
+#define BPX_BRIDGE_ABI_VERSION 12u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -234,6 +234,36 @@ uint32_t bpx_scene_rigid_actor_count(const BpxScene* scene);
 
 void bpx_scene_set_gravity(BpxScene* scene, BpxVec3 gravity);
 BpxVec3 bpx_scene_get_gravity(const BpxScene* scene);
+
+/* Upright capsule controller. The center and displacement are in world space.
+ * The proxy actor is managed by the scene and excluded from rigid-body readback. */
+typedef struct BpxController BpxController;
+
+typedef struct BpxControllerDesc {
+    BpxVec3 center;
+    float radius;
+    float cylinder_height;
+    float step_offset;
+    float contact_offset;
+    float slope_cosine;
+    uint32_t memberships;
+    uint32_t filters;
+} BpxControllerDesc;
+
+#define BPX_CONTROLLER_HIT_SIDE 1u
+#define BPX_CONTROLLER_HIT_ABOVE 2u
+#define BPX_CONTROLLER_HIT_BELOW 4u
+
+typedef struct BpxControllerMove {
+    BpxVec3 center;
+    uint32_t collisions;
+} BpxControllerMove;
+
+BpxStatus bpx_controller_create(BpxScene* scene, const BpxControllerDesc* desc, BpxController** out_controller);
+void bpx_controller_release(BpxController* controller);
+void bpx_controller_set_layers(BpxController* controller, uint32_t memberships, uint32_t filters);
+BpxStatus bpx_controller_set_center(BpxController* controller, BpxVec3 center);
+BpxStatus bpx_controller_move(BpxController* controller, BpxVec3 displacement, float dt, BpxControllerMove* out_move);
 
 typedef struct BpxActiveActor {
     uint64_t user_data;

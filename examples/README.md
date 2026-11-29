@@ -20,6 +20,7 @@ cargo run --release --example cube_stacks
 | `mesh_colliders` | Convex hulls, a triangle mesh and a height field |
 | `articulation` | A swinging fixed-base chain. Press `R` to extend it. |
 | `test_articulation_drives` | Position and velocity drives on articulated arms |
+| `character_controller` | Capsule movement, steps and wall sliding. Move with WASD and jump with J. |
 
 Controls in every example: drag with the left or right mouse button to orbit, scroll to
 zoom, `Space` to pause, `F1` to toggle the PhysX debug render, `Esc` to quit.

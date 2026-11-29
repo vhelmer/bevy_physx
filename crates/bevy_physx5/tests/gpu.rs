@@ -289,6 +289,25 @@ fn direct_gpu_disables_swept_ccd_and_sleeping() {
 
 #[cfg(feature = "gpu")]
 #[test]
+#[ignore = "requires a compatible NVIDIA GPU and CUDA driver"]
+fn direct_gpu_reports_that_character_controllers_are_unavailable() {
+    let mut app = test_app_with(PhysicsPlugin {
+        gpu_readback: GpuReadback::Direct,
+        ..plugin(GpuMode::Required)
+    });
+    let controller = app.world_mut().spawn(CharacterController::default()).id();
+    step(&mut app, 1);
+    assert!(
+        get::<PhysicsError>(&app, controller)
+            .message
+            .contains("unsupported with Direct GPU readback")
+    );
+    assert_eq!(stats(&app).rigid_actors, 0);
+    assert_eq!(stats(&app).physx_reports, 0);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
 #[ignore = "run separately with PHYSX5_GPU_LIBRARY pointing to a missing file"]
 fn missing_gpu_module_falls_back_in_auto_mode() {
     let mut app = test_app_with(PhysicsPlugin {

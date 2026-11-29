@@ -221,13 +221,17 @@ bool isDynamic(PxFilterObjectAttributes attributes) {
            !PxFilterObjectIsKinematic(attributes);
 }
 
+bool layersInteract(const PxFilterData& a, const PxFilterData& b) {
+    return (a.word0 & b.word1) != 0 && (b.word0 & a.word1) != 0;
+}
+
 // Filter data (BpxFilter): word0 memberships, word1 filters, word2 BPX_FILTER_* flags.
 // Pairs are suppressed rather than killed, so that changed filter data can enable them
 // again. Swept CCD is permitted everywhere; it only runs for bodies that enable it.
 PxFilterFlags filterShader(PxFilterObjectAttributes attributes0, PxFilterData data0,
                            PxFilterObjectAttributes attributes1, PxFilterData data1, PxPairFlags& pairFlags,
                            const void*, PxU32) {
-    if ((data0.word0 & data1.word1) == 0 || (data1.word0 & data0.word1) == 0) return PxFilterFlag::eSUPPRESS;
+    if (!layersInteract(data0, data1)) return PxFilterFlag::eSUPPRESS;
 
     const bool trigger0 = PxFilterObjectIsTrigger(attributes0);
     const bool trigger1 = PxFilterObjectIsTrigger(attributes1);
@@ -257,6 +261,7 @@ PxFilterFlags filterShader(PxFilterObjectAttributes attributes0, PxFilterData da
 // Process-wide state. PhysX permits one foundation per process.
 std::mutex gPhysicsMutex;
 BpxPhysics* gPhysics = nullptr;
+char gControllerProxy;
 
 }  // namespace
 
@@ -277,6 +282,8 @@ struct BpxScene {
     BpxPhysics* owner = nullptr;
     PxScene* scene = nullptr;
     PxDefaultCpuDispatcher* dispatcher = nullptr;
+    PxControllerManager* controllers = nullptr;
+    bool controllerFiltersChanged = false;
 #if PX_SUPPORT_GPU_PHYSX
     PxCudaContextManager* cuda = nullptr;
     bpx::DirectGpu* directGpu = nullptr;
@@ -617,6 +624,7 @@ extern "C" bool bpx_scene_uses_direct_gpu(const BpxScene* scene) {
 
 extern "C" void bpx_scene_release(BpxScene* scene) {
     if (scene == nullptr) return;
+    if (scene->controllers != nullptr) scene->controllers->release();
     // The dispatcher must outlive the scene.
     if (scene->scene != nullptr) scene->scene->release();
     if (scene->dispatcher != nullptr) scene->dispatcher->release();
@@ -656,7 +664,8 @@ extern "C" BpxStatus bpx_scene_step(BpxScene* scene, float dt) {
 
 extern "C" uint32_t bpx_scene_rigid_actor_count(const BpxScene* scene) {
     if (scene == nullptr) return 0;
-    return scene->scene->getNbActors(PxActorTypeFlag::eRIGID_STATIC | PxActorTypeFlag::eRIGID_DYNAMIC);
+    const PxU32 proxies = scene->controllers != nullptr ? scene->controllers->getNbControllers() : 0;
+    return scene->scene->getNbActors(PxActorTypeFlag::eRIGID_STATIC | PxActorTypeFlag::eRIGID_DYNAMIC) - proxies;
 }
 
 extern "C" void bpx_scene_set_gravity(BpxScene* scene, BpxVec3 gravity) {
@@ -669,24 +678,142 @@ extern "C" BpxVec3 bpx_scene_get_gravity(const BpxScene* scene) {
     return fromPx(scene->scene->getGravity());
 }
 
+namespace {
+PxController& px(BpxController* controller) { return *reinterpret_cast<PxController*>(controller); }
+
+PxShape& controllerShape(const PxController& controller) {
+    PxShape* shape = nullptr;
+    controller.getActor()->getShapes(&shape, 1);
+    // PhysX gives each controller exactly one proxy shape.
+    return *shape;
+}
+
+class ControllerFilter final : public PxQueryFilterCallback, public PxControllerFilterCallback {
+public:
+    explicit ControllerFilter(PxFilterData layers) : layers(layers) {}
+
+    PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape* shape, const PxRigidActor*,
+                                  PxHitFlags&) override {
+        return layersInteract(layers, shape->getSimulationFilterData())
+            ? PxQueryHitType::eBLOCK : PxQueryHitType::eNONE;
+    }
+
+    PxQueryHitType::Enum postFilter(const PxFilterData&, const PxQueryHit&, const PxShape*,
+                                   const PxRigidActor*) override {
+        return PxQueryHitType::eBLOCK;
+    }
+
+    bool filter(const PxController&, const PxController& other) override {
+        return layersInteract(layers, controllerShape(other).getSimulationFilterData());
+    }
+
+private:
+    PxFilterData layers;
+};
+} // namespace
+
+extern "C" BpxStatus bpx_controller_create(BpxScene* scene, const BpxControllerDesc* desc, BpxController** out) {
+    if (scene == nullptr || desc == nullptr || out == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    if (bpx_scene_uses_direct_gpu(scene)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
+    if (!isFinite(desc->center) || !isPositive(desc->radius) || !isPositive(desc->cylinder_height) ||
+        !isPositive(desc->contact_offset) || !isFinite(desc->step_offset) || desc->step_offset < 0.0f ||
+        !isFinite(desc->slope_cosine) || desc->slope_cosine < 0.0f || desc->slope_cosine > 1.0f ||
+        !isFinite(desc->radius * 2.0f + desc->cylinder_height) ||
+        desc->step_offset > desc->radius * 2.0f + desc->cylinder_height) return BPX_ERR_INVALID_ARGUMENT;
+
+    if (scene->controllers == nullptr) {
+        scene->controllers = PxCreateControllerManager(*scene->scene);
+        if (scene->controllers == nullptr) return BPX_ERR_CREATION_FAILED;
+    }
+    PxMaterial* material = scene->owner->physics->createMaterial(0.0f, 0.0f, 0.0f);
+    if (material == nullptr) return BPX_ERR_CREATION_FAILED;
+    PxCapsuleControllerDesc native;
+    native.position = PxExtendedVec3(desc->center.x, desc->center.y, desc->center.z);
+    native.radius = desc->radius;
+    native.height = desc->cylinder_height;
+    native.stepOffset = desc->step_offset;
+    native.contactOffset = desc->contact_offset;
+    native.slopeLimit = desc->slope_cosine;
+    native.climbingMode = PxCapsuleClimbingMode::eCONSTRAINED;
+    native.material = material;
+    PxController* controller = scene->controllers->createController(native);
+    material->release();
+    if (controller == nullptr) return BPX_ERR_CREATION_FAILED;
+
+    PxShape& shape = controllerShape(*controller);
+    shape.setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, false);
+    shape.setFlag(PxShapeFlag::eSIMULATION_SHAPE, false);
+    controller->getActor()->userData = &gControllerProxy;
+    *out = reinterpret_cast<BpxController*>(controller);
+    bpx_controller_set_layers(*out, desc->memberships, desc->filters);
+    return BPX_OK;
+}
+
+extern "C" void bpx_controller_release(BpxController* controller) {
+    if (controller != nullptr) px(controller).release();
+}
+
+extern "C" void bpx_controller_set_layers(BpxController* controller, uint32_t memberships, uint32_t filters) {
+    if (controller == nullptr) return;
+    controllerShape(px(controller)).setSimulationFilterData(PxFilterData(memberships, filters, 0, 0));
+    px(controller).invalidateCache();
+}
+
+extern "C" BpxStatus bpx_controller_set_center(BpxController* controller, BpxVec3 center) {
+    if (controller == nullptr || !isFinite(center)) return BPX_ERR_INVALID_ARGUMENT;
+    if (!px(controller).setPosition(PxExtendedVec3(center.x, center.y, center.z))) return BPX_ERR_INVALID_ARGUMENT;
+    px(controller).invalidateCache();
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_controller_move(BpxController* controller, BpxVec3 displacement, float dt,
+                                           BpxControllerMove* out) {
+    if (controller == nullptr || out == nullptr || !isFinite(displacement) || !isPositive(dt)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    PxController& native = px(controller);
+    BpxScene* scene = actorScene(*native.getActor());
+    if (scene->controllerFiltersChanged) {
+        // PhysX can reuse static geometry across moves even when its layers changed.
+        PxControllerManager& manager = *scene->controllers;
+        for (PxU32 i = 0; i < manager.getNbControllers(); ++i) manager.getController(i)->invalidateCache();
+        scene->controllerFiltersChanged = false;
+    }
+    ControllerFilter filter(controllerShape(native).getSimulationFilterData());
+    const PxControllerFilters filters(nullptr, &filter, &filter);
+    const PxControllerCollisionFlags hits = native.move(toPx(displacement), 0.0f, dt, filters);
+    const PxExtendedVec3& center = native.getPosition();
+    out->center = BpxVec3{static_cast<float>(center.x), static_cast<float>(center.y), static_cast<float>(center.z)};
+    out->collisions = (hits.isSet(PxControllerCollisionFlag::eCOLLISION_SIDES) ? BPX_CONTROLLER_HIT_SIDE : 0u) |
+                      (hits.isSet(PxControllerCollisionFlag::eCOLLISION_UP) ? BPX_CONTROLLER_HIT_ABOVE : 0u) |
+                      (hits.isSet(PxControllerCollisionFlag::eCOLLISION_DOWN) ? BPX_CONTROLLER_HIT_BELOW : 0u);
+    return BPX_OK;
+}
+
 extern "C" uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out, uint32_t capacity) {
     if (scene == nullptr || bpx_scene_uses_direct_gpu(scene)) return 0;
 
     PxU32 count = 0;
     PxActor** actors = scene->scene->getActiveActors(count);
-    if (out == nullptr) return count;
+    if (out == nullptr && scene->controllers == nullptr) return count;
 
-    const PxU32 n = count < capacity ? count : capacity;
-    for (PxU32 i = 0; i < n; ++i) {
+    PxU32 total = 0;
+    for (PxU32 i = 0; i < count; ++i) {
         // Active actors are always rigid bodies or articulation links (both PxRigidActor).
         const PxRigidActor* actor = static_cast<const PxRigidActor*>(actors[i]);
-        out[i].user_data = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(actor->userData));
-        out[i].pose = fromPx(actor->getGlobalPose());
+        if (actor->userData == &gControllerProxy) continue;
+        const PxU32 index = total++;
+        if (out == nullptr || index >= capacity) {
+            if (scene->controllers == nullptr) return count;
+            continue;
+        }
+        out[index].user_data = userData(actor->userData);
+        out[index].pose = fromPx(actor->getGlobalPose());
         const PxRigidBody* body = actor->is<PxRigidBody>();
-        out[i].linear_velocity = fromPx(body != nullptr ? body->getLinearVelocity() : PxVec3(PxZero));
-        out[i].angular_velocity = fromPx(body != nullptr ? body->getAngularVelocity() : PxVec3(PxZero));
+        out[index].linear_velocity = fromPx(body != nullptr ? body->getLinearVelocity() : PxVec3(PxZero));
+        out[index].angular_velocity = fromPx(body != nullptr ? body->getAngularVelocity() : PxVec3(PxZero));
     }
-    return count;
+    return total;
 }
 
 extern "C" BpxStatus bpx_scene_read_direct_gpu(BpxScene* scene, BpxActiveActor* out, uint32_t capacity,
@@ -1760,8 +1887,15 @@ extern "C" BpxStatus bpx_shape_set_local_pose(BpxShape* shape, BpxTransform loca
 
 extern "C" BpxStatus bpx_shape_set_filter(BpxShape* shape, BpxFilter filter) {
     if (shape == nullptr) return BPX_ERR_INVALID_ARGUMENT;
-    px(shape)->setSimulationFilterData(toFilterData(filter));
-    px(shape)->setQueryFilterData(PxFilterData(filter.memberships, 0, 0, 0));
+    PxShape& native = *px(shape);
+    const PxFilterData previous = native.getSimulationFilterData();
+    if (previous.word0 != filter.memberships || previous.word1 != filter.filters) {
+        if (const PxRigidActor* actor = native.getActor()) {
+            if (BpxScene* scene = actorScene(*actor)) scene->controllerFiltersChanged = true;
+        }
+    }
+    native.setSimulationFilterData(toFilterData(filter));
+    native.setQueryFilterData(PxFilterData(filter.memberships, 0, 0, 0));
     return BPX_OK;
 }
 

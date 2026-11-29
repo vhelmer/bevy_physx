@@ -103,6 +103,29 @@ fn apps_release_their_physx_objects() {
         let mut app = weightless_app();
         articulation_churn(&mut app, physics, &baseline);
     }
+    {
+        let mut app = weightless_app();
+        let spawn = |app: &mut App| app.world_mut().spawn(CharacterController::default()).id();
+        let controller = spawn(&mut app);
+        for _ in 0..3 {
+            step(&mut app, 1);
+            let counts = object_counts(physics);
+            assert_eq!(counts.shapes, baseline.shapes + 1);
+            assert_eq!(counts.materials, baseline.materials + 1);
+            app.world_mut()
+                .entity_mut(controller)
+                .remove::<CharacterController>();
+            step(&mut app, 1);
+            let counts = object_counts(physics);
+            assert_eq!(counts.shapes, baseline.shapes);
+            assert_eq!(counts.materials, baseline.materials);
+            app.world_mut()
+                .entity_mut(controller)
+                .insert(CharacterController::default());
+        }
+        // Scene shutdown also releases a controller whose entity is still alive.
+        step(&mut app, 1);
+    }
 
     let after = object_counts(physics);
     assert_eq!(after.scenes, baseline.scenes);

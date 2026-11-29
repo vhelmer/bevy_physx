@@ -1,6 +1,6 @@
 //! NVIDIA PhysX 5 physics for the [Bevy](https://bevy.org) game engine.
 //!
-//! **Status:** early development (roadmap Phase 1). See `docs/roadmap.md` in the
+//! **Status:** early development in the 0.x series. See `docs/roadmap.md` in the
 //! repository.
 //!
 //! ```no_run
@@ -38,6 +38,7 @@ mod articulation;
 mod backend;
 mod body;
 mod collider;
+mod controller;
 #[cfg(feature = "debug-render")]
 mod debug;
 mod diagnostics;
@@ -58,6 +59,7 @@ pub use articulation::{
 pub use backend::{BroadPhase, Solver};
 pub use body::{AngularVelocity, LinearVelocity, RigidBody};
 pub use collider::{Collider, ColliderDensity, ColliderOf, PhysicsError, Sensor};
+pub use controller::{CharacterController, CharacterControllerOutput};
 #[cfg(feature = "debug-render")]
 pub use debug::{PhysicsDebugLine, PhysicsDebugLines, PhysicsDebugPlugin, PhysicsGizmos};
 pub use diagnostics::PhysicsDiagnosticsPlugin;
@@ -85,18 +87,18 @@ pub mod prelude {
     pub use crate::{
         AngularDamping, AngularInertia, AngularVelocity, Articulation, ArticulationChildren,
         ArticulationDrive, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
-        ArticulationJointState, ArticulationLink, BroadPhase, Ccd, CenterOfMass, Collider,
-        ColliderConstructor, ColliderDensity, ColliderMesh, ColliderMeshKind, ColliderOf,
-        CollidingEntities, CollisionEnded, CollisionEvents, CollisionLayers, CollisionStarted,
-        CombineMode, ConstantForce, ConstantTorque, ContactsReported, D6Axis, D6Drive, D6Joint,
-        D6Motion, DefaultMaterial, DistanceJoint, FixedJoint, GpuMode, GpuReadback, Gravity,
-        GravityScale, JointBroken, JointLimit, JointSpring, LayerMask, LinearDamping,
-        LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed,
-        PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
-        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
-        PrismaticJoint, QueryFilter, RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint,
-        RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit, SleepThreshold, Sleeping, Solver,
-        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone,
+        ArticulationJointState, ArticulationLink, BroadPhase, Ccd, CenterOfMass,
+        CharacterController, CharacterControllerOutput, Collider, ColliderConstructor,
+        ColliderDensity, ColliderMesh, ColliderMeshKind, ColliderOf, CollidingEntities,
+        CollisionEnded, CollisionEvents, CollisionLayers, CollisionStarted, CombineMode,
+        ConstantForce, ConstantTorque, ContactsReported, D6Axis, D6Drive, D6Joint, D6Motion,
+        DefaultMaterial, DistanceJoint, FixedJoint, GpuMode, GpuReadback, Gravity, GravityScale,
+        JointBroken, JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes,
+        Mass, MaxAngularSpeed, MaxLinearSpeed, PhysicsDiagnosticsPlugin, PhysicsEntityCommands,
+        PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats,
+        PhysicsSystems, PrismaticJoint, QueryFilter, RayCast, RayHit, ReportContacts,
+        RevoluteDrive, RevoluteJoint, RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit,
+        SleepThreshold, Sleeping, Solver, SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -130,8 +132,8 @@ pub enum GpuReadback {
     /// This applies only to GPU scenes. PhysX disables sleeping and swept CCD.
     /// Spatial queries cover static colliders. Use [`Standard`](Self::Standard) for
     /// collider events, contact reports, debug visualization, force and impulse
-    /// commands, gravity scales other than 0 and 1, body type changes, articulations,
-    /// or joints other than D6.
+    /// commands, gravity scales other than 0 and 1, body type changes, character
+    /// controllers, articulations, or joints other than D6.
     Direct,
 }
 
@@ -259,6 +261,8 @@ impl Plugin for PhysicsPlugin {
             .register_type::<ColliderOf>()
             .register_type::<PhysicsMaterial>()
             .register_type::<PhysicsError>()
+            .register_type::<CharacterController>()
+            .register_type::<CharacterControllerOutput>()
             .register_type::<Mass>()
             .register_type::<CenterOfMass>()
             .register_type::<AngularInertia>()
@@ -304,6 +308,7 @@ impl Plugin for PhysicsPlugin {
             .init_resource::<joint::PendingJoints>()
             .init_resource::<sync::LastReadback>()
             .init_resource::<dynamics::BodyCommands>()
+            .init_resource::<controller::Controllers>()
             .insert_resource(PhysicsBackend {
                 scene,
                 // PhysX's default for PxRigidDynamic::setSleepThreshold.
@@ -326,6 +331,7 @@ impl Plugin for PhysicsPlugin {
                 (
                     articulation::reconcile_articulations,
                     sync::apply_pending_changes,
+                    controller::reconcile,
                     sync::apply_body_properties,
                     joint::reconcile_joints,
                 )
@@ -336,12 +342,14 @@ impl Plugin for PhysicsPlugin {
                     sync::write_user_changes,
                     articulation::write_articulation_drives,
                     sync::write_forces,
+                    controller::write_moves,
                 )
                     .chain()
                     .in_set(PhysicsSystems::WriteBackend),
                 step_simulation.in_set(PhysicsSystems::Step),
                 (
                     sync::read_active_bodies,
+                    controller::read_moves,
                     articulation::read_articulation_states,
                 )
                     .chain()

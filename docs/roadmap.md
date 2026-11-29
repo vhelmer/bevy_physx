@@ -1,8 +1,9 @@
 # Roadmap
 
-Phases run in order. Each phase ends with a tagged pre-release once its exit criteria
-hold. Scope inside a phase can move, but the exit criteria cannot. The target design
-is in [architecture.md](architecture.md).
+Phases describe the implementation order. Record remaining platform verification
+with the phase that introduced the feature. Tag a pre-release once the work for
+that milestone reaches its exit criteria. The target design is in
+[architecture.md](architecture.md).
 
 ## Phase 0: Foundations
 
@@ -103,6 +104,9 @@ is in [architecture.md](architecture.md).
   `bevy_mod_physx` 0.9, and an API review.
 - **Exit:** a 0.x release with documented public items, gameplay examples, and
   semver checks (`cargo-semver-checks`).
+- **Status (2026-11-29): in progress.** Capsule character controllers support
+  command-driven movement, collision layers, and collision results. The
+  `character_controller` example demonstrates input, gravity and jumping.
 
 ## Later and research
 
