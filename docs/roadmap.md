@@ -123,10 +123,46 @@ that milestone reaches its exit criteria. The target design is in
   release tags. The first tag without a pre-release suffix establishes the
   automatic semver baseline.
 
+## Phase 6: Parity with mature integrations
+
+A comparison with the O3DE PhysX gem and the PhysX SDK found gaps that common games
+need. [gap-analysis.md](gap-analysis.md) lists them with their sources and
+priorities.
+
+- **6a.** The gap analysis and this phase.
+- **6b.** Transform interpolation between fixed steps (`TransformInterpolation`),
+  which `architecture.md` already describes.
+- **6c.** Colliders, bodies and scene settings: contact and rest offsets, disabled and
+  query-only colliders, disabled bodies, starting asleep, solver iterations, maximum
+  depenetration speed and contact impulse, cylinder and cone primitives, the bounce
+  threshold and the PCM switch.
+- **6d.** Queries: batched shape casts and overlaps, face indices and barycentric
+  coordinates in hits, any-hit mode, closest point, point containment, penetration
+  depth, a Rust predicate filter and a `bevy_picking` backend.
+- **6e.** Character controller: hit reports with entities, pushing dynamic bodies, a
+  box shape, an up direction, ground detection, minimum move distance and maximum
+  speed.
+- **6f.** Several materials per triangle mesh or height field, and height-field
+  holes.
+- **6g.** Joints and articulations: collision between jointed bodies, joint force
+  read-back, articulation joint friction, armature and maximum velocity, incoming
+  joint forces and mimic joints.
+- **6h.** Aggregates (`PxAggregate`) and a ragdoll example.
+- **6i.** Force fields on sensors: directional, point, drag and damping.
+- **Exit:** every gap marked for Phase 6 in the gap analysis is closed or moved to
+  Later with a reason. Each increment has headless tests, and lifecycle changes have
+  leak checks.
+- **Status (2026-11-29): planned.**
+
 ## Later and research
 
 GPU particles (PBD) and deformables, SDF colliders, CUDA–wgpu interop, multiple
 scenes, scene query and simulation separation for networking or rollback.
+
+From the [gap analysis](gap-analysis.md): convex decomposition (V-HACD, which needs a
+new dependency) and fitting primitives to meshes, a live PVD connection, origin
+shifting for large worlds, a custom allocator, articulation tendons and
+`PxCustomGeometry`.
 
 ## Ongoing policy
 
