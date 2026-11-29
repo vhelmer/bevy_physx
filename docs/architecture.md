@@ -142,8 +142,8 @@ Rules:
 - **Sleep.** The bridge buffers PhysX's sleep and wake notifications, and `ReadBackend`
   inserts or removes `Sleeping` from them. A body that falls asleep gets zero
   velocities. Wake and sleep requests take effect in the next step.
-- PhysX types never appear in the public API. Raw access is available through an
-  explicitly unsafe `backend::raw` escape hatch for advanced users.
+- Public components and resources use Bevy and Rust types. Native scene and actor
+  access lives in the internal backend.
 
 ## Lifecycle
 
@@ -189,7 +189,7 @@ this order:
    ignore the changes physics made itself (see the next section). Character
    movement sweeps and vehicle suspension raycasts run after rigid-body writes,
    while the scene is idle.
-3. **`Step`**: `simulate(dt)` and then `fetchResults`, with optional substeps. A
+3. **`Step`**: `simulate(dt)` and then `fetchResults` once per schedule run. A
    scratch memory block is allocated once.
 4. **`ReadBackend`**: read the **active actors** list, then write `Transform`, the
    velocities and the `Sleeping` markers only for bodies that moved or changed state.

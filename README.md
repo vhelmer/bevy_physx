@@ -14,6 +14,9 @@ Avian and Rapier that uses PhysX fully, including GPU-accelerated simulation.
 > character controllers and four-wheel vehicles. Releases stay in the 0.x series
 > while real-world use informs the API. See the [roadmap](docs/roadmap.md).
 
+If your app uses `bevy_mod_physx` 0.9, start with the
+[migration guide](docs/migration-0.9.md).
+
 ## Repository layout
 
 | Path | Contents |

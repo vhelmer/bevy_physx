@@ -116,6 +116,8 @@ that milestone reaches its exit criteria. The target design is in
   The `articulation` example can record a swinging chain for inspection.
   `CookedColliderMesh` lets an asset build persist convex, triangle and height-field
   data and install it in Bevy without runtime cooking.
+  The [0.9 migration guide](migration-0.9.md) maps the legacy API to the current
+  plugin and documents the behavior changes and gaps.
 
 ## Later and research
 

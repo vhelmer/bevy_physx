@@ -5,6 +5,7 @@
 | [analysis.md](analysis.md) | Audit of the inherited 0.9.0 code: what to keep and what is broken (historical snapshot) |
 | [research.md](research.md) | Ecosystem versions, PhysX and binding landscape, Bevy and FFI practices (dated) |
 | [architecture.md](architecture.md) | Target architecture: layers, ECS model, lifecycle, schedule, GPU |
+| [migration-0.9.md](migration-0.9.md) | Port an application from bevy_mod_physx 0.9 |
 | [roadmap.md](roadmap.md) | Phases, exit criteria and open decisions |
 | [licensing.md](licensing.md) | Upstream attribution and third-party license obligations |
 | [adr/](adr/) | Architecture decision records: one decision per file, never rewritten (supersede with a new ADR instead) |

@@ -1,7 +1,8 @@
 ## Unreleased - bevy_physx5 0.10.0 - bevy 0.20
 
 The crate is renamed to `bevy_physx5` and rewritten from scratch. The 0.9.0 code is kept
-in `legacy/` as a porting reference. See `docs/roadmap.md`.
+in `legacy/` as a porting reference. See the [migration guide](docs/migration-0.9.md)
+and [roadmap](docs/roadmap.md).
 
 ### Added
 
@@ -95,8 +96,8 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
 
 ### Removed
 
- - all 0.9.0 features (rigid bodies, shapes, articulations, raycasts, examples) until
-   they are rebuilt on the new architecture
+ - the legacy plugin group, native ECS handles, raw scene callbacks and custom
+   `TimestepMode`. See the [migration guide](docs/migration-0.9.md) for replacements
 
 ## 0.9.0 - bevy 0.17 - 2025-10-12
 

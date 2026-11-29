@@ -10,6 +10,8 @@ types, reduced-coordinate articulations,
 capsule character controllers and four-wheel Vehicle2 vehicles, with a gizmo debug render
 (feature `debug-render`). See the
 [roadmap](https://github.com/vhelmer/bevy_physx/blob/master/docs/roadmap.md).
+For upgrades from `bevy_mod_physx` 0.9, see the
+[migration guide](https://github.com/vhelmer/bevy_physx/blob/master/docs/migration-0.9.md).
 
 The optional `gpu` feature builds the PhysX GPU module with the CUDA toolkit.
 Set `PhysicsPlugin { gpu_mode: GpuMode::Auto, ..default() }` to prefer CUDA with
