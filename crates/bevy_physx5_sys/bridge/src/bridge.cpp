@@ -951,6 +951,9 @@ extern "C" void bpx_scene_release(BpxScene* scene) {
         for (PxU32 i = 0; i < scene->controllers->getNbControllers(); ++i) {
             deleteControllerData(*scene->controllers->getController(i));
         }
+        // The manager adjusts the foundation's reference count, which PhysX does not
+        // synchronize; gPhysicsMutex serializes every change of it.
+        std::lock_guard<std::mutex> lock(gPhysicsMutex);
         scene->controllers->release();
     }
     // The dispatcher must outlive the scene.
@@ -1140,6 +1143,8 @@ extern "C" BpxStatus bpx_controller_create(BpxScene* scene, const BpxControllerD
         !isFinite(height) || desc->step_offset > height) return BPX_ERR_INVALID_ARGUMENT;
 
     if (scene->controllers == nullptr) {
+        // See bpx_scene_release.
+        std::lock_guard<std::mutex> lock(gPhysicsMutex);
         scene->controllers = PxCreateControllerManager(*scene->scene);
         if (scene->controllers == nullptr) return BPX_ERR_CREATION_FAILED;
     }

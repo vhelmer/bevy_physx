@@ -38,6 +38,12 @@
  - bridge ABI 17: controller hits, box controllers, up direction, minimum move
    distance and convex companions for cylinders and cones
 
+### Fixed
+
+ - creating or releasing character controllers on several threads at once could
+   corrupt the PhysX foundation's reference count, after which PhysX could not be
+   initialized again
+
 ## 0.10.0-alpha.1 - Bevy 0.20 - 2026-11-29
 
 The crate is renamed to `bevy_physx5` and rewritten from scratch. The 0.9.0 code is kept
