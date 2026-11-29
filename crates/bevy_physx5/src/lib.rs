@@ -51,6 +51,7 @@ mod mesh;
 mod query;
 mod schedule;
 mod sync;
+mod vehicle;
 
 pub use articulation::{
     Articulation, ArticulationChildren, ArticulationDrive, ArticulationJoint,
@@ -81,6 +82,7 @@ pub use material::{CombineMode, DefaultMaterial, PhysicsMaterial};
 pub use mesh::{ColliderConstructor, ColliderMesh, ColliderMeshKind};
 pub use query::{QueryFilter, RayCast, RayHit, ShapeHit, SpatialQuery};
 pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
+pub use vehicle::{Vehicle, VehicleControls, VehicleState, VehicleWheel, VehicleWheelState};
 
 /// Commonly used types.
 pub mod prelude {
@@ -99,6 +101,7 @@ pub mod prelude {
         PhysicsSystems, PrismaticJoint, QueryFilter, RayCast, RayHit, ReportContacts,
         RevoluteDrive, RevoluteJoint, RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit,
         SleepThreshold, Sleeping, Solver, SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone,
+        Vehicle, VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -133,7 +136,7 @@ pub enum GpuReadback {
     /// Spatial queries cover static colliders. Use [`Standard`](Self::Standard) for
     /// collider events, contact reports, debug visualization, force and impulse
     /// commands, gravity scales other than 0 and 1, body type changes, character
-    /// controllers, articulations, or joints other than D6.
+    /// controllers, vehicles, articulations, or joints other than D6.
     Direct,
 }
 
@@ -263,6 +266,11 @@ impl Plugin for PhysicsPlugin {
             .register_type::<PhysicsError>()
             .register_type::<CharacterController>()
             .register_type::<CharacterControllerOutput>()
+            .register_type::<Vehicle>()
+            .register_type::<VehicleWheel>()
+            .register_type::<VehicleControls>()
+            .register_type::<VehicleState>()
+            .register_type::<VehicleWheelState>()
             .register_type::<Mass>()
             .register_type::<CenterOfMass>()
             .register_type::<AngularInertia>()
@@ -309,6 +317,7 @@ impl Plugin for PhysicsPlugin {
             .init_resource::<sync::LastReadback>()
             .init_resource::<dynamics::BodyCommands>()
             .init_resource::<controller::Controllers>()
+            .init_resource::<vehicle::Vehicles>()
             .insert_resource(PhysicsBackend {
                 scene,
                 // PhysX's default for PxRigidDynamic::setSleepThreshold.
@@ -332,6 +341,7 @@ impl Plugin for PhysicsPlugin {
                     articulation::reconcile_articulations,
                     sync::apply_pending_changes,
                     controller::reconcile,
+                    vehicle::remove_discarded,
                     sync::apply_body_properties,
                     joint::reconcile_joints,
                 )
@@ -343,6 +353,7 @@ impl Plugin for PhysicsPlugin {
                     articulation::write_articulation_drives,
                     sync::write_forces,
                     controller::write_moves,
+                    vehicle::write_forces,
                 )
                     .chain()
                     .in_set(PhysicsSystems::WriteBackend),
@@ -350,6 +361,7 @@ impl Plugin for PhysicsPlugin {
                 (
                     sync::read_active_bodies,
                     controller::read_moves,
+                    vehicle::read_state,
                     articulation::read_articulation_states,
                 )
                     .chain()

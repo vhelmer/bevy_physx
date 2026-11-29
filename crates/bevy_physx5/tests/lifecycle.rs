@@ -126,6 +126,22 @@ fn apps_release_their_physx_objects() {
         // Scene shutdown also releases a controller whose entity is still alive.
         step(&mut app, 1);
     }
+    {
+        let mut app = weightless_app();
+        for _ in 0..3 {
+            let car = app
+                .world_mut()
+                .spawn((Vehicle::default(), Collider::cuboid(1.4, 0.4, 2.6)))
+                .id();
+            step(&mut app, 1);
+            assert_eq!(object_counts(physics).shapes, baseline.shapes + 1);
+            assert_eq!(object_counts(physics).constraints, baseline.constraints);
+            app.world_mut().despawn(car);
+            step(&mut app, 1);
+            assert_eq!(object_counts(physics).shapes, baseline.shapes);
+            assert_eq!(stats(&app).rigid_actors, 0);
+        }
+    }
 
     let after = object_counts(physics);
     assert_eq!(after.scenes, baseline.scenes);

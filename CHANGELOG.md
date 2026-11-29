@@ -67,6 +67,8 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
    selection, CPU fallback and `PhysicsStats::gpu_active`
  - upright capsule `CharacterController` with one-shot world-space movement
    commands, collision layers, movement results and a keyboard-controlled example
+ - Vehicle2 `Vehicle` with four-wheel raycast suspension, direct drive, steering,
+   braking, and local wheel poses for rendering
 
 ### Changed
 

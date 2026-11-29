@@ -5,8 +5,9 @@ NVIDIA PhysX 5 physics for the [Bevy](https://bevy.org) game engine.
 **Early development.** The crate supports rigid bodies (dynamic, kinematic, static),
 primitive and compound colliders, materials, mass, velocities, damping, forces and
 impulses, CCD, sleep and scale, collision layers, sensors, collision events, spatial
-queries, mesh colliders, six rigid-body joint types, reduced-coordinate articulations
-and capsule character controllers, with a gizmo debug render (feature `debug-render`). See the
+queries, mesh colliders, six rigid-body joint types, reduced-coordinate articulations,
+capsule character controllers and four-wheel Vehicle2 vehicles, with a gizmo debug render
+(feature `debug-render`). See the
 [roadmap](https://github.com/vhelmer/bevy_physx/blob/master/docs/roadmap.md).
 
 The optional `gpu` feature builds the PhysX GPU module with the CUDA toolkit.
@@ -18,8 +19,8 @@ on that plugin. `PhysicsStats::direct_gpu_active` confirms that PhysX selected
 Direct GPU readback. The mode disables sleeping and swept CCD and exposes only
 static shapes to spatial queries. Use the default `GpuReadback::Standard` for
 collider events, contact reports, native debug drawing, forces and impulses,
-body type changes, character controllers, articulations, and joints other than D6. Direct GPU supports
-gravity scales of 0 and 1.
+body type changes, character controllers, vehicles, articulations, and joints other than
+D6. Direct GPU supports gravity scales of 0 and 1.
 
 From a repository checkout, run the CUDA verification script with an installed
 toolkit. On Windows, use Git Bash and install the Visual Studio integration

@@ -21,6 +21,7 @@ cargo run --release --example cube_stacks
 | `articulation` | A swinging fixed-base chain. Press `R` to extend it. |
 | `test_articulation_drives` | Position and velocity drives on articulated arms |
 | `character_controller` | Capsule movement, steps and wall sliding. Move with WASD and jump with J. |
+| `vehicle` | Vehicle2 raycast suspension and direct drive. Drive with W/S, steer with A/D, brake with B. |
 
 Controls in every example: drag with the left or right mouse button to orbit, scroll to
 zoom, `Space` to pause, `F1` to toggle the PhysX debug render, `Esc` to quit.

@@ -101,7 +101,7 @@ components fill in defaults.
 | Joints | A joint is its own entity holding one of `FixedJoint`, `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` or `D6Joint`. All have two body references, local frames and break thresholds. Revolute and D6 joints expose drives, and distance joints can use a spring. |
 | Articulations | `Articulation` on the root, the `ArticulationLink` relationship and `ArticulationJoint` on links, optional `ArticulationJointDrives`, and measured `ArticulationJointState` ([ADR 0008](adr/0008-articulation-trees.md)) |
 | Controllers | `CharacterController` (upright PhysX capsule), `move_character` command and `CharacterControllerOutput` ([ADR 0011](adr/0011-character-controller.md)) |
-| Vehicles | Later: Vehicle2 SDK components |
+| Vehicles | `Vehicle`, `VehicleControls` and `VehicleState` for Vehicle2 four-wheel direct drive ([ADR 0012](adr/0012-vehicle2-direct-drive.md)) |
 
 Rules:
 
@@ -162,6 +162,10 @@ a controller manager on demand and releases it with the scene. Each controller
 owns its capsule geometry. The internal proxy actor stays outside rigid-body
 readback, collision events, and public spatial queries.
 
+Vehicles reuse a dynamic actor and its colliders. The backend stores wheel
+integration state by chassis entity and clears it when the vehicle component or
+chassis is released. Suspension and tire forces feed the ordinary rigid-body solve.
+
 The backend indexes joints by both endpoint entities, including joints waiting for
 an explicit rigid body. It releases native joints before releasing an endpoint
 actor, then reconciles those joints against any recreated actors. A change to a
@@ -183,12 +187,14 @@ this order:
    hierarchies on demand.
 2. **`WriteBackend`**: push changed components to PhysX. Use `Changed<T>` filters that
    ignore the changes physics made itself (see the next section). Character
-   movement sweeps run after rigid-body writes, while the scene is idle.
+   movement sweeps and vehicle suspension raycasts run after rigid-body writes,
+   while the scene is idle.
 3. **`Step`**: `simulate(dt)` and then `fetchResults`, with optional substeps. A
    scratch memory block is allocated once.
 4. **`ReadBackend`**: read the **active actors** list, then write `Transform`, the
    velocities and the `Sleeping` markers only for bodies that moved or changed state.
    Write the resolved translations and collision flags of requested character moves.
+   Publish local wheel poses and suspension state for vehicles.
 5. **`Events`**: drain the bridge's event buffers into `Message`s and entity-targeted
    observer events (`CollisionStarted`, `CollisionEnded`, `SensorEntered`,
    `SensorExited`, `ContactsReported`, and `JointBroken`).

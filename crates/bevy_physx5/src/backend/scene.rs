@@ -20,6 +20,7 @@ use bevy_physx5_sys as sys;
 
 mod articulation;
 mod controller;
+mod vehicle;
 pub(crate) use articulation::{ArticulationNode, DesiredArticulation};
 
 /// Parameters for [`Scene::new`].
@@ -429,6 +430,7 @@ pub struct Scene {
     direct_gpu_active: bool,
     bodies: EntityHashMap<Body>,
     controllers: EntityHashMap<controller::NativeController>,
+    vehicles: EntityHashMap<vehicle::VehicleRecord>,
     articulations: EntityHashMap<articulation::NativeArticulation>,
     articulation_states_raw: Vec<sys::BpxArticulationJointState>,
     articulation_states: Vec<(Entity, ArticulationJointState)>,
@@ -512,6 +514,7 @@ impl Scene {
             direct_gpu_active,
             bodies: EntityHashMap::default(),
             controllers: EntityHashMap::default(),
+            vehicles: EntityHashMap::default(),
             articulations: EntityHashMap::default(),
             articulation_states_raw: Vec::new(),
             articulation_states: Vec::new(),
@@ -774,6 +777,7 @@ impl Scene {
         let Some(body) = self.bodies.remove(&entity) else {
             return Vec::new();
         };
+        self.vehicles.remove(&entity);
         if !body.implicit
             && let Some(joints) = self.joints_by_body.get(&entity)
         {

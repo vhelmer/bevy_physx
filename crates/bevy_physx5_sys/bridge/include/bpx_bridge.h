@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 12u
+#define BPX_BRIDGE_ABI_VERSION 13u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -400,6 +400,56 @@ typedef struct BpxActorDesc {
     BpxVec3 linear_velocity;
     BpxVec3 angular_velocity;
 } BpxActorDesc;
+
+/* Four-wheel Vehicle2 direct drive, using an existing dynamic rigid actor.
+ * The chassis axes are +Z forward, +X right and +Y up. */
+#define BPX_VEHICLE_WHEEL_COUNT 4u
+#define BPX_VEHICLE_WHEEL_DRIVEN 1u
+#define BPX_VEHICLE_WHEEL_STEERED 2u
+
+typedef struct BpxVehicleWheelDesc {
+    BpxVec3 mount;
+    float radius;
+    float width;
+    float mass;
+    uint32_t flags;
+} BpxVehicleWheelDesc;
+
+typedef struct BpxVehicleDesc {
+    BpxVehicleWheelDesc wheels[BPX_VEHICLE_WHEEL_COUNT];
+    float suspension_travel;
+    float spring_stiffness;
+    float damping;
+    float tire_friction;
+    float drive_torque;
+    float brake_torque;
+    float steering_angle;
+    uint32_t road_layers;
+} BpxVehicleDesc;
+
+typedef struct BpxVehicleInput {
+    float throttle; /* -1 to 1 */
+    float brakes;   /* 0 to 1 */
+    float steering; /* -1 to 1 */
+    BpxVec3 gravity;
+} BpxVehicleInput;
+
+typedef struct BpxVehicleWheelState {
+    BpxTransform local_pose;
+    float rotation_speed;
+    float rotation_angle;
+    float suspension_compression;
+    uint32_t grounded;
+} BpxVehicleWheelState;
+
+typedef struct BpxVehicleState {
+    BpxVehicleWheelState wheels[BPX_VEHICLE_WHEEL_COUNT];
+} BpxVehicleState;
+
+/* Updates the wheel state and adds suspension and tire forces for the next scene
+ * step. Pass an all-zero state on the first call. The state is unchanged on error. */
+BpxStatus bpx_actor_step_vehicle(BpxActor* actor, const BpxVehicleDesc* desc, const BpxVehicleInput* input,
+                                 float dt, BpxVehicleState* state);
 
 /* Creates the actor and inserts it into the scene. Bodies start without damping. */
 BpxStatus bpx_actor_create(BpxScene* scene, const BpxActorDesc* desc, BpxActor** out_actor);

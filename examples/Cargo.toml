@@ -71,3 +71,7 @@ path = "test_articulation_drives.rs"
 [[example]]
 name = "character_controller"
 path = "character_controller.rs"
+
+[[example]]
+name = "vehicle"
+path = "vehicle.rs"

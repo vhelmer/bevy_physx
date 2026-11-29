@@ -107,6 +107,8 @@ that milestone reaches its exit criteria. The target design is in
 - **Status (2026-11-29): in progress.** Capsule character controllers support
   command-driven movement, collision layers, and collision results. The
   `character_controller` example demonstrates input, gravity and jumping.
+  The `vehicle` example exercises four-wheel Vehicle2 direct drive, steering,
+  braking and raycast suspension on CPU and standard CUDA scenes.
 
 ## Later and research
 

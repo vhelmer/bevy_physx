@@ -286,6 +286,7 @@ fn compile_bridge(
         .cpp(true)
         .std("c++17")
         .file(bridge.join("src/bridge.cpp"))
+        .file(bridge.join("src/vehicle.cpp"))
         .include(bridge.join("include"))
         .include(include_dir)
         .define("PX_PHYSX_STATIC_LIB", None)

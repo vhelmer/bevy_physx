@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "PxPhysicsAPI.h"
+#include "vehicle/PxVehicleAPI.h"
 
 #if PX_SUPPORT_GPU_PHYSX
 #include <filesystem>
@@ -383,6 +384,13 @@ extern "C" BpxStatus bpx_physics_acquire(const BpxPhysicsDesc* desc, BpxPhysics*
         delete state;
         return BPX_ERR_CREATION_FAILED;
     }
+    if (!PxInitVehicleExtension(*state->foundation)) {
+        PxCloseExtensions();
+        state->physics->release();
+        state->foundation->release();
+        delete state;
+        return BPX_ERR_CREATION_FAILED;
+    }
 
     state->refcount = 1;
     gPhysics = state;
@@ -398,6 +406,7 @@ extern "C" void bpx_physics_release(BpxPhysics* physics) {
 
     if (--physics->refcount > 0) return;
 
+    PxCloseVehicleExtension();
     PxCloseExtensions();
     physics->physics->release();
     physics->foundation->release();

@@ -308,6 +308,28 @@ fn direct_gpu_reports_that_character_controllers_are_unavailable() {
 
 #[cfg(feature = "gpu")]
 #[test]
+#[ignore = "requires a compatible NVIDIA GPU and CUDA driver"]
+fn direct_gpu_reports_that_vehicle_updates_are_unavailable() {
+    let mut app = test_app_with(PhysicsPlugin {
+        gpu_readback: GpuReadback::Direct,
+        ..plugin(GpuMode::Required)
+    });
+    let car = app
+        .world_mut()
+        .spawn((Vehicle::default(), Collider::cuboid(1.4, 0.4, 2.6)))
+        .id();
+    step(&mut app, 4);
+    assert!(
+        get::<PhysicsError>(&app, car)
+            .message
+            .contains("unsupported with Direct GPU readback")
+    );
+    assert!(translation(&app, car).y < 0.0);
+    assert_eq!(stats(&app).physx_reports, 0);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
 #[ignore = "run separately with PHYSX5_GPU_LIBRARY pointing to a missing file"]
 fn missing_gpu_module_falls_back_in_auto_mode() {
     let mut app = test_app_with(PhysicsPlugin {
