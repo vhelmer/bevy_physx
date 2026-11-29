@@ -243,6 +243,7 @@ fn articulation_churn(
         (
             counts.articulations - baseline.articulations,
             counts.shapes - baseline.shapes,
+            counts.mimic_joints - baseline.mimic_joints,
         )
     };
     let root = app
@@ -252,28 +253,65 @@ fn articulation_churn(
             self_collision: false,
         })
         .id();
-    assert_eq!(counts(app), (1, 0));
-    for _ in 0..12 {
+    assert_eq!(counts(app), (1, 0, 0));
+    let hinge = || ArticulationJoint::revolute();
+    for i in 0..12 {
         let link = app
             .world_mut()
-            .spawn((ArticulationLink(root), Collider::sphere(0.25)))
+            .spawn((ArticulationLink(root), hinge(), Collider::sphere(0.25)))
             .id();
         let leaf = app
             .world_mut()
-            .spawn((ArticulationLink(link), Collider::sphere(0.25)))
+            .spawn((ArticulationLink(link), hinge(), Collider::sphere(0.25)))
             .id();
-        assert_eq!(counts(app), (1, 2));
+        let mimic = app
+            .world_mut()
+            .spawn(ArticulationMimicJoint::new(
+                link,
+                D6Axis::Twist,
+                leaf,
+                D6Axis::Twist,
+                -1.0,
+            ))
+            .id();
+        assert_eq!(counts(app), (1, 2, 1));
+        // Alternately remove the mimic joint first and the links first.
+        if i % 2 == 0 {
+            app.world_mut().despawn(mimic);
+            assert_eq!(counts(app), (1, 2, 0));
+        }
         app.world_mut().despawn(link);
         assert!(app.world().get_entity(leaf).is_err());
-        assert_eq!(counts(app), (1, 0));
+        assert_eq!(counts(app), (1, 0, 0));
+        if i % 2 == 1 {
+            assert!(!has::<PhysicsError>(app, mimic), "waits for its links");
+            app.world_mut().despawn(mimic);
+        }
     }
 
+    // Releasing an articulation releases its mimic joints.
+    let link = app
+        .world_mut()
+        .spawn((ArticulationLink(root), hinge(), Collider::sphere(0.25)))
+        .id();
+    let leaf = app
+        .world_mut()
+        .spawn((ArticulationLink(link), hinge()))
+        .id();
+    app.world_mut().spawn(ArticulationMimicJoint::new(
+        link,
+        D6Axis::Twist,
+        leaf,
+        D6Axis::Twist,
+        2.0,
+    ));
+    assert_eq!(counts(app), (1, 1, 1));
     app.world_mut().despawn(root);
-    assert_eq!(counts(app), (0, 0));
+    assert_eq!(counts(app), (0, 0, 0));
     let root = app.world_mut().spawn(Articulation::default()).id();
     app.world_mut()
         .spawn((ArticulationLink(root), Collider::sphere(0.25)));
-    assert_eq!(counts(app), (1, 1));
+    assert_eq!(counts(app), (1, 1, 0));
     assert_eq!(stats(app).physx_reports, 0);
 }
 

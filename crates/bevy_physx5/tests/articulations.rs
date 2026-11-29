@@ -399,3 +399,232 @@ fn invalid_joint_and_drive_configuration_can_be_corrected() {
     assert!(!has::<PhysicsError>(&app, link));
     assert_eq!(stats(&app).physx_reports, 0);
 }
+
+/// A link hinged around X at the root, with its centre 1 m along Z from the hinge.
+fn lever(root: Entity, joint: ArticulationJoint) -> impl Bundle {
+    (
+        ArticulationLink(root),
+        joint.with_frames(
+            Isometry3d::IDENTITY,
+            Isometry3d::from_translation(Vec3::NEG_Z),
+        ),
+        Collider::sphere(0.2),
+        Mass(1.0),
+    )
+}
+
+#[test]
+fn joint_friction_holds_a_lever_and_max_velocity_limits_a_drive() {
+    let mut app = test_app();
+    let root = app.world_mut().spawn(fixed_base()).id();
+    let free = app
+        .world_mut()
+        .spawn(lever(root, ArticulationJoint::revolute()))
+        .id();
+    // Gravity pulls with 9.81 N m around the hinge.
+    let friction = JointFriction {
+        static_effort: 15.0,
+        dynamic_effort: 10.0,
+        viscous_coefficient: 0.0,
+    };
+    let held = app
+        .world_mut()
+        .spawn(lever(
+            root,
+            ArticulationJoint::revolute().with_friction(D6Axis::Twist, friction),
+        ))
+        .id();
+    step(&mut app, 30);
+    assert!(coordinate(&app, free, D6Axis::Twist).abs() > 0.5);
+    assert!(coordinate(&app, held, D6Axis::Twist).abs() < 0.01);
+
+    let mut app = weightless_app();
+    let root = app.world_mut().spawn(fixed_base()).id();
+    let spinner = |max_velocity| {
+        let gains = D6Drive {
+            stiffness: 0.0,
+            damping: 1000.0,
+            force_limit: 1000.0,
+            acceleration: true,
+        };
+        (
+            lever(
+                root,
+                ArticulationJoint::revolute()
+                    .with_max_velocity(D6Axis::Twist, max_velocity)
+                    .with_armature(D6Axis::Twist, 0.1),
+            ),
+            ArticulationJointDrives::default().with_drive(
+                D6Axis::Twist,
+                ArticulationDrive {
+                    gains,
+                    position: 0.0,
+                    velocity: 10.0,
+                },
+            ),
+        )
+    };
+    let fast = app.world_mut().spawn(spinner(100.0)).id();
+    let slow = app.world_mut().spawn(spinner(2.0)).id();
+    step(&mut app, 30);
+    let speed = |link| get::<ArticulationJointState>(&app, link).velocity[D6Axis::Twist as usize];
+    assert!((speed(fast) - 10.0).abs() < 0.5, "{}", speed(fast));
+    assert!((speed(slow) - 2.0).abs() < 0.1, "{}", speed(slow));
+    assert_eq!(stats(&app).physx_reports, 0);
+}
+
+#[test]
+fn link_state_reports_the_force_through_its_joint() {
+    let mut app = test_app();
+    let root = app.world_mut().spawn(fixed_base()).id();
+    // Hangs 1 m below the root on a fixed joint.
+    let link = app
+        .world_mut()
+        .spawn((
+            ArticulationLink(root),
+            offset_joint(Vec3::NEG_Y),
+            Collider::sphere(0.2),
+            Mass(2.0),
+        ))
+        .id();
+    step(&mut app, 30);
+    let state = get::<ArticulationJointState>(&app, link);
+    assert_near(state.force, Vec3::Y * 2.0 * 9.81, 0.2);
+    assert!(state.torque.length() < 0.05, "{}", state.torque);
+}
+
+#[test]
+fn mimic_joints_couple_two_axes_and_follow_rebuilds() {
+    let mut app = weightless_app();
+    let root = app.world_mut().spawn(fixed_base()).id();
+    let hinge = |x: f32| {
+        ArticulationJoint::revolute().with_frames(
+            Isometry3d::from_translation(Vec3::X * x),
+            Isometry3d::IDENTITY,
+        )
+    };
+    let collider = || Collider::cuboid(0.2, 0.2, 0.6);
+    let leader = app
+        .world_mut()
+        .spawn((
+            ArticulationLink(root),
+            hinge(-1.0),
+            collider(),
+            drive(D6Axis::Twist, 0.5),
+        ))
+        .id();
+    // Spawned before its follower exists: it waits without an error.
+    let mimic = app.world_mut().spawn_empty().id();
+    let follower = app.world_mut().spawn_empty().id();
+    app.world_mut()
+        .entity_mut(mimic)
+        .insert(ArticulationMimicJoint::new(
+            leader,
+            D6Axis::Twist,
+            follower,
+            D6Axis::Twist,
+            -2.0,
+        ));
+    step(&mut app, 2);
+    assert!(!has::<PhysicsError>(&app, mimic));
+    app.world_mut()
+        .entity_mut(follower)
+        .insert((ArticulationLink(root), hinge(1.0), collider()));
+    step(&mut app, 100);
+    // leader - 2 * follower = 0
+    let angle = coordinate(&app, follower, D6Axis::Twist);
+    assert!((angle - 0.25).abs() < 0.01, "{angle}");
+
+    // Changing the coupling rebuilds it.
+    app.world_mut().entity_mut(mimic).insert(
+        ArticulationMimicJoint::new(leader, D6Axis::Twist, follower, D6Axis::Twist, -1.0)
+            .with_offset(0.1),
+    );
+    step(&mut app, 100);
+    let angle = coordinate(&app, follower, D6Axis::Twist);
+    assert!((angle - 0.6).abs() < 0.01, "{angle}");
+
+    // A topology change recreates it.
+    app.world_mut()
+        .spawn((ArticulationLink(root), hinge(0.0), collider()));
+    app.world_mut()
+        .entity_mut(leader)
+        .insert(drive(D6Axis::Twist, -0.3));
+    step(&mut app, 100);
+    let angle = coordinate(&app, follower, D6Axis::Twist);
+    assert!((angle + 0.2).abs() < 0.01, "{angle}");
+
+    // Without the coupling the follower stays where it is.
+    app.world_mut().despawn(mimic);
+    app.world_mut()
+        .entity_mut(leader)
+        .insert(drive(D6Axis::Twist, 0.4));
+    step(&mut app, 100);
+    let angle = coordinate(&app, follower, D6Axis::Twist);
+    assert!((angle + 0.2).abs() < 0.05, "{angle}");
+    assert!((coordinate(&app, leader, D6Axis::Twist) - 0.4).abs() < 0.01);
+    assert_eq!(stats(&app).physx_reports, 0);
+}
+
+#[test]
+fn invalid_mimic_joints_and_axis_properties_report_errors() {
+    let mut app = weightless_app();
+    let root = app.world_mut().spawn(fixed_base()).id();
+    let other_root = app.world_mut().spawn(fixed_base()).id();
+    let link = |app: &mut App, root, joint| {
+        app.world_mut()
+            .spawn((ArticulationLink(root), joint, Collider::sphere(0.2)))
+            .id()
+    };
+    let a = link(&mut app, root, ArticulationJoint::revolute());
+    let b = link(&mut app, root, ArticulationJoint::revolute());
+    let elsewhere = link(&mut app, other_root, ArticulationJoint::revolute());
+    let friction = JointFriction {
+        static_effort: 1.0,
+        dynamic_effort: 2.0,
+        viscous_coefficient: 0.0,
+    };
+    let rough = link(
+        &mut app,
+        root,
+        ArticulationJoint::revolute().with_friction(D6Axis::Twist, friction),
+    );
+    let mut mimic = |a, axis_a, b| {
+        app.world_mut()
+            .spawn(ArticulationMimicJoint::new(
+                a,
+                axis_a,
+                b,
+                D6Axis::Twist,
+                1.0,
+            ))
+            .id()
+    };
+    let to_root = mimic(root, D6Axis::Twist, a);
+    let across = mimic(a, D6Axis::Twist, elsewhere);
+    let locked = mimic(a, D6Axis::SwingY, b);
+    let valid = mimic(a, D6Axis::Twist, b);
+    step(&mut app, 2);
+    let error = |entity| get::<PhysicsError>(&app, entity).message;
+    assert!(error(to_root).contains("root"), "{}", error(to_root));
+    assert!(error(across).contains("different articulations"));
+    assert!(error(locked).contains("invalid"), "{}", error(locked));
+    assert!(
+        error(rough).contains("articulation link"),
+        "{}",
+        error(rough)
+    );
+    assert!(!has::<PhysicsError>(&app, valid));
+
+    app.world_mut()
+        .entity_mut(locked)
+        .insert(ArticulationMimicJoint::new(
+            a,
+            D6Axis::Twist,
+            b,
+            D6Axis::Twist,
+            2.0,
+        ));
+    step(&mut app, 2);
+    assert!(!has::<PhysicsError>(&app, locked));
+}

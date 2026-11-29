@@ -23,6 +23,11 @@
    (`ColliderMesh::with_material_indices`), `ColliderMaterials` slots that they
    select, height-field holes (`ColliderMesh::HOLE`), and `material_index` in
    `RayHit` and `ShapeHit`
+ - `JointCollision` lets the bodies of a joint collide, and `JointForce` reports the
+   force and torque a joint applied in the last step
+ - articulation joints have per-axis `armature`, `friction` (`JointFriction`) and
+   `max_velocity`; `ArticulationJointState` reports the `force` and `torque` through
+   the link's joint; `ArticulationMimicJoint` couples two joint axes
  - character controllers report their `hits` and `ground` with entities, push
    dynamic bodies with `push_force`, can be boxes (`CharacterShape`,
    `CharacterController::cuboid`), have an `up` direction and a `min_move_distance`,
@@ -43,11 +48,18 @@
    distance and convex companions for cylinders and cones
  - bridge ABI 18: material slots, mesh and height-field material indices, holes and
    material indices in query hits
+ - bridge ABI 19: joint flags and force read-back, articulation axis properties,
+   incoming joint forces, mimic joints and their object count
+ - `ArticulationJoint` and `ArticulationJointState` have new public fields; construct
+   them with `..default()`
+ - an articulation wakes up when it returns to the scene after a topology change
  - the cooked mesh file format is version 2, which adds height-field materials;
    version 1 files still load
 
 ### Fixed
 
+ - creating or removing a joint between two touching bodies now starts or stops
+   their contacts at once; PhysX does not refilter an existing contact pair
  - creating or releasing character controllers on several threads at once could
    corrupt the PhysX foundation's reference count, after which PhysX could not be
    initialized again

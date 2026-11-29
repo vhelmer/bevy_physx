@@ -21,7 +21,7 @@ use bevy_physx5_sys as sys;
 mod articulation;
 mod controller;
 mod vehicle;
-pub(crate) use articulation::{ArticulationNode, DesiredArticulation};
+pub(crate) use articulation::{ArticulationNode, DesiredArticulation, MimicError};
 
 /// Parameters for [`Scene::new`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -522,6 +522,9 @@ pub struct Scene {
     articulations: EntityHashMap<articulation::NativeArticulation>,
     articulation_states_raw: Vec<sys::BpxArticulationJointState>,
     articulation_states: Vec<(Entity, ArticulationJointState)>,
+    mimics: EntityHashMap<articulation::Mimic>,
+    /// Mimic joints to create, or to report as waiting.
+    dirty_mimics: EntityHashSet,
     joints: EntityHashMap<Joint>,
     /// Includes joints still waiting for an actor to be created.
     joints_by_body: EntityHashMap<EntityHashSet>,
@@ -612,6 +615,8 @@ impl Scene {
             articulations: EntityHashMap::default(),
             articulation_states_raw: Vec::new(),
             articulation_states: Vec::new(),
+            mimics: EntityHashMap::default(),
+            dirty_mimics: EntityHashSet::default(),
             joints: EntityHashMap::default(),
             joints_by_body: EntityHashMap::default(),
             dirty_joints: EntityHashSet::default(),
@@ -778,6 +783,17 @@ impl Scene {
         })?;
         joint.raw = Some(NonNull::new(raw).ok_or(BackendError::CreationFailed)?);
         Ok(())
+    }
+
+    /// The force and torque of a live joint on its first body in the last step.
+    pub(crate) fn joint_force(&self, entity: Entity) -> Option<(Vec3, Vec3)> {
+        let raw = self.joints.get(&entity)?.raw?;
+        let (mut force, mut torque) = Default::default();
+        // SAFETY: the joint handle is live and owned by this scene, which is idle
+        // between steps; both out-pointers are valid.
+        let status = unsafe { sys::bpx_joint_force(raw.as_ptr(), &mut force, &mut torque) };
+        BackendError::check(status).ok()?;
+        Some((convert::to_vec3(force), convert::to_vec3(torque)))
     }
 
     pub(crate) fn joint_breaks(&mut self) -> impl Iterator<Item = JointBroken> + '_ {

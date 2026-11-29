@@ -427,3 +427,75 @@ fn an_entity_requires_one_joint_component_and_can_recover() {
     );
     assert_eq!(stats(&app).physx_reports, 0);
 }
+
+#[test]
+fn joint_collision_lets_the_two_bodies_touch() {
+    let mut app = test_app();
+    let floor = app
+        .world_mut()
+        .spawn((
+            RigidBody::Static,
+            Collider::cuboid(10.0, 1.0, 10.0),
+            Transform::from_xyz(0.0, -0.5, 0.0),
+        ))
+        .id();
+    let ball = |app: &mut App, x: f32| {
+        app.world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                Collider::sphere(0.25),
+                Transform::from_xyz(x, 1.0, 0.0),
+            ))
+            .id()
+    };
+    let (through, resting) = (ball(&mut app, -2.0), ball(&mut app, 2.0));
+    let tether = |body| {
+        let mut joint = DistanceJoint::new(floor, body);
+        joint.max_distance = Some(5.0);
+        joint
+    };
+    app.world_mut().spawn(tether(through));
+    let colliding = app
+        .world_mut()
+        .spawn((tether(resting), JointCollision))
+        .id();
+    step(&mut app, 90);
+    assert!(
+        translation(&app, through).y < -3.0,
+        "fell through the floor"
+    );
+    assert!((translation(&app, resting).y - 0.25).abs() < 0.02);
+
+    app.world_mut()
+        .entity_mut(colliding)
+        .remove::<JointCollision>();
+    step(&mut app, 90);
+    assert!(
+        translation(&app, resting).y < -3.0,
+        "the rebuilt joint ignores the floor"
+    );
+    assert_eq!(stats(&app).physx_reports, 0);
+}
+
+#[test]
+fn joint_force_reports_the_load_on_the_first_body() {
+    let mut app = test_app();
+    let anchor = app.world_mut().spawn(RigidBody::Static).id();
+    let body = suspended_body(&mut app);
+    app.world_mut().entity_mut(body).insert(Mass(2.0));
+    let joint = app
+        .world_mut()
+        .spawn((suspension(anchor, body), JointForce::default()))
+        .id();
+    let silent = app.world_mut().spawn(suspension(anchor, body)).id();
+    step(&mut app, 30);
+    let JointForce { force, torque } = get::<JointForce>(&app, joint);
+    // The body hangs from the anchor, which the joint pulls down by its weight.
+    assert_near(force, Vec3::NEG_Y * 2.0 * 9.81, 0.2);
+    assert!(torque.length() < 0.05, "{torque}");
+    assert!(!has::<JointForce>(&app, silent), "only on request");
+
+    app.world_mut().despawn(body);
+    step(&mut app, 2);
+    assert_eq!(get::<JointForce>(&app, joint), JointForce::default());
+}

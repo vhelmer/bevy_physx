@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 18u
+#define BPX_BRIDGE_ABI_VERSION 19u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -136,6 +136,8 @@ typedef struct BpxObjectCounts {
     uint32_t height_fields;
     uint32_t constraints;
     uint32_t articulations;
+    /* Mimic joints of all articulations. */
+    uint32_t mimic_joints;
 } BpxObjectCounts;
 
 void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCounts* out_counts);
@@ -641,7 +643,11 @@ typedef struct BpxFixedJointDesc {
     float break_force;
     float break_torque;
     uint64_t user_data;
+    uint32_t flags; /* BPX_JOINT_FLAG_* */
 } BpxFixedJointDesc;
+
+/* The two bodies of the joint collide with each other. */
+#define BPX_JOINT_FLAG_COLLISION 1u
 
 /* Both actors must be distinct and in this scene, or removed from it with
  * bpx_scene_set_actor_enabled, with at least one rigid dynamic actor (which may be
@@ -739,6 +745,11 @@ BpxStatus bpx_joint_create(BpxScene* scene, BpxActor* actor0, BpxActor* actor1,
 /* Release the joint before releasing either of its actors or the scene. */
 void bpx_joint_release(BpxJoint* joint);
 
+/* The force and torque the joint applied to its first actor in the last step, in
+ * world space; the torque is about the origin of the first joint frame. Only while
+ * the scene is not simulating. */
+BpxStatus bpx_joint_force(const BpxJoint* joint, BpxVec3* out_force, BpxVec3* out_torque);
+
 /* Reduced-coordinate articulations own their links and inbound joints. */
 typedef struct BpxArticulation BpxArticulation;
 
@@ -747,11 +758,25 @@ typedef struct BpxArticulation BpxArticulation;
 #define BPX_ARTICULATION_PRISMATIC 2u
 #define BPX_ARTICULATION_SPHERICAL 3u
 
+/* Properties of one articulation joint axis. Locked axes ignore them. */
+typedef struct BpxArticulationAxis {
+    /* Extra inertia on the axis; non-negative. */
+    float armature;
+    /* Joint speed limit; positive, or 0 for the PhysX default of 100. */
+    float max_velocity;
+    /* Coulomb friction efforts and the viscous coefficient; non-negative, with the
+     * dynamic effort at most the static one. */
+    float static_friction;
+    float dynamic_friction;
+    float viscous_friction;
+} BpxArticulationAxis;
+
 typedef struct BpxArticulationJointDesc {
     uint32_t kind; /* BPX_ARTICULATION_* */
     BpxTransform parent_frame;
     BpxTransform child_frame;
     BpxD6AxisMotion motion[BPX_D6_AXIS_COUNT];
+    BpxArticulationAxis axes[BPX_D6_AXIS_COUNT];
 } BpxArticulationJointDesc;
 
 typedef struct BpxArticulationDrive {
@@ -764,13 +789,18 @@ typedef struct BpxArticulationJointState {
     uint64_t link;
     float position[BPX_D6_AXIS_COUNT];
     float velocity[BPX_D6_AXIS_COUNT];
+    /* The force and torque the parent link transmitted to this link in the last
+     * step, in the child joint frame. */
+    BpxVec3 force;
+    BpxVec3 torque;
 } BpxArticulationJointState;
 
 BpxStatus bpx_articulation_create(BpxScene* scene, bool fixed_base, bool self_collision,
                                  BpxArticulation** out);
 void bpx_articulation_release(BpxArticulation* articulation);
 
-/* Adds a populated articulation to the scene or removes it for topology edits. */
+/* Adds a populated articulation to the scene, waking it, or removes it for topology
+ * edits. */
 BpxStatus bpx_articulation_set_active(BpxScene* scene, BpxArticulation* articulation, bool active);
 
 /* Links may only be added while off-scene. For the root, parent and joint are null.
@@ -784,8 +814,32 @@ BpxStatus bpx_articulation_link_release(BpxActor* link);
 BpxStatus bpx_articulation_set_drives(BpxActor* link, const BpxArticulationDrive* drives);
 
 /* Reads one state per non-root link, with the same count/copy contract as active actors. */
-uint32_t bpx_articulation_joint_states(const BpxArticulation* articulation,
+uint32_t bpx_articulation_joint_states(BpxArticulation* articulation,
                                          BpxArticulationJointState* out, uint32_t capacity);
+
+/* Couples axis_a of link_a's inbound joint to axis_b of link_b's: without
+ * compliance, position_a + gear_ratio * position_b + offset = 0. Both links are
+ * child links of this articulation, the axes are BPX_D6_* indices of unlocked
+ * angular or linear axes, and gear_ratio is non-zero. A natural frequency and damping
+ * ratio that are both positive make the coupling compliant. The articulation must
+ * be off-scene to create or release one, and the mimic joints of a link must be
+ * released before the link; releasing the articulation releases the rest. */
+typedef struct BpxArticulationMimic BpxArticulationMimic;
+
+typedef struct BpxArticulationMimicDesc {
+    BpxActor* link_a;
+    uint32_t axis_a;
+    BpxActor* link_b;
+    uint32_t axis_b;
+    float gear_ratio;
+    float offset;
+    float natural_frequency;
+    float damping_ratio;
+} BpxArticulationMimicDesc;
+
+BpxStatus bpx_articulation_mimic_create(BpxArticulation* articulation, const BpxArticulationMimicDesc* desc,
+                                        BpxArticulationMimic** out);
+BpxStatus bpx_articulation_mimic_release(BpxArticulationMimic* mimic);
 
 #define BPX_GEOMETRY_SPHERE 0u  /* params[0] = radius */
 #define BPX_GEOMETRY_BOX 1u     /* params[0..3] = half extents */

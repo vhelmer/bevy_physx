@@ -7,7 +7,7 @@ use bevy::ecs::world::DeferredWorld;
 use bevy::math::Isometry3d;
 use bevy::prelude::*;
 
-use crate::backend::{ArticulationNode, DesiredArticulation};
+use crate::backend::{ArticulationNode, DesiredArticulation, MimicError};
 use crate::joint::valid_frame;
 use crate::sync::{PendingChanges, TransformTree, pose, world_transform};
 use crate::{
@@ -78,8 +78,25 @@ pub enum ArticulationJointKind {
     Spherical,
 }
 
+/// Friction that resists motion on an articulation joint axis.
+///
+/// Efforts are forces on linear axes and torques on angular ones.
+#[derive(Reflect, Debug, Default, Clone, Copy, PartialEq)]
+#[reflect(Default, Debug, PartialEq)]
+pub struct JointFriction {
+    /// Effort below which a resting axis does not start to move.
+    pub static_effort: f32,
+    /// Effort that opposes a moving axis. At most `static_effort`.
+    pub dynamic_effort: f32,
+    /// Effort per unit of axis velocity that opposes a moving axis.
+    pub viscous_coefficient: f32,
+}
+
 /// The frames and degrees of freedom of the link's joint to its parent.
-#[derive(Component, Reflect, Debug, Default, Clone, Copy, PartialEq)]
+///
+/// The per-axis arrays are in X, Y, Z, twist, swing Y and swing Z order, and apply
+/// only to axes that are not locked.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq)]
 #[component(on_discard = mark_topology)]
 #[reflect(Component, Default, Debug, PartialEq)]
 pub struct ArticulationJoint {
@@ -91,6 +108,28 @@ pub struct ArticulationJoint {
     pub child_frame: Isometry3d,
     /// Motion for X, Y, Z, twist, swing Y and swing Z.
     pub motion: [D6Motion; 6],
+    /// Extra inertia of each axis, which stabilizes light links driven by strong
+    /// drives. Zero by default.
+    pub armature: [f32; 6],
+    /// Friction of each axis. None by default.
+    pub friction: [JointFriction; 6],
+    /// Speed limit of each axis, in scene units or radians per second. 100 by
+    /// default, as in PhysX.
+    pub max_velocity: [f32; 6],
+}
+
+impl Default for ArticulationJoint {
+    fn default() -> Self {
+        Self {
+            kind: ArticulationJointKind::default(),
+            parent_frame: Isometry3d::IDENTITY,
+            child_frame: Isometry3d::IDENTITY,
+            motion: [D6Motion::Locked; 6],
+            armature: [0.0; 6],
+            friction: [JointFriction::default(); 6],
+            max_velocity: [100.0; 6],
+        }
+    }
 }
 
 impl ArticulationJoint {
@@ -140,6 +179,24 @@ impl ArticulationJoint {
         self.motion[axis as usize] = motion;
         self
     }
+
+    /// Sets the armature of the given axis.
+    pub fn with_armature(mut self, axis: D6Axis, armature: f32) -> Self {
+        self.armature[axis as usize] = armature;
+        self
+    }
+
+    /// Sets the friction of the given axis.
+    pub fn with_friction(mut self, axis: D6Axis, friction: JointFriction) -> Self {
+        self.friction[axis as usize] = friction;
+        self
+    }
+
+    /// Sets the speed limit of the given axis.
+    pub fn with_max_velocity(mut self, axis: D6Axis, max_velocity: f32) -> Self {
+        self.max_velocity[axis as usize] = max_velocity;
+        self
+    }
 }
 
 /// A damped spring drive operating on a single joint coordinate.
@@ -179,12 +236,131 @@ pub struct ArticulationJointState {
     pub position: [f32; 6],
     /// Velocities in the same order. Locked axes report zero.
     pub velocity: [f32; 6],
+    /// The force the parent link transmitted to this link through the joint, in the
+    /// joint's child frame. It includes the drive, limit and friction efforts and
+    /// what holds the link against gravity, as a force sensor at the joint would.
+    pub force: Vec3,
+    /// The torque transmitted in the same way, about the child frame's origin.
+    pub torque: Vec3,
+}
+
+/// Couples one joint axis of an articulation link to another.
+///
+/// Spawn it on its own entity. Both links must be child links of the same
+/// articulation, and both axes must allow motion. Without compliance, the joint
+/// keeps `position_a + gear_ratio * position_b + offset` at zero, so a gear ratio of
+/// -1 makes the two axes move together, as in a parallel gripper. With a positive
+/// natural frequency and damping ratio, the coupling is a spring instead.
+///
+/// The joint waits until both links exist. Changing it rebuilds it.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq)]
+#[component(on_discard = mark_mimic)]
+#[reflect(Component, Debug, PartialEq)]
+pub struct ArticulationMimicJoint {
+    /// The first link, whose inbound joint is coupled.
+    #[entities]
+    pub link_a: Entity,
+    /// The coupled axis of the first link's joint.
+    pub axis_a: D6Axis,
+    /// The second link.
+    #[entities]
+    pub link_b: Entity,
+    /// The coupled axis of the second link's joint.
+    pub axis_b: D6Axis,
+    /// Non-zero ratio between the two axes.
+    pub gear_ratio: f32,
+    /// Constant term of the coupling, in scene units or radians.
+    pub offset: f32,
+    /// Oscillation frequency of a compliant coupling, in hertz. Zero for a rigid one.
+    pub natural_frequency: f32,
+    /// Damping ratio of a compliant coupling. Zero for a rigid one.
+    pub damping_ratio: f32,
+}
+
+impl ArticulationMimicJoint {
+    /// A rigid coupling with no offset.
+    pub fn new(
+        link_a: Entity,
+        axis_a: D6Axis,
+        link_b: Entity,
+        axis_b: D6Axis,
+        gear_ratio: f32,
+    ) -> Self {
+        Self {
+            link_a,
+            axis_a,
+            link_b,
+            axis_b,
+            gear_ratio,
+            offset: 0.0,
+            natural_frequency: 0.0,
+            damping_ratio: 0.0,
+        }
+    }
+
+    /// Sets the offset.
+    pub fn with_offset(mut self, offset: f32) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    /// Makes the coupling a spring with the given natural frequency and damping
+    /// ratio. A damping ratio of at least 1 is recommended.
+    pub fn with_compliance(mut self, natural_frequency: f32, damping_ratio: f32) -> Self {
+        self.natural_frequency = natural_frequency;
+        self.damping_ratio = damping_ratio;
+        self
+    }
 }
 
 #[derive(Resource, Debug, Default)]
 pub(crate) struct PendingArticulations {
     topology: EntityHashSet,
     drives: EntityHashSet,
+    mimics: EntityHashSet,
+}
+
+fn mark_mimic(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut pending) = world.get_resource_mut::<PendingArticulations>() {
+        pending.mimics.insert(context.entity);
+    }
+}
+
+pub(crate) fn reconcile_mimic_joints(
+    mut commands: Commands,
+    mut backend: ResMut<PhysicsBackend>,
+    mut pending: ResMut<PendingArticulations>,
+    changed: Query<Entity, Changed<ArticulationMimicJoint>>,
+    mimics: Query<&ArticulationMimicJoint>,
+    errors: Query<(), With<PhysicsError>>,
+) {
+    pending.mimics.extend(&changed);
+    let scene = &mut backend.scene;
+    let mut outcomes = Vec::new();
+    for entity in std::mem::take(&mut pending.mimics) {
+        if let Err(error) = scene.update_mimic(entity, mimics.get(entity).ok().copied()) {
+            outcomes.push((entity, Err(MimicError::Backend(error))));
+        }
+    }
+    outcomes.extend(scene.reconcile_mimics());
+    for (entity, outcome) in outcomes {
+        let Ok(mut entity_commands) = commands.get_entity(entity) else {
+            continue;
+        };
+        let message = match outcome {
+            Ok(()) | Err(MimicError::Waiting) => {
+                if errors.contains(entity) && mimics.contains(entity) {
+                    entity_commands.try_remove::<PhysicsError>();
+                }
+                continue;
+            }
+            Err(MimicError::Invalid(reason)) => reason.to_owned(),
+            Err(MimicError::Backend(error)) => error.to_string(),
+        };
+        let message = format!("cannot create the mimic joint: {message}");
+        warn!("{entity}: {message}");
+        entity_commands.try_insert(PhysicsError { message });
+    }
 }
 
 fn mark_topology(mut world: DeferredWorld, context: HookContext) {

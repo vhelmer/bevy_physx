@@ -62,6 +62,7 @@ mod vehicle;
 pub use articulation::{
     Articulation, ArticulationChildren, ArticulationDrive, ArticulationJoint,
     ArticulationJointDrives, ArticulationJointKind, ArticulationJointState, ArticulationLink,
+    ArticulationMimicJoint, JointFriction,
 };
 pub use backend::{BroadPhase, CookedColliderMesh, MeshCookingError, MeshCookingSettings, Solver};
 pub use body::{AngularVelocity, LinearVelocity, RigidBody, RigidBodyDisabled};
@@ -88,8 +89,9 @@ pub use events::{
 };
 pub use interpolation::TransformInterpolation;
 pub use joint::{
-    D6Axis, D6Drive, D6Joint, D6Motion, DistanceJoint, FixedJoint, JointBroken, JointLimit,
-    JointSpring, PrismaticJoint, RevoluteDrive, RevoluteJoint, SphericalJoint, SwingCone,
+    D6Axis, D6Drive, D6Joint, D6Motion, DistanceJoint, FixedJoint, JointBroken, JointCollision,
+    JointForce, JointLimit, JointSpring, PrismaticJoint, RevoluteDrive, RevoluteJoint,
+    SphericalJoint, SwingCone,
 };
 pub use layers::{CollisionLayers, LayerMask, PhysicsLayer};
 pub use material::{ColliderMaterials, CombineMode, DefaultMaterial, PhysicsMaterial};
@@ -108,16 +110,17 @@ pub mod prelude {
     pub use crate::{
         AngularDamping, AngularInertia, AngularVelocity, Articulation, ArticulationChildren,
         ArticulationDrive, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
-        ArticulationJointState, ArticulationLink, BroadPhase, Ccd, CenterOfMass,
-        CharacterController, CharacterControllerOutput, CharacterHit, CharacterShape, ClosestPoint,
-        Collider, ColliderConstructor, ColliderDensity, ColliderDisabled, ColliderMaterials,
-        ColliderMesh, ColliderMeshKind, ColliderOf, ColliderOffsets, CollidingEntities,
-        CollisionEnded, CollisionEvents, CollisionExclusions, CollisionLayers, CollisionStarted,
-        CombineMode, ConstantForce, ConstantTorque, ContactFriction, ContactModification,
-        ContactsReported, CookedColliderMesh, D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial,
-        DistanceJoint, ExcludeFromQueries, FixedJoint, GpuMode, GpuReadback, Gravity, GravityScale,
-        JointBroken, JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes,
-        Mass, MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed,
+        ArticulationJointState, ArticulationLink, ArticulationMimicJoint, BroadPhase, Ccd,
+        CenterOfMass, CharacterController, CharacterControllerOutput, CharacterHit, CharacterShape,
+        ClosestPoint, Collider, ColliderConstructor, ColliderDensity, ColliderDisabled,
+        ColliderMaterials, ColliderMesh, ColliderMeshKind, ColliderOf, ColliderOffsets,
+        CollidingEntities, CollisionEnded, CollisionEvents, CollisionExclusions, CollisionLayers,
+        CollisionStarted, CombineMode, ConstantForce, ConstantTorque, ContactFriction,
+        ContactModification, ContactsReported, CookedColliderMesh, D6Axis, D6Drive, D6Joint,
+        D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries, FixedJoint, GpuMode,
+        GpuReadback, Gravity, GravityScale, JointBroken, JointCollision, JointForce, JointFriction,
+        JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass,
+        MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed,
         MeshCookingError, MeshCookingSettings, OneWayContact, Penetration,
         PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
         PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
@@ -319,6 +322,7 @@ impl Plugin for PhysicsPlugin {
             .register_type::<ArticulationJoint>()
             .register_type::<ArticulationJointDrives>()
             .register_type::<ArticulationJointState>()
+            .register_type::<ArticulationMimicJoint>()
             .register_type::<PhysicsStats>()
             .register_type::<DefaultMaterial>()
             .register_type::<RigidBody>()
@@ -386,6 +390,8 @@ impl Plugin for PhysicsPlugin {
             .register_type::<DistanceJoint>()
             .register_type::<D6Joint>()
             .register_type::<JointBroken>()
+            .register_type::<JointCollision>()
+            .register_type::<JointForce>()
             .add_message::<JointBroken>()
             .register_type::<GravityScale>()
             .register_type::<SleepThreshold>()
@@ -433,6 +439,7 @@ impl Plugin for PhysicsPlugin {
             (
                 (
                     articulation::reconcile_articulations,
+                    articulation::reconcile_mimic_joints,
                     sync::apply_pending_changes,
                     contact_rules::sync_rules,
                     controller::reconcile,
@@ -459,6 +466,7 @@ impl Plugin for PhysicsPlugin {
                     controller::read_moves,
                     vehicle::read_state,
                     articulation::read_articulation_states,
+                    joint::read_joint_forces,
                 )
                     .chain()
                     .in_set(PhysicsSystems::ReadBackend),

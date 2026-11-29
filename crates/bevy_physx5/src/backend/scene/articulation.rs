@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     Articulation, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
-    ArticulationJointState,
+    ArticulationJointState, ArticulationMimicJoint,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,6 +28,22 @@ pub(super) struct NativeArticulation {
     active: bool,
     /// In creation order, so reversed iteration visits children first.
     nodes: Vec<ArticulationNode>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Mimic {
+    config: ArticulationMimicJoint,
+    /// The native joint and the root of the articulation that owns it.
+    native: Option<(Entity, NonNull<sys::BpxArticulationMimic>)>,
+}
+
+/// Why a mimic joint does not exist.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MimicError {
+    /// A link is not, or not yet, part of an articulation.
+    Waiting,
+    Invalid(&'static str),
+    Backend(BackendError),
 }
 
 #[derive(Default, Debug)]
@@ -62,12 +78,12 @@ impl Scene {
             if let Some(tree) = desired.get(root)
                 && tree.config == entry.config
             {
-                match self.prune_articulation(entry, &tree.nodes, &mut changes) {
+                match self.prune_articulation(*root, entry, &tree.nodes, &mut changes) {
                     Ok(()) => return true,
                     Err(error) => changes.failures.push((*root, error)),
                 }
             }
-            self.release_articulation(entry, &mut changes);
+            self.release_articulation(*root, entry, &mut changes);
             false
         });
 
@@ -84,11 +100,16 @@ impl Scene {
             };
             if let Err(error) = self.extend_articulation(root, entry, tree, &mut changes) {
                 changes.failures.push((root, error));
-                self.release_articulation(entry, &mut changes);
+                self.release_articulation(root, entry, &mut changes);
                 current.remove(&root);
             }
         }
         self.articulations = current;
+        if !changes.changed_actors.is_empty() {
+            // New links may complete waiting mimic joints.
+            let waiting = self.mimics.iter().filter(|(_, m)| m.native.is_none());
+            self.dirty_mimics.extend(waiting.map(|(&entity, _)| entity));
+        }
         changes
     }
 
@@ -119,19 +140,140 @@ impl Scene {
         entry: &mut NativeArticulation,
         active: bool,
     ) -> Result<(), BackendError> {
-        if active != entry.active {
-            // SAFETY: both handles are owned here, and the scene is exclusively
-            // borrowed between steps. Only a populated articulation is activated.
-            BackendError::check(unsafe {
-                sys::bpx_articulation_set_active(self.raw.as_ptr(), entry.raw.as_ptr(), active)
-            })?;
-            entry.active = active;
+        set_active(self.raw, entry, active)
+    }
+
+    /// Releases the mimic joints of an inactive articulation before a topology
+    /// edit, and marks them for recreation.
+    fn release_mimics_of(&mut self, root: Entity) -> Result<(), BackendError> {
+        for (&entity, mimic) in &mut self.mimics {
+            if let Some((owner, raw)) = mimic.native
+                && owner == root
+            {
+                // SAFETY: the mimic joint belongs to this scene's articulation, which
+                // the caller removed from the scene.
+                BackendError::check(unsafe { sys::bpx_articulation_mimic_release(raw.as_ptr()) })?;
+                mimic.native = None;
+                self.dirty_mimics.insert(entity);
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the mimic joint of `entity`, or removes it for `None`.
+    pub(crate) fn update_mimic(
+        &mut self,
+        entity: Entity,
+        config: Option<ArticulationMimicJoint>,
+    ) -> Result<(), BackendError> {
+        if let Some(Mimic {
+            native: Some((root, raw)),
+            ..
+        }) = self.mimics.remove(&entity)
+            && let Some(entry) = self.articulations.get_mut(&root)
+        {
+            set_active(self.raw, entry, false)?;
+            // SAFETY: the mimic joint belongs to this inactive articulation.
+            let released =
+                BackendError::check(unsafe { sys::bpx_articulation_mimic_release(raw.as_ptr()) });
+            set_active(self.raw, entry, true)?;
+            released?;
+        }
+        match config {
+            Some(config) => {
+                self.mimics.insert(
+                    entity,
+                    Mimic {
+                        config,
+                        native: None,
+                    },
+                );
+                self.dirty_mimics.insert(entity);
+            }
+            None => {
+                self.dirty_mimics.remove(&entity);
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates the dirty mimic joints whose links exist. Returns the outcome for
+    /// each of them.
+    pub(crate) fn reconcile_mimics(&mut self) -> Vec<(Entity, Result<(), MimicError>)> {
+        let mut outcomes = Vec::new();
+        let mut reactivate = EntityHashSet::default();
+        for entity in std::mem::take(&mut self.dirty_mimics) {
+            let Some(mimic) = self.mimics.get(&entity) else {
+                continue;
+            };
+            let result = self.create_mimic(entity, mimic.config, &mut reactivate);
+            outcomes.push((entity, result));
+        }
+        for root in reactivate {
+            if let Some(entry) = self.articulations.get_mut(&root)
+                && let Err(error) = set_active(self.raw, entry, true)
+            {
+                outcomes.push((root, Err(MimicError::Backend(error))));
+            }
+        }
+        outcomes
+    }
+
+    fn create_mimic(
+        &mut self,
+        entity: Entity,
+        config: ArticulationMimicJoint,
+        reactivate: &mut EntityHashSet,
+    ) -> Result<(), MimicError> {
+        let links = [config.link_a, config.link_b];
+        let [root_a, root_b] = links.map(|link| self.articulation_owner(link));
+        let (Some(root), Some(root_b)) = (root_a, root_b) else {
+            return Err(MimicError::Waiting);
+        };
+        if root != root_b {
+            return Err(MimicError::Invalid(
+                "its links belong to different articulations",
+            ));
+        }
+        if links.contains(&root) {
+            return Err(MimicError::Invalid(
+                "the articulation root has no joint to couple",
+            ));
+        }
+        let [link_a, link_b] = links.map(|link| self.bodies[&link].raw.as_ptr());
+        let entry = self
+            .articulations
+            .get_mut(&root)
+            .ok_or(MimicError::Backend(BackendError::InvalidArgument))?;
+        set_active(self.raw, entry, false).map_err(MimicError::Backend)?;
+        reactivate.insert(root);
+        let desc = sys::BpxArticulationMimicDesc {
+            link_a,
+            axis_a: config.axis_a as u32,
+            link_b,
+            axis_b: config.axis_b as u32,
+            gear_ratio: config.gear_ratio,
+            offset: config.offset,
+            natural_frequency: config.natural_frequency,
+            damping_ratio: config.damping_ratio,
+        };
+        let mut raw = ptr::null_mut();
+        // SAFETY: the articulation is owned here and off-scene, both links are its
+        // live child links, and the descriptor and out-pointer outlive the call.
+        BackendError::check(unsafe {
+            sys::bpx_articulation_mimic_create(entry.raw.as_ptr(), &desc, &mut raw)
+        })
+        .map_err(MimicError::Backend)?;
+        let raw = NonNull::new(raw).ok_or(MimicError::Backend(BackendError::CreationFailed))?;
+        if let Some(mimic) = self.mimics.get_mut(&entity) {
+            mimic.native = Some((root, raw));
         }
         Ok(())
     }
 
     fn prune_articulation(
         &mut self,
+        root: Entity,
         entry: &mut NativeArticulation,
         desired: &[ArticulationNode],
         changes: &mut ArticulationChanges,
@@ -151,6 +293,7 @@ impl Scene {
             return Ok(());
         }
         self.set_articulation_active(entry, false)?;
+        self.release_mimics_of(root)?;
         for node in entry
             .nodes
             .iter()
@@ -192,6 +335,7 @@ impl Scene {
                 ptr::null_mut()
             };
             self.set_articulation_active(entry, false)?;
+            self.release_mimics_of(root)?;
             match self.create_articulation_link(root, entry, node, parent, tree.root_pose, changes)
             {
                 Ok(()) => entry.nodes.push(node),
@@ -268,9 +412,17 @@ impl Scene {
 
     fn release_articulation(
         &mut self,
+        root: Entity,
         entry: &mut NativeArticulation,
         changes: &mut ArticulationChanges,
     ) {
+        // Releasing the articulation releases its mimic joints.
+        for (&entity, mimic) in &mut self.mimics {
+            if mimic.native.is_some_and(|(owner, _)| owner == root) {
+                mimic.native = None;
+                self.dirty_mimics.insert(entity);
+            }
+        }
         for node in entry.nodes.drain(..) {
             self.remove_articulation_body(node.entity, changes);
         }
@@ -281,8 +433,8 @@ impl Scene {
 
     pub(super) fn release_all_articulations(&mut self) {
         let mut changes = ArticulationChanges::default();
-        for (_, mut entry) in std::mem::take(&mut self.articulations) {
-            self.release_articulation(&mut entry, &mut changes);
+        for (root, mut entry) in std::mem::take(&mut self.articulations) {
+            self.release_articulation(root, &mut entry, &mut changes);
         }
     }
 
@@ -329,12 +481,30 @@ impl Scene {
                         ArticulationJointState {
                             position: state.position,
                             velocity: state.velocity,
+                            force: convert::to_vec3(state.force),
+                            torque: convert::to_vec3(state.torque),
                         },
                     ))
                 }));
         }
         &self.articulation_states
     }
+}
+
+fn set_active(
+    scene: NonNull<sys::BpxScene>,
+    entry: &mut NativeArticulation,
+    active: bool,
+) -> Result<(), BackendError> {
+    if active != entry.active {
+        // SAFETY: both handles are owned by the scene, which is exclusively
+        // borrowed between steps. Only a populated articulation is activated.
+        BackendError::check(unsafe {
+            sys::bpx_articulation_set_active(scene.as_ptr(), entry.raw.as_ptr(), active)
+        })?;
+        entry.active = active;
+    }
+    Ok(())
 }
 
 fn joint_descriptor(joint: ArticulationJoint) -> sys::BpxArticulationJointDesc {
@@ -348,5 +518,12 @@ fn joint_descriptor(joint: ArticulationJoint) -> sys::BpxArticulationJointDesc {
         parent_frame: convert::pose(joint.parent_frame),
         child_frame: convert::pose(joint.child_frame),
         motion: joint.motion.map(super::super::joint::axis_motion),
+        axes: std::array::from_fn(|i| sys::BpxArticulationAxis {
+            armature: joint.armature[i],
+            max_velocity: joint.max_velocity[i],
+            static_friction: joint.friction[i].static_effort,
+            dynamic_friction: joint.friction[i].dynamic_effort,
+            viscous_friction: joint.friction[i].viscous_coefficient,
+        }),
     }
 }

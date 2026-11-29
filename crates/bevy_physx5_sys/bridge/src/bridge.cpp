@@ -5,6 +5,7 @@
 #include "bpx_bridge.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -396,6 +397,8 @@ PxFilterFlags filterShader(PxFilterObjectAttributes attributes0, PxFilterData da
 
 // Process-wide state. PhysX permits one foundation per process.
 std::mutex gPhysicsMutex;
+// Live mimic joints; PxPhysics cannot enumerate articulations to count them.
+std::atomic<uint32_t> gMimicJoints{0};
 BpxPhysics* gPhysics = nullptr;
 char gControllerProxy;
 
@@ -741,6 +744,7 @@ extern "C" void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCo
     out_counts->height_fields = p.getNbHeightFields();
     out_counts->constraints = p.getNbConstraints();
     out_counts->articulations = p.getNbArticulations();
+    out_counts->mimic_joints = gMimicJoints.load(std::memory_order_relaxed);
 }
 
 extern "C" bool bpx_physics_pop_error(BpxPhysics* physics, BpxErrorReport* out_report) {
@@ -1521,6 +1525,24 @@ void wakeJointActor(PxRigidActor* actor) {
     }
 }
 
+// PhysX filters a contact pair when it starts to overlap and does not refilter it
+// when a joint that disables the pair's collision is added or released. Refilters
+// the pairs of the joint's dynamic actor, so that touching bodies follow the change.
+// Refiltering recreates all of that actor's pairs, so it is skipped unless the two
+// actors' bounds, inflated past their contact offsets, overlap.
+void refilterJointPair(PxRigidActor* a, PxRigidActor* b) {
+    if (a == nullptr || b == nullptr || a->getScene() == nullptr || b->getScene() == nullptr ||
+        !a->getWorldBounds(1.1f).intersects(b->getWorldBounds(1.1f))) {
+        return;
+    }
+    for (PxRigidActor* actor : {a, b}) {
+        if (actor != nullptr && actor->is<PxRigidBody>() && actor->getScene() != nullptr) {
+            actor->getScene()->resetFiltering(*actor);
+            return;
+        }
+    }
+}
+
 void wakeConstrainedActors(const PxRigidActor& actor) {
     PxConstraint* constraints[16];
     const PxU32 total = actor.getNbConstraints();
@@ -2049,7 +2071,8 @@ extern "C" BpxStatus bpx_joint_create(BpxScene* scene, BpxActor* actor0, BpxActo
     if (!inScene(a) || !inScene(b) ||
         (!a->is<PxRigidBody>() && !b->is<PxRigidBody>()) ||
         !isValid(base.local_frame0) || !isValid(base.local_frame1) ||
-        !nonnegative(base.break_force) || !nonnegative(base.break_torque)) {
+        !nonnegative(base.break_force) || !nonnegative(base.break_torque) ||
+        (base.flags & ~BPX_JOINT_FLAG_COLLISION) != 0) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
 
@@ -2058,6 +2081,8 @@ extern "C" BpxStatus bpx_joint_create(BpxScene* scene, BpxActor* actor0, BpxActo
     if (status != BPX_OK) return status;
     joint->userData = reinterpret_cast<void*>(static_cast<uintptr_t>(base.user_data));
     joint->setBreakForce(base.break_force, base.break_torque);
+    joint->setConstraintFlag(PxConstraintFlag::eCOLLISION_ENABLED, (base.flags & BPX_JOINT_FLAG_COLLISION) != 0);
+    if ((base.flags & BPX_JOINT_FLAG_COLLISION) == 0) refilterJointPair(a, b);
     wakeJointActor(a);
     wakeJointActor(b);
     *out_joint = reinterpret_cast<BpxJoint*>(joint);
@@ -2073,13 +2098,26 @@ extern "C" BpxStatus bpx_fixed_joint_create(BpxScene* scene, BpxActor* actor0, B
     return bpx_joint_create(scene, actor0, actor1, &joint, out_joint);
 }
 
+extern "C" BpxStatus bpx_joint_force(const BpxJoint* raw, BpxVec3* out_force, BpxVec3* out_torque) {
+    if (raw == nullptr || out_force == nullptr || out_torque == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    const PxConstraint* constraint = reinterpret_cast<const PxJoint*>(raw)->getConstraint();
+    PxVec3 force(0.0f), torque(0.0f);
+    // A joint whose actors are not both in a scene was not simulated.
+    if (constraint != nullptr && constraint->getScene() != nullptr) constraint->getForce(force, torque);
+    *out_force = fromPx(force);
+    *out_torque = fromPx(torque);
+    return BPX_OK;
+}
+
 extern "C" void bpx_joint_release(BpxJoint* raw) {
     if (raw == nullptr) return;
     auto* joint = reinterpret_cast<PxJoint*>(raw);
     PxRigidActor* a = nullptr;
     PxRigidActor* b = nullptr;
     joint->getActors(a, b);
+    const bool collided = joint->getConstraintFlags().isSet(PxConstraintFlag::eCOLLISION_ENABLED);
     joint->release();
+    if (!collided) refilterJointPair(a, b);
     wakeJointActor(a);
     wakeJointActor(b);
 }
@@ -2117,6 +2155,12 @@ bool validArticulationJoint(const BpxArticulationJointDesc& desc) {
         if (motion.mode == BPX_D6_LOCKED) continue;
         if (i < kD6Twist) ++linear;
         else ++angular;
+        const BpxArticulationAxis& axis = desc.axes[i];
+        if (!nonnegative(axis.armature) || !nonnegative(axis.max_velocity) ||
+            !nonnegative(axis.static_friction) || !nonnegative(axis.dynamic_friction) ||
+            !nonnegative(axis.viscous_friction) || axis.dynamic_friction > axis.static_friction) {
+            return false;
+        }
         if (motion.mode == BPX_D6_LIMITED) {
             if (!validBounds(motion.min, motion.max) || motion.min == motion.max) return false;
             const float bound = desc.kind == BPX_ARTICULATION_SPHERICAL ? PxPi : PxTwoPi;
@@ -2145,7 +2189,27 @@ void configureArticulationJoint(PxArticulationJointReducedCoordinate& joint,
         if (motion.mode == BPX_D6_LIMITED) {
             joint.setLimitParams(axis, PxArticulationLimit(motion.min, motion.max));
         }
+        const BpxArticulationAxis& properties = desc.axes[i];
+        joint.setArmature(axis, properties.armature);
+        if (properties.max_velocity > 0.0f) joint.setMaxJointVelocity(axis, properties.max_velocity);
+        joint.setFrictionParams(axis, PxJointFrictionParams(properties.static_friction, properties.dynamic_friction,
+                                                            properties.viscous_friction));
     }
+}
+
+// Held in PxArticulationReducedCoordinate::userData.
+struct ArticulationData {
+    // Created on first read while in a scene; a topology change invalidates it.
+    PxArticulationCache* cache = nullptr;
+
+    void releaseCache() {
+        if (cache != nullptr) cache->release();
+        cache = nullptr;
+    }
+};
+
+ArticulationData& articulationData(PxArticulationReducedCoordinate& articulation) {
+    return *static_cast<ArticulationData*>(articulation.userData);
 }
 
 void recordArticulationShapes(PxArticulationReducedCoordinate& articulation) {
@@ -2162,8 +2226,14 @@ extern "C" BpxStatus bpx_articulation_create(BpxScene* scene, bool fixed_base, b
                                               BpxArticulation** out) {
     if (scene == nullptr || out == nullptr) return BPX_ERR_INVALID_ARGUMENT;
     if (bpx_scene_uses_direct_gpu(scene)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
+    auto* data = new (std::nothrow) ArticulationData();
+    if (data == nullptr) return BPX_ERR_CREATION_FAILED;
     PxArticulationReducedCoordinate* articulation = scene->owner->physics->createArticulationReducedCoordinate();
-    if (articulation == nullptr) return BPX_ERR_CREATION_FAILED;
+    if (articulation == nullptr) {
+        delete data;
+        return BPX_ERR_CREATION_FAILED;
+    }
+    articulation->userData = data;
     articulation->setArticulationFlag(PxArticulationFlag::eFIX_BASE, fixed_base);
     articulation->setArticulationFlag(PxArticulationFlag::eDISABLE_SELF_COLLISION, !self_collision);
     *out = reinterpret_cast<BpxArticulation*>(articulation);
@@ -2173,12 +2243,22 @@ extern "C" BpxStatus bpx_articulation_create(BpxScene* scene, bool fixed_base, b
 extern "C" void bpx_articulation_release(BpxArticulation* raw) {
     if (raw == nullptr) return;
     auto& articulation = *px(raw);
+    ArticulationData* data = &articulationData(articulation);
+    data->releaseCache();
     // Remove the articulation while the shape and joint pointers are all live.
     if (PxScene* scene = articulation.getScene()) {
         recordArticulationShapes(articulation);
         scene->removeArticulation(articulation);
     }
+    // Mimic joints may only be released off-scene, and before the articulation.
+    while (articulation.getNbMimicJoints() > 0) {
+        PxArticulationMimicJoint* mimic = nullptr;
+        articulation.getMimicJoints(&mimic, 1);
+        mimic->release();
+        gMimicJoints.fetch_sub(1, std::memory_order_relaxed);
+    }
     articulation.release();
+    delete data;
 }
 
 extern "C" BpxStatus bpx_articulation_set_active(BpxScene* scene, BpxArticulation* raw, bool active) {
@@ -2189,7 +2269,11 @@ extern "C" BpxStatus bpx_articulation_set_active(BpxScene* scene, BpxArticulatio
     if (active && owner == nullptr) {
         if (articulation.getNbLinks() == 0) return BPX_ERR_INVALID_ARGUMENT;
         if (!scene->scene->addArticulation(articulation)) return BPX_ERR_CREATION_FAILED;
+        // A sleeping articulation stays asleep when re-added, even with new links or
+        // mimic joints that should move it.
+        articulation.wakeUp();
     } else if (!active && owner != nullptr) {
+        articulationData(articulation).releaseCache();
         recordArticulationShapes(articulation);
         owner->removeArticulation(articulation);
     }
@@ -2265,14 +2349,19 @@ extern "C" BpxStatus bpx_articulation_set_drives(BpxActor* actor, const BpxArtic
     return BPX_OK;
 }
 
-extern "C" uint32_t bpx_articulation_joint_states(const BpxArticulation* raw,
+extern "C" uint32_t bpx_articulation_joint_states(BpxArticulation* raw,
                                                   BpxArticulationJointState* out, uint32_t capacity) {
     if (raw == nullptr) return 0;
-    const auto& articulation = *reinterpret_cast<const PxArticulationReducedCoordinate*>(raw);
+    auto& articulation = *px(raw);
     const PxU32 total = articulation.getNbLinks();
     if (total == 0 || articulation.getScene() == nullptr) return 0;
     // The root is the first link created and has no inbound joint.
     if (out == nullptr) return total - 1;
+    ArticulationData& data = articulationData(articulation);
+    if (data.cache == nullptr) data.cache = articulation.createCache();
+    if (data.cache != nullptr) {
+        articulation.copyInternalStateToCache(*data.cache, PxArticulationCacheFlag::eLINK_INCOMING_JOINT_FORCE);
+    }
     PxArticulationLink* links[16];
     const PxU32 end = PxMin(total - 1, capacity);
     for (PxU32 start = 0; start < end; start += 16) {
@@ -2288,9 +2377,61 @@ extern "C" uint32_t bpx_articulation_joint_states(const BpxArticulation* raw,
                 state.position[j] = joint.getJointPosition(axis);
                 state.velocity[j] = joint.getJointVelocity(axis);
             }
+            if (data.cache != nullptr) {
+                const PxSpatialForce& force = data.cache->linkIncomingJointForce[links[i]->getLinkIndex()];
+                state.force = fromPx(force.force);
+                state.torque = fromPx(force.torque);
+            }
         }
     }
     return total - 1;
+}
+
+namespace {
+PxArticulationLink* childLink(BpxArticulation* articulation, BpxActor* actor) {
+    auto* link = actor == nullptr ? nullptr : px(actor)->is<PxArticulationLink>();
+    if (link == nullptr || &link->getArticulation() != px(articulation) || link->getInboundJoint() == nullptr) {
+        return nullptr;
+    }
+    return link;
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_articulation_mimic_create(BpxArticulation* raw, const BpxArticulationMimicDesc* desc,
+                                                    BpxArticulationMimic** out) {
+    if (raw == nullptr || desc == nullptr || out == nullptr || px(raw)->getScene() != nullptr) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    PxArticulationLink* a = childLink(raw, desc->link_a);
+    PxArticulationLink* b = childLink(raw, desc->link_b);
+    if (a == nullptr || b == nullptr || desc->axis_a >= BPX_D6_AXIS_COUNT || desc->axis_b >= BPX_D6_AXIS_COUNT ||
+        (a == b && desc->axis_a == desc->axis_b) || !isFinite(desc->gear_ratio) || desc->gear_ratio == 0.0f ||
+        !isFinite(desc->offset) || !isFinite(desc->natural_frequency) || !isFinite(desc->damping_ratio)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    const auto axisA = kArticulationAxes[desc->axis_a];
+    const auto axisB = kArticulationAxes[desc->axis_b];
+    const auto& jointA = *a->getInboundJoint();
+    const auto& jointB = *b->getInboundJoint();
+    if (jointA.getMotion(axisA) == PxArticulationMotion::eLOCKED ||
+        jointB.getMotion(axisB) == PxArticulationMotion::eLOCKED) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    PxArticulationMimicJoint* mimic = px(raw)->createMimicJoint(
+        jointA, axisA, jointB, axisB, desc->gear_ratio, desc->offset, desc->natural_frequency, desc->damping_ratio);
+    if (mimic == nullptr) return BPX_ERR_CREATION_FAILED;
+    gMimicJoints.fetch_add(1, std::memory_order_relaxed);
+    *out = reinterpret_cast<BpxArticulationMimic*>(mimic);
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_articulation_mimic_release(BpxArticulationMimic* raw) {
+    if (raw == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    auto* mimic = reinterpret_cast<PxArticulationMimicJoint*>(raw);
+    if (mimic->getArticulation().getScene() != nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    mimic->release();
+    gMimicJoints.fetch_sub(1, std::memory_order_relaxed);
+    return BPX_OK;
 }
 
 namespace {

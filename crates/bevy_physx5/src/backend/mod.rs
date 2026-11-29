@@ -22,7 +22,7 @@ mod mesh_cache;
 mod scene;
 
 pub use mesh_cache::{CookedColliderMesh, MeshCookingError, MeshCookingSettings};
-pub(crate) use scene::{ArticulationNode, DesiredArticulation};
+pub(crate) use scene::{ArticulationNode, DesiredArticulation, MimicError};
 
 #[cfg(feature = "debug-render")]
 pub use scene::DebugLine;

@@ -65,6 +65,30 @@ impl FixedJoint {
     }
 }
 
+/// Lets the two bodies of the joint on this entity collide with each other.
+///
+/// By default, PhysX disables contacts between the bodies of a joint. Adding or
+/// removing the marker rebuilds the joint.
+#[derive(Component, Reflect, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[component(on_add = mark_joint, on_discard = mark_joint)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct JointCollision;
+
+/// The force and torque the joint on this entity applied in the last simulation step.
+///
+/// Insert it to opt in; physics overwrites it after every step. The values are the
+/// joint's action on `body1`, in world space, with the torque taken about the origin
+/// of `local_frame1`. Its action on `body2` is the opposite. A joint that is broken or
+/// not simulated reports zero.
+#[derive(Component, Reflect, Debug, Default, Clone, Copy, PartialEq)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct JointForce {
+    /// Linear force, in newtons for the default scales.
+    pub force: Vec3,
+    /// Torque.
+    pub torque: Vec3,
+}
+
 /// An inclusive range of joint motion. Angular limits are in radians.
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
@@ -311,6 +335,7 @@ pub(crate) struct JointDescription<'a> {
     pub frames: [Isometry3d; 2],
     pub break_force: f32,
     pub break_torque: f32,
+    pub collision: bool,
     pub kind: JointKind<'a>,
 }
 
@@ -373,6 +398,7 @@ pub(crate) struct JointComponents {
     spherical: Option<&'static SphericalJoint>,
     distance: Option<&'static DistanceJoint>,
     d6: Option<&'static D6Joint>,
+    collision: Has<JointCollision>,
 }
 
 impl<'w> JointComponentsItem<'w, '_> {
@@ -384,6 +410,7 @@ impl<'w> JointComponentsItem<'w, '_> {
                     frames: [joint.local_frame1, joint.local_frame2],
                     break_force: joint.break_force,
                     break_torque: joint.break_torque,
+                    collision: self.collision,
                     kind: $kind(joint),
                 })
             };
@@ -490,5 +517,24 @@ pub(crate) fn emit_joint_breaks(
         if commands.get_entity(event.joint).is_ok() {
             commands.trigger(event);
         }
+    }
+}
+
+pub(crate) fn read_joint_forces(
+    backend: Res<PhysicsBackend>,
+    stats: Res<PhysicsStats>,
+    mut last_step: Local<u64>,
+    mut forces: Query<(Entity, &mut JointForce)>,
+) {
+    if *last_step == stats.steps {
+        return;
+    }
+    *last_step = stats.steps;
+    for (entity, mut force) in &mut forces {
+        let (linear, angular) = backend.scene.joint_force(entity).unwrap_or_default();
+        force.set_if_neq(JointForce {
+            force: linear,
+            torque: angular,
+        });
     }
 }

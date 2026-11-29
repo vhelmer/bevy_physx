@@ -98,8 +98,8 @@ components fill in defaults.
 | Events | `CollisionEvents` and `ReportContacts` (opt-in markers on colliders), `CollidingEntities` (maintained by physics) |
 | Forces | `ConstantForce` and `ConstantTorque` for persistent forces. Impulses are one-shot commands (`commands.entity(e).apply_impulse(..)`) and are never re-applied. |
 | Sleep | `Sleeping` (read-only marker maintained by physics), `SleepThreshold`, and the `WakeUp` / `PutToSleep` commands |
-| Joints | A joint is its own entity holding one of `FixedJoint`, `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` or `D6Joint`. All have two body references, local frames and break thresholds. Revolute and D6 joints expose drives, and distance joints can use a spring. |
-| Articulations | `Articulation` on the root, the `ArticulationLink` relationship and `ArticulationJoint` on links, optional `ArticulationJointDrives`, and measured `ArticulationJointState` ([ADR 0008](adr/0008-articulation-trees.md)) |
+| Joints | A joint is its own entity holding one of `FixedJoint`, `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` or `D6Joint`. All have two body references, local frames and break thresholds. Revolute and D6 joints expose drives, and distance joints can use a spring. `JointCollision` lets the two bodies collide, and an inserted `JointForce` is overwritten with the joint's force after every step. |
+| Articulations | `Articulation` on the root, the `ArticulationLink` relationship and `ArticulationJoint` (with per-axis armature, friction and speed limit) on links, optional `ArticulationJointDrives`, measured `ArticulationJointState` with the force through the joint ([ADR 0008](adr/0008-articulation-trees.md)), and `ArticulationMimicJoint` entities that couple two joint axes |
 | Controllers | `CharacterController` (upright PhysX capsule or box), `move_character` command and `CharacterControllerOutput` with hits and ground ([ADR 0011](adr/0011-character-controller.md), [ADR 0018](adr/0018-character-hits-and-companions.md)) |
 | Vehicles | `Vehicle`, `VehicleControls` and `VehicleState` for Vehicle2 four-wheel direct drive ([ADR 0012](adr/0012-vehicle2-direct-drive.md)) |
 
@@ -186,12 +186,20 @@ The backend indexes joints by both endpoint entities, including joints waiting f
 an explicit rigid body. It releases native joints before releasing an endpoint
 actor, then reconciles those joints against any recreated actors. A change to a
 static actor's pose wakes dynamic bodies connected to it by an active joint. A
-broken joint stays broken until its component changes.
+broken joint stays broken until its component changes. Creating or releasing a joint
+without collision refilters the contact pairs of its dynamic body when the two
+bodies' bounds overlap, because PhysX does not refilter an existing pair itself.
 
 The backend temporarily removes an articulation from the scene to edit the tree.
 Unaffected links retain their actors and joint coordinates. Drive changes take effect
 in `WriteBackend` without editing the tree. The bridge reads the measured coordinates
-and velocities in batches after the step.
+and velocities in batches after the step, and the incoming joint forces through an
+articulation cache that it recreates after every topology edit. Mimic joints can only
+be created and released while their articulation is off-scene, and must be released
+before their links. The backend releases an articulation's mimic joints before every
+topology edit and recreates them afterwards; a mimic joint whose links do not exist
+yet waits without an error. An articulation is woken up whenever it returns to the
+scene.
 
 ## Schedule
 

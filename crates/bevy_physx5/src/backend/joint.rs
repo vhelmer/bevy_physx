@@ -116,6 +116,11 @@ pub(super) fn descriptor(entity: Entity, desc: &JointDescription) -> sys::BpxJoi
             break_force: desc.break_force,
             break_torque: desc.break_torque,
             user_data: entity.to_bits(),
+            flags: if desc.collision {
+                sys::BPX_JOINT_FLAG_COLLISION
+            } else {
+                0
+            },
         },
         kind,
         options,
