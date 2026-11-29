@@ -4,8 +4,7 @@
 
  - `TransformInterpolation`: smooths the rendered motion of a body between fixed
    physics steps; the examples enable it for dynamic bodies
- - `Collider::cylinder` and `Collider::cone`, exact PhysX convex-core shapes; the
-   character controller does not collide with them yet
+ - `Collider::cylinder` and `Collider::cone`, exact PhysX convex-core shapes
  - `RigidBodyDisabled` takes a body out of the simulation, queries and events
    without despawning it, and `ColliderDisabled` does the same for a collider
  - `QueryOnly` and `ExcludeFromQueries` colliders
@@ -20,16 +19,24 @@
    `QueryFilter::any_hit`
  - `PhysicsPickingPlugin`, a `bevy_picking` backend for colliders, behind the new
    `picking` feature; the `raycast` example uses it
+ - character controllers report their `hits` and `ground` with entities, push
+   dynamic bodies with `push_force`, can be boxes (`CharacterShape`,
+   `CharacterController::cuboid`), have an `up` direction and a `min_move_distance`,
+   and collide with cylinders and cones
 
 ### Changed
 
  - `RayHit` and `ShapeHit` have new public fields
+ - `CharacterController::radius` and `cylinder_height` moved into `shape`; use
+   `CharacterController::capsule`. `CharacterControllerOutput` is no longer `Copy`
  - `PhysicsPlugin` has two new public fields; construct it with `..default()`
  - bridge ABI 15: shape offsets, solver properties, scene settings, convex-core
    geometry and `bpx_scene_set_actor_enabled`; joints may connect removed actors
  - bridge ABI 16: triangle indices and barycentric coordinates in hits, any-hit
    queries, batched sweeps and overlaps, point overlap, closest point and
    penetration
+ - bridge ABI 17: controller hits, box controllers, up direction, minimum move
+   distance and convex companions for cylinders and cones
 
 ## 0.10.0-alpha.1 - Bevy 0.20 - 2026-11-29
 

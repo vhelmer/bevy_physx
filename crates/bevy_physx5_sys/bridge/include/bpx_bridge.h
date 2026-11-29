@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 16u
+#define BPX_BRIDGE_ABI_VERSION 17u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -258,35 +258,75 @@ uint32_t bpx_scene_rigid_actor_count(const BpxScene* scene);
 void bpx_scene_set_gravity(BpxScene* scene, BpxVec3 gravity);
 BpxVec3 bpx_scene_get_gravity(const BpxScene* scene);
 
-/* Upright capsule controller. The center and displacement are in world space.
- * The proxy actor is managed by the scene and excluded from rigid-body readback. */
+/* Character controller, upright along `up`. The center and displacement are in world
+ * space. The proxy actor is managed by the scene and excluded from rigid-body readback.
+ * PhysX controllers do not collide with convex-core geometry, so every cylinder and
+ * cone scene-query shape gets a hidden query-only convex companion (32-sided) that
+ * only controllers see. Companions add to the shape count, not to the convex mesh count. */
 typedef struct BpxController BpxController;
+
+#define BPX_CONTROLLER_CAPSULE 0u
+#define BPX_CONTROLLER_BOX 1u
 
 typedef struct BpxControllerDesc {
     BpxVec3 center;
-    float radius;
-    float cylinder_height;
+    /* Unit length. */
+    BpxVec3 up;
+    /* BPX_CONTROLLER_*. */
+    uint32_t shape;
+    /* Capsule: [radius, cylinder height, unused]. Box: half extents [side, height
+     * (along up), forward]; side and forward are world X and Z when up is +Y. */
+    float size[3];
     float step_offset;
     float contact_offset;
     float slope_cosine;
     uint32_t memberships;
     uint32_t filters;
+    /* Reported as the collider and body of this controller in other controllers' hits. */
+    uint64_t user_data;
 } BpxControllerDesc;
 
 #define BPX_CONTROLLER_HIT_SIDE 1u
 #define BPX_CONTROLLER_HIT_ABOVE 2u
 #define BPX_CONTROLLER_HIT_BELOW 4u
 
+#define BPX_NO_GROUND 0xFFFFFFFFu
+
 typedef struct BpxControllerMove {
     BpxVec3 center;
     uint32_t collisions;
+    /* Hits of this move, readable with bpx_controller_hits. */
+    uint32_t hit_count;
+    /* Index of the hit the controller stands on, or BPX_NO_GROUND. */
+    uint32_t ground;
 } BpxControllerMove;
+
+/* The hit is another controller; collider and body are its user data. */
+#define BPX_CONTROLLER_HIT_CONTROLLER 1u
+
+/* A shape or controller touched during a move, once per shape or controller, in the
+ * order PhysX reported them. Filled by PhysX's hit report and read after the move. */
+typedef struct BpxControllerHit {
+    uint64_t collider;
+    uint64_t body;
+    BpxVec3 point;
+    BpxVec3 normal;
+    /* The direction of the motion that hit. */
+    BpxVec3 direction;
+    /* BPX_NO_FACE unless a triangle mesh (original order) or height field. */
+    uint32_t face_index;
+    uint32_t flags;
+} BpxControllerHit;
 
 BpxStatus bpx_controller_create(BpxScene* scene, const BpxControllerDesc* desc, BpxController** out_controller);
 void bpx_controller_release(BpxController* controller);
 void bpx_controller_set_layers(BpxController* controller, uint32_t memberships, uint32_t filters);
 BpxStatus bpx_controller_set_center(BpxController* controller, BpxVec3 center);
-BpxStatus bpx_controller_move(BpxController* controller, BpxVec3 displacement, float dt, BpxControllerMove* out_move);
+/* Moves are skipped when shorter than min_distance (>= 0). */
+BpxStatus bpx_controller_move(BpxController* controller, BpxVec3 displacement, float min_distance, float dt,
+                              BpxControllerMove* out_move);
+/* Copies up to `capacity` hits of the last move; returns their total number. */
+uint32_t bpx_controller_hits(const BpxController* controller, BpxControllerHit* out, uint32_t capacity);
 
 typedef struct BpxActiveActor {
     uint64_t user_data;

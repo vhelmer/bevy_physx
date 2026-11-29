@@ -1,4 +1,4 @@
-//! Move a capsule controller with keyboard input and gameplay gravity.
+//! Move a capsule controller with keyboard input and gameplay gravity, and push crates.
 
 use bevy::prelude::*;
 use bevy_physx5::prelude::*;
@@ -10,7 +10,8 @@ fn main() {
             DefaultPlugins,
             PhysicsPlugin::default(),
             ExamplePlugin {
-                description: "Move with WASD and jump with J. Try the steps and slide along the wall.",
+                description: "Move with WASD and jump with J. Try the steps, slide along the \
+                              wall and the pillar, and push the crates.",
                 camera: OrbitCamera::looking_at(Vec3::Y, 13.0),
             },
         ))
@@ -45,15 +46,27 @@ fn setup(
             Paint(palette(i)),
         ));
     }
-    let controller = CharacterController::default();
     commands.spawn((
-        controller,
+        Collider::cylinder(0.4, 3.0),
+        Transform::from_xyz(4.5, 1.5, -2.5),
+        Paint(palette(4)),
+    ));
+    for (i, x) in [-0.5, 0.6, 4.0].into_iter().enumerate() {
+        commands.spawn((
+            RigidBody::Dynamic,
+            Collider::cuboid(0.8, 0.8, 0.8),
+            Transform::from_xyz(x, 0.4, -4.0 + i as f32 * 0.3),
+            Paint(palette(i + 6)),
+        ));
+    }
+    commands.spawn((
+        CharacterController {
+            push_force: 8.0,
+            ..CharacterController::capsule(0.3, 1.0)
+        },
         VerticalSpeed::default(),
         Transform::from_xyz(-1.5, 0.9, 3.0),
-        Mesh3d(meshes.add(Capsule3d::new(
-            controller.radius,
-            controller.cylinder_height,
-        ))),
+        Mesh3d(meshes.add(Capsule3d::new(0.3, 1.0))),
         MeshMaterial3d(materials.add(StandardMaterial::from_color(palette(5)))),
     ));
 }

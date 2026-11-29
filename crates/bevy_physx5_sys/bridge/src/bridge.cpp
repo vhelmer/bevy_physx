@@ -412,6 +412,9 @@ struct BpxPhysics {
     PxPhysics* physics = nullptr;
     PxTolerancesScale scale;
     uint32_t refcount = 0;
+    // Unit cylinder and cone hulls for controller companions, cooked on first use.
+    std::mutex companionMutex;
+    PxConvexMesh* companionMeshes[2] = {nullptr, nullptr};
 #if PX_SUPPORT_OMNI_PVD
     PxOmniPvd* omniPvd = nullptr;
     bpx::OmniPvdFile capture{errors};
@@ -436,6 +439,9 @@ struct BpxPhysics {
 
     // The caller has released any needed extensions and no scene remains.
     ~BpxPhysics() {
+        for (PxConvexMesh* mesh : companionMeshes) {
+            if (mesh) mesh->release();
+        }
         if (physics) physics->release();
 #if PX_SUPPORT_OMNI_PVD
         releaseOmniPvd();
@@ -459,6 +465,93 @@ struct BpxScene {
     SimulationEvents events;
     PairRules pairRules;
 };
+
+namespace {
+// PhysX controllers ignore convex-core geometry, so each cylinder or cone scene-query
+// shape gets a companion: a query-only convex hull on the same actor. Companions are
+// marked in word 3 of their query filter data, which no user query sets, so only
+// controller queries (bpx_controller_move) find them. A companion's user data points
+// to its primary shape.
+constexpr PxU32 COMPANION_QUERY_BIT = 1u << 31;
+constexpr PxU32 COMPANION_SIDES = 32;
+
+bool isCompanion(const PxShape& shape) { return (shape.getQueryFilterData().word3 & COMPANION_QUERY_BIT) != 0; }
+
+// The shape that a hit on `shape` stands for.
+const PxShape& primaryShape(const PxShape& shape) {
+    return isCompanion(shape) ? *static_cast<const PxShape*>(shape.userData) : shape;
+}
+
+PxShape* findCompanion(const PxRigidActor& actor, const PxShape& primary) {
+    if (primary.getGeometry().getType() != PxGeometryType::eCONVEXCORE) return nullptr;
+    PxShape* shapes[16];
+    const PxU32 total = actor.getNbShapes();
+    for (PxU32 start = 0; start < total; start += 16) {
+        const PxU32 n = actor.getShapes(shapes, 16, start);
+        for (PxU32 i = 0; i < n; ++i) {
+            if (isCompanion(*shapes[i]) && shapes[i]->userData == &primary) return shapes[i];
+        }
+    }
+    return nullptr;
+}
+
+// A unit cylinder or cone (height and radius 1) along X, centered like PxConvexCore.
+PxConvexMesh* companionMesh(BpxPhysics& physics, bool cone) {
+    std::lock_guard<std::mutex> lock(physics.companionMutex);
+    PxConvexMesh*& mesh = physics.companionMeshes[cone ? 1 : 0];
+    if (mesh != nullptr) return mesh;
+    std::vector<PxVec3> points;
+    for (PxU32 i = 0; i < COMPANION_SIDES; ++i) {
+        const PxReal angle = PxTwoPi * static_cast<PxReal>(i) / static_cast<PxReal>(COMPANION_SIDES);
+        points.push_back(PxVec3(-0.5f, PxCos(angle), PxSin(angle)));
+        if (!cone) points.push_back(PxVec3(0.5f, PxCos(angle), PxSin(angle)));
+    }
+    if (cone) points.push_back(PxVec3(0.5f, 0.0f, 0.0f));
+    PxConvexMeshDesc desc;
+    desc.points.count = static_cast<PxU32>(points.size());
+    desc.points.stride = sizeof(PxVec3);
+    desc.points.data = points.data();
+    desc.flags = PxConvexFlag::eCOMPUTE_CONVEX;
+    mesh = PxCreateConvexMesh(PxCookingParams(physics.scale), desc, physics.physics->getPhysicsInsertionCallback());
+    return mesh;
+}
+
+// Adds the companion `primary` needs, if any; false if it cannot be created.
+bool attachCompanion(PxRigidActor& actor, PxShape& primary, const BpxGeometry& g, const PxMaterial& material) {
+    if (g.kind != BPX_GEOMETRY_CYLINDER && g.kind != BPX_GEOMETRY_CONE) return true;
+    // Controllers skip triggers and shapes outside scene queries.
+    const PxShapeFlags flags = primary.getFlags();
+    if (!flags.isSet(PxShapeFlag::eSCENE_QUERY_SHAPE) || flags.isSet(PxShapeFlag::eTRIGGER_SHAPE)) return true;
+    // Shapes exist only while the process-wide physics does.
+    PxConvexMesh* mesh = gPhysics != nullptr ? companionMesh(*gPhysics, g.kind == BPX_GEOMETRY_CONE) : nullptr;
+    if (mesh == nullptr) return false;
+    const PxConvexMeshGeometry geometry(mesh, PxMeshScale(PxVec3(g.params[1], g.params[0], g.params[0])));
+    PxShape* companion =
+        PxRigidActorExt::createExclusiveShape(actor, geometry, material, PxShapeFlag::eSCENE_QUERY_SHAPE);
+    if (companion == nullptr) return false;
+    companion->setLocalPose(primary.getLocalPose());
+    companion->userData = &primary;
+    // Controllers filter layers by simulation filter data.
+    companion->setSimulationFilterData(primary.getSimulationFilterData());
+    companion->setQueryFilterData(PxFilterData(0, 0, 0, COMPANION_QUERY_BIT));
+    return true;
+}
+
+bool hasTriangles(const PxShape& shape) {
+    const PxGeometryType::Enum type = shape.getGeometry().getType();
+    return type == PxGeometryType::eTRIANGLEMESH || type == PxGeometryType::eHEIGHTFIELD;
+}
+
+// Cooking reorders mesh triangles; maps a triangle index of `shape` back to the
+// order given to cooking.
+uint32_t originalFace(const PxShape& shape, PxU32 face) {
+    const PxGeometry& geometry = shape.getGeometry();
+    if (geometry.getType() != PxGeometryType::eTRIANGLEMESH) return face;
+    const PxTriangleMesh* mesh = static_cast<const PxTriangleMeshGeometry&>(geometry).triangleMesh;
+    const PxU32* remap = mesh->getTrianglesRemap();
+    return remap != nullptr && face < mesh->getNbTriangles() ? remap[face] : face;
+}
+}  // namespace
 
 extern "C" BpxStatus bpx_scene_set_pair_rules(BpxScene* scene, const BpxColliderRule* rules,
                                              uint32_t rule_count, const uint64_t* exclusions,
@@ -627,7 +720,9 @@ extern "C" void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCo
     out_counts->scenes = p.getNbScenes();
     out_counts->shapes = p.getNbShapes();
     out_counts->materials = p.getNbMaterials();
-    out_counts->convex_meshes = p.getNbConvexMeshes();
+    PxU32 companions = 0;
+    for (const PxConvexMesh* mesh : physics->companionMeshes) companions += mesh != nullptr ? 1 : 0;
+    out_counts->convex_meshes = p.getNbConvexMeshes() - companions;
     out_counts->triangle_meshes = p.getNbTriangleMeshes();
     out_counts->height_fields = p.getNbHeightFields();
     out_counts->constraints = p.getNbConstraints();
@@ -845,9 +940,19 @@ extern "C" bool bpx_scene_uses_direct_gpu(const BpxScene* scene) {
 #endif
 }
 
+namespace {
+void deleteControllerData(PxController& controller);
+}  // namespace
+
 extern "C" void bpx_scene_release(BpxScene* scene) {
     if (scene == nullptr) return;
-    if (scene->controllers != nullptr) scene->controllers->release();
+    if (scene->controllers != nullptr) {
+        // The manager releases the remaining controllers but not their data.
+        for (PxU32 i = 0; i < scene->controllers->getNbControllers(); ++i) {
+            deleteControllerData(*scene->controllers->getController(i));
+        }
+        scene->controllers->release();
+    }
     // The dispatcher must outlive the scene.
     if (scene->scene != nullptr) scene->scene->release();
     if (scene->dispatcher != nullptr) scene->dispatcher->release();
@@ -909,6 +1014,9 @@ extern "C" BpxVec3 bpx_scene_get_gravity(const BpxScene* scene) {
 
 namespace {
 PxController& px(BpxController* controller) { return *reinterpret_cast<PxController*>(controller); }
+const PxController& px(const BpxController* controller) {
+    return *reinterpret_cast<const PxController*>(controller);
+}
 
 PxShape& controllerShape(const PxController& controller) {
     PxShape* shape = nullptr;
@@ -923,6 +1031,8 @@ public:
 
     PxQueryHitType::Enum preFilter(const PxFilterData&, const PxShape* shape, const PxRigidActor*,
                                   PxHitFlags&) override {
+        // Controllers ignore convex cores; their companions stand in for them.
+        if (shape->getGeometry().getType() == PxGeometryType::eCONVEXCORE) return PxQueryHitType::eNONE;
         return layersInteract(layers, shape->getSimulationFilterData())
             ? PxQueryHitType::eBLOCK : PxQueryHitType::eNONE;
     }
@@ -939,16 +1049,95 @@ public:
 private:
     PxFilterData layers;
 };
+
+// Per-controller state, in PxController::userData.
+struct ControllerData {
+    uint64_t userData = 0;
+    std::vector<BpxControllerHit> hits;
+    // What each hit touched (a primary shape or a controller), to report each once.
+    std::vector<const void*> touched;
+
+    void record(const void* target, const BpxControllerHit& hit) {
+        if (std::find(touched.begin(), touched.end(), target) != touched.end()) return;
+        touched.push_back(target);
+        hits.push_back(hit);
+    }
+};
+
+ControllerData& controllerData(const PxController& controller) {
+    return *static_cast<ControllerData*>(controller.getUserData());
+}
+
+BpxControllerHit controllerHit(const PxControllerHit& hit) {
+    BpxControllerHit out{};
+    out.point = BpxVec3{static_cast<float>(hit.worldPos.x), static_cast<float>(hit.worldPos.y),
+                        static_cast<float>(hit.worldPos.z)};
+    out.normal = fromPx(hit.worldNormal);
+    out.direction = fromPx(hit.dir);
+    out.face_index = BPX_NO_FACE;
+    return out;
+}
+
+// Runs inside PxController::move on the calling thread; only buffers hits.
+class ControllerHitReport final : public PxUserControllerHitReport {
+public:
+    void onShapeHit(const PxControllerShapeHit& hit) override {
+        const PxShape& shape = primaryShape(*hit.shape);
+        BpxControllerHit out = controllerHit(hit);
+        out.collider = userData(shape.userData);
+        out.body = userData(hit.actor->userData);
+        if (hasTriangles(shape)) out.face_index = originalFace(shape, hit.triangleIndex);
+        controllerData(*hit.controller).record(&shape, out);
+    }
+
+    void onControllerHit(const PxControllersHit& hit) override {
+        BpxControllerHit out = controllerHit(hit);
+        out.collider = out.body = controllerData(*hit.other).userData;
+        out.flags = BPX_CONTROLLER_HIT_CONTROLLER;
+        controllerData(*hit.controller).record(hit.other, out);
+    }
+
+    void onObstacleHit(const PxControllerObstacleHit&) override {}
+};
+
+ControllerHitReport gControllerHitReport;
+
+void deleteControllerData(PxController& controller) {
+    delete static_cast<ControllerData*>(controller.getUserData());
+    controller.setUserData(nullptr);
+}
+
+void describeController(const BpxControllerDesc& desc, PxMaterial& material, PxControllerDesc& out) {
+    out.position = PxExtendedVec3(desc.center.x, desc.center.y, desc.center.z);
+    out.upDirection = toPx(desc.up);
+    out.stepOffset = desc.step_offset;
+    out.contactOffset = desc.contact_offset;
+    out.slopeLimit = desc.slope_cosine;
+    out.material = &material;
+    out.reportCallback = &gControllerHitReport;
+}
 } // namespace
 
 extern "C" BpxStatus bpx_controller_create(BpxScene* scene, const BpxControllerDesc* desc, BpxController** out) {
     if (scene == nullptr || desc == nullptr || out == nullptr) return BPX_ERR_INVALID_ARGUMENT;
     if (bpx_scene_uses_direct_gpu(scene)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
-    if (!isFinite(desc->center) || !isPositive(desc->radius) || !isPositive(desc->cylinder_height) ||
+    const float* size = desc->size;
+    float height = 0.0f;
+    switch (desc->shape) {
+        case BPX_CONTROLLER_CAPSULE:
+            if (!isPositive(size[0]) || !isPositive(size[1])) return BPX_ERR_INVALID_ARGUMENT;
+            height = size[0] * 2.0f + size[1];
+            break;
+        case BPX_CONTROLLER_BOX:
+            if (!isPositive(size[0]) || !isPositive(size[1]) || !isPositive(size[2])) return BPX_ERR_INVALID_ARGUMENT;
+            height = size[1] * 2.0f;
+            break;
+        default: return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (!isFinite(desc->center) || !isFinite(desc->up) || PxAbs(toPx(desc->up).magnitude() - 1.0f) > 1e-3f ||
         !isPositive(desc->contact_offset) || !isFinite(desc->step_offset) || desc->step_offset < 0.0f ||
         !isFinite(desc->slope_cosine) || desc->slope_cosine < 0.0f || desc->slope_cosine > 1.0f ||
-        !isFinite(desc->radius * 2.0f + desc->cylinder_height) ||
-        desc->step_offset > desc->radius * 2.0f + desc->cylinder_height) return BPX_ERR_INVALID_ARGUMENT;
+        !isFinite(height) || desc->step_offset > height) return BPX_ERR_INVALID_ARGUMENT;
 
     if (scene->controllers == nullptr) {
         scene->controllers = PxCreateControllerManager(*scene->scene);
@@ -956,19 +1145,32 @@ extern "C" BpxStatus bpx_controller_create(BpxScene* scene, const BpxControllerD
     }
     PxMaterial* material = scene->owner->physics->createMaterial(0.0f, 0.0f, 0.0f);
     if (material == nullptr) return BPX_ERR_CREATION_FAILED;
-    PxCapsuleControllerDesc native;
-    native.position = PxExtendedVec3(desc->center.x, desc->center.y, desc->center.z);
-    native.radius = desc->radius;
-    native.height = desc->cylinder_height;
-    native.stepOffset = desc->step_offset;
-    native.contactOffset = desc->contact_offset;
-    native.slopeLimit = desc->slope_cosine;
-    native.climbingMode = PxCapsuleClimbingMode::eCONSTRAINED;
-    native.material = material;
-    PxController* controller = scene->controllers->createController(native);
+    PxController* controller = nullptr;
+    if (desc->shape == BPX_CONTROLLER_CAPSULE) {
+        PxCapsuleControllerDesc native;
+        describeController(*desc, *material, native);
+        native.radius = size[0];
+        native.height = size[1];
+        native.climbingMode = PxCapsuleClimbingMode::eCONSTRAINED;
+        controller = scene->controllers->createController(native);
+    } else {
+        PxBoxControllerDesc native;
+        describeController(*desc, *material, native);
+        native.halfSideExtent = size[0];
+        native.halfHeight = size[1];
+        native.halfForwardExtent = size[2];
+        controller = scene->controllers->createController(native);
+    }
     material->release();
     if (controller == nullptr) return BPX_ERR_CREATION_FAILED;
 
+    ControllerData* data = new (std::nothrow) ControllerData();
+    if (data == nullptr) {
+        controller->release();
+        return BPX_ERR_CREATION_FAILED;
+    }
+    data->userData = desc->user_data;
+    controller->setUserData(data);
     PxShape& shape = controllerShape(*controller);
     shape.setFlag(PxShapeFlag::eSCENE_QUERY_SHAPE, false);
     shape.setFlag(PxShapeFlag::eSIMULATION_SHAPE, false);
@@ -979,7 +1181,9 @@ extern "C" BpxStatus bpx_controller_create(BpxScene* scene, const BpxControllerD
 }
 
 extern "C" void bpx_controller_release(BpxController* controller) {
-    if (controller != nullptr) px(controller).release();
+    if (controller == nullptr) return;
+    deleteControllerData(px(controller));
+    px(controller).release();
 }
 
 extern "C" void bpx_controller_set_layers(BpxController* controller, uint32_t memberships, uint32_t filters) {
@@ -995,9 +1199,10 @@ extern "C" BpxStatus bpx_controller_set_center(BpxController* controller, BpxVec
     return BPX_OK;
 }
 
-extern "C" BpxStatus bpx_controller_move(BpxController* controller, BpxVec3 displacement, float dt,
-                                           BpxControllerMove* out) {
-    if (controller == nullptr || out == nullptr || !isFinite(displacement) || !isPositive(dt)) {
+extern "C" BpxStatus bpx_controller_move(BpxController* controller, BpxVec3 displacement, float min_distance,
+                                           float dt, BpxControllerMove* out) {
+    if (controller == nullptr || out == nullptr || !isFinite(displacement) || !isPositive(dt) ||
+        !isFinite(min_distance) || min_distance < 0.0f) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
     PxController& native = px(controller);
@@ -1008,15 +1213,52 @@ extern "C" BpxStatus bpx_controller_move(BpxController* controller, BpxVec3 disp
         for (PxU32 i = 0; i < manager.getNbControllers(); ++i) manager.getController(i)->invalidateCache();
         scene->controllerFiltersChanged = false;
     }
+    ControllerData& data = controllerData(native);
+    data.hits.clear();
+    data.touched.clear();
     ControllerFilter filter(controllerShape(native).getSimulationFilterData());
-    const PxControllerFilters filters(nullptr, &filter, &filter);
-    const PxControllerCollisionFlags hits = native.move(toPx(displacement), 0.0f, dt, filters);
+    // Matches every shape with a membership, and companions (see COMPANION_QUERY_BIT).
+    const PxFilterData query(UINT32_MAX, 0, 0, COMPANION_QUERY_BIT);
+    const PxControllerFilters filters(&query, &filter, &filter);
+    const PxControllerCollisionFlags hits = native.move(toPx(displacement), min_distance, dt, filters);
     const PxExtendedVec3& center = native.getPosition();
     out->center = BpxVec3{static_cast<float>(center.x), static_cast<float>(center.y), static_cast<float>(center.z)};
     out->collisions = (hits.isSet(PxControllerCollisionFlag::eCOLLISION_SIDES) ? BPX_CONTROLLER_HIT_SIDE : 0u) |
                       (hits.isSet(PxControllerCollisionFlag::eCOLLISION_UP) ? BPX_CONTROLLER_HIT_ABOVE : 0u) |
                       (hits.isSet(PxControllerCollisionFlag::eCOLLISION_DOWN) ? BPX_CONTROLLER_HIT_BELOW : 0u);
+    out->hit_count = static_cast<uint32_t>(data.hits.size());
+
+    out->ground = BPX_NO_GROUND;
+    if (hits.isSet(PxControllerCollisionFlag::eCOLLISION_DOWN)) {
+        PxControllerState state;
+        native.getState(state);
+        const PxVec3 up = native.getUpDirection();
+        float best = -PX_MAX_F32;
+        for (uint32_t i = 0; i < data.hits.size(); ++i) {
+            const BpxControllerHit& hit = data.hits[i];
+            const bool controllerHit = (hit.flags & BPX_CONTROLLER_HIT_CONTROLLER) != 0;
+            if (state.standOnAnotherCCT) {
+                // The state does not say which controller; take the most upright one.
+                const float alignment = toPx(hit.normal).dot(up);
+                if (controllerHit && alignment > best) {
+                    best = alignment;
+                    out->ground = i;
+                }
+            } else if (!controllerHit && state.touchedShape != nullptr &&
+                       data.touched[i] == &primaryShape(*state.touchedShape)) {
+                out->ground = i;
+                break;
+            }
+        }
+    }
     return BPX_OK;
+}
+
+extern "C" uint32_t bpx_controller_hits(const BpxController* controller, BpxControllerHit* out, uint32_t capacity) {
+    if (controller == nullptr) return 0;
+    const std::vector<BpxControllerHit>& hits = controllerData(px(controller)).hits;
+    if (out != nullptr) std::copy_n(hits.begin(), std::min<size_t>(capacity, hits.size()), out);
+    return static_cast<uint32_t>(hits.size());
 }
 
 extern "C" uint32_t bpx_scene_active_actors(BpxScene* scene, BpxActiveActor* out, uint32_t capacity) {
@@ -2145,6 +2387,10 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
     shape->userData = reinterpret_cast<void*>(static_cast<uintptr_t>(desc->user_data));
     shape->setSimulationFilterData(toFilterData(desc->filter, desc->filter_id));
     shape->setQueryFilterData(PxFilterData(desc->filter.memberships, 0, 0, 0));
+    if (!attachCompanion(rigid, *shape, desc->geometry, material)) {
+        rigid.detachShape(*shape);
+        return BPX_ERR_CREATION_FAILED;
+    }
 
     *out_shape = reinterpret_cast<BpxShape*>(shape);
     return BPX_OK;
@@ -2157,12 +2403,16 @@ extern "C" void bpx_actor_detach_shape(BpxActor* actor, BpxShape* shape) {
     if (pxScene != nullptr && pxScene->userData != nullptr) {
         static_cast<BpxScene*>(pxScene->userData)->events.recordRemoved(px(shape), *px(actor));
     }
+    if (PxShape* companion = findCompanion(*px(actor), *px(shape))) px(actor)->detachShape(*companion);
     px(actor)->detachShape(*px(shape));
 }
 
 extern "C" BpxStatus bpx_shape_set_local_pose(BpxShape* shape, BpxTransform local_pose) {
     if (shape == nullptr || !isValid(local_pose)) return BPX_ERR_INVALID_ARGUMENT;
     px(shape)->setLocalPose(toPx(local_pose));
+    if (const PxRigidActor* actor = px(shape)->getActor()) {
+        if (PxShape* companion = findCompanion(*actor, *px(shape))) companion->setLocalPose(toPx(local_pose));
+    }
     return BPX_OK;
 }
 
@@ -2177,6 +2427,11 @@ extern "C" BpxStatus bpx_shape_set_filter(BpxShape* shape, BpxFilter filter) {
     }
     native.setSimulationFilterData(toFilterData(filter, previous.word3));
     native.setQueryFilterData(PxFilterData(filter.memberships, 0, 0, 0));
+    if (const PxRigidActor* actor = native.getActor()) {
+        if (PxShape* companion = findCompanion(*actor, native)) {
+            companion->setSimulationFilterData(native.getSimulationFilterData());
+        }
+    }
     return BPX_OK;
 }
 
@@ -2253,11 +2508,6 @@ BpxQueryHit toHit(const PxActorShape& target) {
     return out;
 }
 
-bool hasTriangles(const PxShape& shape) {
-    const PxGeometryType::Enum type = shape.getGeometry().getType();
-    return type == PxGeometryType::eTRIANGLEMESH || type == PxGeometryType::eHEIGHTFIELD;
-}
-
 BpxQueryHit toHit(const PxActorShape& target, const PxLocationHit& hit) {
     BpxQueryHit out = toHit(target);
     out.position = BpxVec3{hit.position.x, hit.position.y, hit.position.z};
@@ -2265,13 +2515,8 @@ BpxQueryHit toHit(const PxActorShape& target, const PxLocationHit& hit) {
     out.distance = hit.distance;
     if (hit.hadInitialOverlap()) out.flags |= BPX_HIT_INITIAL_OVERLAP;
     // Convex meshes report polygon indices, which are not triangles.
-    if (hit.flags.isSet(PxHitFlag::eFACE_INDEX) && hasTriangles(*target.shape)) out.face_index = hit.faceIndex;
-    // Cooking reorders mesh triangles; report the index in the original order.
-    const PxGeometry& geometry = target.shape->getGeometry();
-    if (out.face_index != BPX_NO_FACE && geometry.getType() == PxGeometryType::eTRIANGLEMESH) {
-        const PxTriangleMesh* mesh = static_cast<const PxTriangleMeshGeometry&>(geometry).triangleMesh;
-        const PxU32* remap = mesh->getTrianglesRemap();
-        if (remap != nullptr && out.face_index < mesh->getNbTriangles()) out.face_index = remap[out.face_index];
+    if (hit.flags.isSet(PxHitFlag::eFACE_INDEX) && hasTriangles(*target.shape)) {
+        out.face_index = originalFace(*target.shape, hit.faceIndex);
     }
     return out;
 }

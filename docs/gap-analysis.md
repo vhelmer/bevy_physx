@@ -51,9 +51,9 @@ or it is a notable difference from O3DE; **low** means it is useful but optional
 | Queries | Closest point, point containment and penetration depth | PhysX `PxGeometryQuery`; Avian `project_point` | medium | 6d (done) |
 | Queries | A Rust predicate filter (promised by `architecture.md`) | O3DE filter callback | medium | 6d (done) |
 | Queries | A `bevy_picking` backend | Avian | medium | 6d (done) |
-| Characters | Hit reports with the entities touched; pushing dynamic bodies | O3DE `onShapeHit` | medium | 6e |
-| Characters | Box controller, up direction, minimum move distance, maximum speed, ground detection | O3DE `Character`, `CharacterGameplayComponent` | medium | 6e |
-| Characters | Collision with cylinder and cone colliders, which the PhysX controller ignores (`PxConvexCoreGeometry`) | PhysX CCT | high | 6e |
+| Characters | Hit reports with the entities touched; pushing dynamic bodies | O3DE `onShapeHit` | medium | 6e (done) |
+| Characters | Box controller, up direction, minimum move distance, maximum speed (not needed: game code supplies the displacement), ground detection | O3DE `Character`, `CharacterGameplayComponent` | medium | 6e (done) |
+| Characters | Collision with cylinder and cone colliders, which the PhysX controller ignores (`PxConvexCoreGeometry`) | PhysX CCT | high | 6e (done) |
 | Meshes | Several materials per triangle mesh or height field; height-field holes | O3DE material slots, per-sample height-field materials | high | 6f |
 | Joints | Collision between jointed bodies; joint force read-back | PhysX `eCOLLISION_ENABLED`, `PxConstraint::getForce` | medium | 6g |
 | Articulations | Joint friction, armature and maximum joint velocity; incoming joint force (O3DE force sensors); mimic joints | O3DE `ArticulationLinkConfiguration`, sensors; PhysX `PxArticulationMimicJoint` | medium | 6g |

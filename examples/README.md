@@ -21,7 +21,7 @@ cargo run --release --example cube_stacks
 | `mesh_colliders` | Convex hulls, a triangle mesh and a height field |
 | `articulation` | A swinging fixed-base chain. Press `R` to extend it. |
 | `test_articulation_drives` | Position and velocity drives on articulated arms |
-| `character_controller` | Capsule movement, steps and wall sliding. Move with WASD and jump with J. |
+| `character_controller` | Capsule movement, steps, wall sliding, a cylinder pillar and pushing crates. Move with WASD and jump with J. |
 | `vehicle` | Vehicle2 raycast suspension and direct drive. Drive with W/S, steer with A/D, brake with B. |
 | `contact_rules` | One-way, solid and pair-excluded platforms side by side. Press `R` to launch the balls again. |
 

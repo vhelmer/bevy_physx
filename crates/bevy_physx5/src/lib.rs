@@ -70,7 +70,9 @@ pub use collider::{
     PhysicsError, QueryOnly, Sensor,
 };
 pub use contact_rules::{CollisionExclusions, ContactFriction, ContactModification, OneWayContact};
-pub use controller::{CharacterController, CharacterControllerOutput};
+pub use controller::{
+    CharacterController, CharacterControllerOutput, CharacterHit, CharacterShape,
+};
 #[cfg(feature = "debug-render")]
 pub use debug::{PhysicsDebugLine, PhysicsDebugLines, PhysicsDebugPlugin, PhysicsGizmos};
 pub use diagnostics::PhysicsDiagnosticsPlugin;
@@ -107,23 +109,23 @@ pub mod prelude {
         AngularDamping, AngularInertia, AngularVelocity, Articulation, ArticulationChildren,
         ArticulationDrive, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
         ArticulationJointState, ArticulationLink, BroadPhase, Ccd, CenterOfMass,
-        CharacterController, CharacterControllerOutput, ClosestPoint, Collider,
-        ColliderConstructor, ColliderDensity, ColliderDisabled, ColliderMesh, ColliderMeshKind,
-        ColliderOf, ColliderOffsets, CollidingEntities, CollisionEnded, CollisionEvents,
-        CollisionExclusions, CollisionLayers, CollisionStarted, CombineMode, ConstantForce,
-        ConstantTorque, ContactFriction, ContactModification, ContactsReported, CookedColliderMesh,
-        D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries,
-        FixedJoint, GpuMode, GpuReadback, Gravity, GravityScale, JointBroken, JointLimit,
-        JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
-        MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed, MeshCookingError,
-        MeshCookingSettings, OneWayContact, Penetration, PhysicsDiagnosticsPlugin,
-        PhysicsEntityCommands, PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin,
-        PhysicsSchedule, PhysicsStats, PhysicsSystems, PrismaticJoint, QueryFilter, QueryOnly,
-        RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint, RigidBody,
-        RigidBodyDisabled, Sensor, SensorEntered, SensorExited, ShapeCast, ShapeHit, ShapeOverlap,
-        SleepThreshold, Sleeping, Solver, SolverIterations, SpatialQuery, SpeculativeCcd,
-        SphericalJoint, SwingCone, TransformInterpolation, Vehicle, VehicleControls, VehicleState,
-        VehicleWheel, VehicleWheelState,
+        CharacterController, CharacterControllerOutput, CharacterHit, CharacterShape, ClosestPoint,
+        Collider, ColliderConstructor, ColliderDensity, ColliderDisabled, ColliderMesh,
+        ColliderMeshKind, ColliderOf, ColliderOffsets, CollidingEntities, CollisionEnded,
+        CollisionEvents, CollisionExclusions, CollisionLayers, CollisionStarted, CombineMode,
+        ConstantForce, ConstantTorque, ContactFriction, ContactModification, ContactsReported,
+        CookedColliderMesh, D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint,
+        ExcludeFromQueries, FixedJoint, GpuMode, GpuReadback, Gravity, GravityScale, JointBroken,
+        JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass,
+        MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed,
+        MeshCookingError, MeshCookingSettings, OneWayContact, Penetration,
+        PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
+        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
+        PrismaticJoint, QueryFilter, QueryOnly, RayCast, RayHit, ReportContacts, RevoluteDrive,
+        RevoluteJoint, RigidBody, RigidBodyDisabled, Sensor, SensorEntered, SensorExited,
+        ShapeCast, ShapeHit, ShapeOverlap, SleepThreshold, Sleeping, Solver, SolverIterations,
+        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone, TransformInterpolation, Vehicle,
+        VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -337,6 +339,8 @@ impl Plugin for PhysicsPlugin {
             .register_type::<PhysicsError>()
             .register_type::<CharacterController>()
             .register_type::<CharacterControllerOutput>()
+            .register_type::<CharacterHit>()
+            .register_type::<CharacterShape>()
             .register_type::<Vehicle>()
             .register_type::<VehicleWheel>()
             .register_type::<VehicleControls>()

@@ -100,7 +100,7 @@ components fill in defaults.
 | Sleep | `Sleeping` (read-only marker maintained by physics), `SleepThreshold`, and the `WakeUp` / `PutToSleep` commands |
 | Joints | A joint is its own entity holding one of `FixedJoint`, `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` or `D6Joint`. All have two body references, local frames and break thresholds. Revolute and D6 joints expose drives, and distance joints can use a spring. |
 | Articulations | `Articulation` on the root, the `ArticulationLink` relationship and `ArticulationJoint` on links, optional `ArticulationJointDrives`, and measured `ArticulationJointState` ([ADR 0008](adr/0008-articulation-trees.md)) |
-| Controllers | `CharacterController` (upright PhysX capsule), `move_character` command and `CharacterControllerOutput` ([ADR 0011](adr/0011-character-controller.md)) |
+| Controllers | `CharacterController` (upright PhysX capsule or box), `move_character` command and `CharacterControllerOutput` with hits and ground ([ADR 0011](adr/0011-character-controller.md), [ADR 0018](adr/0018-character-hits-and-companions.md)) |
 | Vehicles | `Vehicle`, `VehicleControls` and `VehicleState` for Vehicle2 four-wheel direct drive ([ADR 0012](adr/0012-vehicle2-direct-drive.md)) |
 
 Rules:
@@ -170,8 +170,12 @@ decouples FFI timing from ECS storage timing.
 
 Standalone character controllers are reconciled after colliders. The bridge creates
 a controller manager on demand and releases it with the scene. Each controller
-owns its capsule geometry. The internal proxy actor stays outside rigid-body
-readback, collision events, and public spatial queries.
+owns its capsule or box geometry. The internal proxy actor stays outside rigid-body
+readback, collision events, and public spatial queries. PhysX's hit report fills a
+per-controller buffer during the move, which the backend reads afterwards; pushing
+dynamic bodies is applied in Rust from those hits. Cylinder and cone shapes carry a
+hidden query-only convex companion that only controller queries see, because the
+PhysX controller ignores convex-core geometry.
 
 Vehicles reuse a dynamic actor and its colliders. The backend stores wheel
 integration state by chassis entity and clears it when the vehicle component or

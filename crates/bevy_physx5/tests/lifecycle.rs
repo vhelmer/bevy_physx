@@ -188,7 +188,8 @@ fn apps_release_their_physx_objects() {
             .spawn(FixedJoint::new(bodies[0], bodies[1]))
             .id();
         step(&mut app, 1);
-        assert_eq!(object_counts(physics).shapes, baseline.shapes + 8);
+        // Each cylinder has a hidden companion shape for character controllers.
+        assert_eq!(object_counts(physics).shapes, baseline.shapes + 16);
         for &body in &bodies {
             app.world_mut().entity_mut(body).insert(RigidBodyDisabled);
         }
@@ -212,7 +213,7 @@ fn apps_release_their_physx_objects() {
         }
         app.world_mut().despawn(joint);
         step(&mut app, 1);
-        assert_eq!(object_counts(physics).shapes, baseline.shapes + 6);
+        assert_eq!(object_counts(physics).shapes, baseline.shapes + 12);
         assert_eq!(object_counts(physics).constraints, baseline.constraints);
         assert_eq!(stats(&app).physx_reports, 0);
     }

@@ -421,6 +421,7 @@ fn bridge_end_to_end() {
 
     check_meshes(physics, scene, material, &baseline);
     check_convex_cores_offsets_and_enabling(scene, material);
+    check_controllers(physics, scene, material);
 
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");
@@ -1235,4 +1236,214 @@ fn check_convex_cores_offsets_and_enabling(scene: *mut BpxScene, material: *mut 
         bpx_actor_release(cone);
         assert_eq!(bpx_scene_rigid_actor_count(scene), actors - 2);
     }
+}
+
+fn check_controllers(physics: *mut BpxPhysics, scene: *mut BpxScene, material: *mut BpxMaterial) {
+    let shape = |kind, params: [f32; 3], user_data| BpxShapeDesc {
+        geometry: BpxGeometry {
+            kind,
+            params,
+            mesh: ptr::null(),
+        },
+        local_pose: IDENTITY,
+        material,
+        flags: BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY,
+        filter: ALL,
+        user_data,
+        filter_id: 0,
+        contact_offset: f32::NAN,
+        rest_offset: f32::NAN,
+    };
+    let counts = || {
+        let mut counts = BpxObjectCounts::default();
+        // SAFETY: live handle, valid out-pointer.
+        unsafe { bpx_physics_object_counts(physics, &mut counts) };
+        counts
+    };
+    let before = counts();
+    let ground = spawn(
+        scene,
+        BPX_BODY_STATIC,
+        at(1000.0, -0.5),
+        700,
+        shape(BPX_GEOMETRY_BOX, [10.0, 0.5, 10.0], 701),
+    );
+    // An upright pillar: the cylinder axis is X, so turn it onto Y.
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let mut pillar_shape = shape(BPX_GEOMETRY_CYLINDER, [0.5, 4.0, 0.0], 711);
+    pillar_shape.local_pose.rotation = BpxQuat {
+        x: 0.0,
+        y: 0.0,
+        z: half,
+        w: half,
+    };
+    let (pillar, pillar_raw) =
+        spawn_with_shape(scene, BPX_BODY_STATIC, at(1003.0, 2.0), 710, pillar_shape);
+    // The cylinder has a hidden companion shape; no convex mesh is counted for it.
+    let with_pillar = counts();
+    assert_eq!(with_pillar.shapes, before.shapes + 3);
+    assert_eq!(with_pillar.convex_meshes, before.convex_meshes);
+
+    let all = BpxQueryFilter {
+        mask: !0,
+        flags: BPX_QUERY_STATIC | BPX_QUERY_DYNAMIC,
+        exclude: ptr::null(),
+        exclude_count: 0,
+    };
+    let sphere = BpxGeometry {
+        kind: BPX_GEOMETRY_SPHERE,
+        params: [0.2, 0.0, 0.0],
+        mesh: ptr::null(),
+    };
+    // SAFETY: `scene` is live; `out` has four elements.
+    unsafe {
+        assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "controller step");
+        let mut out = [BpxQueryHit::default(); 4];
+        let n = bpx_scene_overlap(scene, &sphere, at(1003.0, 2.0), &all, out.as_mut_ptr(), 4);
+        assert_eq!(n, 1, "user queries never see companions");
+        assert_eq!(out[0].collider, 711);
+    }
+
+    let desc = |shape, size, x: f32, user_data| BpxControllerDesc {
+        center: BpxVec3 { x, y: 1.5, z: 0.0 },
+        up: BpxVec3 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+        },
+        shape,
+        size,
+        step_offset: 0.2,
+        contact_offset: 0.02,
+        slope_cosine: 0.7,
+        memberships: !0,
+        filters: !0,
+        user_data,
+    };
+    let create = |desc: BpxControllerDesc| {
+        let mut controller = ptr::null_mut();
+        // SAFETY: live scene; valid descriptor and out-pointer.
+        let status = unsafe { bpx_controller_create(scene, &desc, &mut controller) };
+        (status, controller)
+    };
+    let invalid = [
+        desc(BPX_CONTROLLER_CAPSULE, [0.0, 1.0, 0.0], 1000.0, 1),
+        desc(BPX_CONTROLLER_BOX, [0.3, 0.9, -1.0], 1000.0, 1),
+        desc(7, [0.3, 0.9, 0.3], 1000.0, 1),
+        BpxControllerDesc {
+            up: BpxVec3 {
+                x: 0.0,
+                y: 2.0,
+                z: 0.0,
+            },
+            ..desc(BPX_CONTROLLER_CAPSULE, [0.3, 1.0, 0.0], 1000.0, 1)
+        },
+    ];
+    for desc in invalid {
+        assert_eq!(create(desc).0, BPX_ERR_INVALID_ARGUMENT);
+    }
+    let (status, capsule) = create(desc(BPX_CONTROLLER_CAPSULE, [0.3, 1.0, 0.0], 1000.0, 801));
+    assert_ok(status, "capsule controller");
+    let (status, boxy) = create(desc(BPX_CONTROLLER_BOX, [0.3, 0.8, 0.3], 1000.0, 802));
+    assert_ok(status, "box controller");
+    let mv = |controller, x: f32, y: f32| {
+        let mut moved = BpxControllerMove::default();
+        // SAFETY: live controller; valid out-pointers sized by the reported count.
+        unsafe {
+            assert_ok(
+                bpx_controller_move(
+                    controller,
+                    BpxVec3 { x, y, z: 0.0 },
+                    0.0,
+                    1.0 / 60.0,
+                    &mut moved,
+                ),
+                "move",
+            );
+            let n = bpx_controller_hits(controller, ptr::null_mut(), 0);
+            assert_eq!(n, moved.hit_count);
+            let mut hits = vec![BpxControllerHit::default(); n as usize];
+            assert_eq!(bpx_controller_hits(controller, hits.as_mut_ptr(), n), n);
+            (moved, hits)
+        }
+    };
+
+    // Both start at x = 1000; move the box out of the way first.
+    // SAFETY: live controller.
+    unsafe {
+        assert_ok(
+            bpx_controller_set_center(
+                boxy,
+                BpxVec3 {
+                    x: 997.0,
+                    y: 1.0,
+                    z: 0.0,
+                },
+            ),
+            "box center",
+        );
+    }
+    let (moved, hits) = mv(capsule, 0.0, -1.0);
+    assert_ne!(moved.collisions & BPX_CONTROLLER_HIT_BELOW, 0);
+    let ground_hit = hits[moved.ground as usize];
+    assert_eq!((ground_hit.collider, ground_hit.body), (701, 700));
+    assert!(ground_hit.normal.y > 0.99, "{ground_hit:?}");
+    assert!((moved.center.y - 0.82).abs() < 0.02, "{moved:?}");
+
+    // The capsule walks into the pillar through its companion.
+    let (moved, hits) = mv(capsule, 4.0, -0.1);
+    assert_ne!(moved.collisions & BPX_CONTROLLER_HIT_SIDE, 0, "{moved:?}");
+    assert!((moved.center.x - 1002.18).abs() < 0.03, "{moved:?}");
+    let side = hits
+        .iter()
+        .find(|h| h.collider == 711)
+        .expect("a pillar hit");
+    assert!(side.normal.x < -0.99 && side.body == 710, "{side:?}");
+    assert_eq!(hits.iter().filter(|h| h.collider == 711).count(), 1);
+
+    // The box walks into the capsule.
+    let (moved, hits) = mv(boxy, 8.0, -0.5);
+    let other = hits
+        .iter()
+        .find(|h| h.collider == 801)
+        .expect("a controller hit");
+    assert_eq!(other.flags, BPX_CONTROLLER_HIT_CONTROLLER);
+    assert!(moved.center.x < 1001.6, "{moved:?}");
+    assert!(
+        (moved.center.y - 0.82).abs() < 0.03,
+        "the box stands at its half height: {moved:?}"
+    );
+
+    // Short moves are skipped.
+    let mut moved = BpxControllerMove::default();
+    // SAFETY: live controllers and pillar; valid out-pointers.
+    unsafe {
+        assert_ok(
+            bpx_controller_move(
+                capsule,
+                BpxVec3 {
+                    x: -0.01,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                0.1,
+                1.0 / 60.0,
+                &mut moved,
+            ),
+            "short move",
+        );
+        assert_eq!(moved.hit_count, 0);
+
+        // Detaching the cylinder detaches its companion.
+        let shapes = counts().shapes;
+        bpx_actor_detach_shape(pillar, pillar_raw);
+        assert_eq!(counts().shapes, shapes - 2);
+        bpx_controller_release(capsule);
+        bpx_controller_release(boxy);
+        bpx_actor_release(pillar);
+        bpx_actor_release(ground);
+    }
+    let after = counts();
+    assert_eq!(after.shapes, before.shapes);
+    assert_eq!(after.convex_meshes, before.convex_meshes);
 }
