@@ -6,7 +6,7 @@
   the Bevy ecosystem norm. It lets anyone use the code, and the Apache-2.0 option adds
   an explicit patent grant. The texts are in [`LICENSE-MIT`](../LICENSE-MIT) and
   [`LICENSE-APACHE`](../LICENSE-APACHE).
-- The project is a fork of [`rlidwka/bevy_mod_physx`](https://github.com/rlidwka/bevy_mod_physx),
+- The project originated as a fork of [`rlidwka/bevy_mod_physx`](https://github.com/rlidwka/bevy_mod_physx),
   created by **Alex Kocharin** and contributors and released under the **MIT License**.
   `LICENSE-MIT` is that upstream license file, renamed and with its text unchanged.
   The MIT License permits sublicensing, so inherited code can be distributed under

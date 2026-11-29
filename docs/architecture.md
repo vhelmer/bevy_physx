@@ -21,7 +21,7 @@ the document in the same change.
 5. **Maintainable.** Unsafe code is confined to one crate, the SDK is pinned and
    upgraded deliberately, and every feature is covered by headless tests.
 
-## Non-goals (for 1.0)
+## Non-goals
 
 - 2D physics, `f64` precision, WebAssembly.
 - Source compatibility with `bevy_mod_physx` 0.9. A migration guide is enough.

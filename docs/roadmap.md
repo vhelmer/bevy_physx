@@ -93,7 +93,7 @@ is in [architecture.md](architecture.md).
   and Direct GPU checks from Windows Git Bash or Linux. A native Windows
   build and runtime test with a CUDA device are pending.
 
-## Phase 5: Gameplay features and 1.0 hardening
+## Phase 5: Gameplay features and API hardening
 
 - Character controller (PxController), and the Vehicle2 SDK.
 - Overlapped simulation (async step) and a dispatcher on Bevy's task pool, if the
@@ -101,8 +101,8 @@ is in [architecture.md](architecture.md).
 - Contact modification and custom pair filtering hooks.
 - OmniPVD support, serialization of cooked meshes, a migration guide from
   `bevy_mod_physx` 0.9, and an API review.
-- **Exit:** a 1.0 release candidate with documented public items and semver checks
-  (`cargo-semver-checks`).
+- **Exit:** a 0.x release with documented public items, gameplay examples, and
+  semver checks (`cargo-semver-checks`).
 
 ## Later and research
 
@@ -112,6 +112,8 @@ scenes, scene query and simulation separation for networking or rollback.
 ## Ongoing policy
 
 - Track the latest Bevy release. Each Bevy minor version gets a crate minor version.
+- Stay in the 0.x series while usage in real projects informs the public API.
+  Evaluate a 1.0 release once that experience supports a stable API commitment.
 - Upgrade PhysX at least once per Bevy cycle, as a separate pull request that changes
   only the vendored SDK and the bridge.
 - Keep `CHANGELOG.md` up to date in every user-visible change.

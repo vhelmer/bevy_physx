@@ -5,9 +5,9 @@ Instructions for AI coding agents and human contributors working in this reposit
 ## Project
 
 A Bevy integration of NVIDIA PhysX 5. It aims to be a production-grade alternative to
-Avian and Rapier, including GPU-accelerated simulation. The repository is a fork of
-`rlidwka/bevy_mod_physx` that is being re-architected, and it publishes `bevy_physx5`
-and the FFI crate `bevy_physx5_sys`.
+Avian and Rapier, including GPU-accelerated simulation. The project originated as a
+fork of `rlidwka/bevy_mod_physx`. It publishes `bevy_physx5` and the FFI crate
+`bevy_physx5_sys`.
 
 - `crates/bevy_physx5`: the plugin. The safe wrappers over FFI live in `src/backend/`.
 - `crates/bevy_physx5_sys`: the vendored PhysX SDK (`physx/`, never edit it by hand;

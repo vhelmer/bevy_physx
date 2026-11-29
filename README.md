@@ -39,14 +39,16 @@ The examples render, so on Linux they need Bevy's
 Linux x86_64 and Windows x86_64 are the supported platforms. See
 [architecture](docs/architecture.md#platform-support).
 
-## History and credits
+## Acknowledgments
 
-This project is a fork of [rlidwka/bevy_mod_physx](https://github.com/rlidwka/bevy_mod_physx)
-by Alex Kocharin and contributors, which bridged Bevy and Embark Studios'
-[physx-rs](https://github.com/EmbarkStudios/physx-rs) bindings. physx-rs was archived in
-2026 at PhysX 5.1, so this fork owns its binding layer and is being re-architected. See
-[docs/analysis.md](docs/analysis.md) for the reasons. The releases of the original
-crate:
+Thanks to Alex Kocharin and the contributors to
+[rlidwka/bevy_mod_physx](https://github.com/rlidwka/bevy_mod_physx), the project
+that `bevy_physx5` started from. It bridged Bevy and Embark Studios'
+[physx-rs](https://github.com/EmbarkStudios/physx-rs) bindings. The current
+workspace builds the PhysX SDK from source and owns its binding layer. See
+[the design analysis](docs/analysis.md) for the reasons behind the rewrite.
+
+### Original release history
 
 |[]()           |[]()                                                                                                    |[]()          |[]()           |
 |---------------|--------------------------------------------------------------------------------------------------------|--------------|---------------|
