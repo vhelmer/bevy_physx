@@ -62,6 +62,20 @@ pub enum CombineMode {
     Max,
 }
 
+/// Material slots of a triangle-mesh or height-field collider: a triangle or cell with
+/// material index `i` (see
+/// [`ColliderMesh::with_material_indices`](crate::ColliderMesh::with_material_indices))
+/// uses slot `i`, and ray and shape hits report the index as `material_index`.
+///
+/// The slots replace the collider's [`PhysicsMaterial`]. Every index of the mesh must
+/// have a slot, unless there is only one slot, which all triangles then use. Other
+/// colliders accept only one slot. Violations give the collider a
+/// [`PhysicsError`](crate::PhysicsError).
+#[derive(Component, Reflect, Debug, Clone, Default, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_material)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct ColliderMaterials(pub Vec<PhysicsMaterial>);
+
 /// Material of colliders that neither have a [`PhysicsMaterial`] nor belong to a body
 /// with one.
 #[derive(Resource, Reflect, Debug, Clone, Copy, Default, PartialEq, Deref, DerefMut)]

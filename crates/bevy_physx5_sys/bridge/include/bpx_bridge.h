@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 17u
+#define BPX_BRIDGE_ABI_VERSION 18u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -873,6 +873,11 @@ typedef struct BpxShapeDesc {
      * offset must exceed the rest offset. */
     float contact_offset;
     float rest_offset;
+    /* Material slots 1 and up; `material` is slot 0. Only triangle meshes and height
+     * fields may have more than one slot; their material indices select the slot, and
+     * must be below the slot count unless there is only one. */
+    const BpxMaterial* const* extra_materials;
+    uint32_t extra_material_count;
 } BpxShapeDesc;
 
 /* Creates a shape owned exclusively by `actor`. The returned pointer stays valid until
@@ -929,6 +934,8 @@ typedef struct BpxQueryHit {
      * (1 - u - v) * v0 + u * v1 + v * v2. Zero otherwise. */
     float u;
     float v;
+    /* The material index of that triangle (0 if the mesh has none), else BPX_NO_FACE. */
+    uint32_t material_index;
 } BpxQueryHit;
 
 typedef struct BpxRay {
@@ -1021,8 +1028,10 @@ BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* points, uint
                          BpxBytes* out);
 
 /* Cooks a triangle mesh; `indices` holds three vertex indices per triangle. */
+/* `material_indices`, if not null, holds one material index per triangle. */
 BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const BpxVec3* vertices, uint32_t vertex_count,
-                                const uint32_t* indices, uint32_t triangle_count, bool gpu, BpxBytes* out);
+                                const uint32_t* indices, uint32_t triangle_count,
+                                const uint16_t* material_indices, bool gpu, BpxBytes* out);
 
 #define BPX_MESH_CONVEX 0u
 #define BPX_MESH_TRIANGLES 1u
@@ -1031,10 +1040,19 @@ BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const BpxVec3* verti
  * reference; shapes using the mesh hold their own. */
 BpxStatus bpx_mesh_create(BpxPhysics* physics, uint32_t kind, const uint8_t* data, size_t len, BpxMesh** out);
 
+/* A height-field cell without collision. */
+#define BPX_HEIGHT_FIELD_HOLE 127u
+
 /* Creates a height field from `rows * columns` samples in row-major order. Rows run
- * along X and columns along Z. */
+ * along X and columns along Z. `materials`, if not null, holds the material index of
+ * each of the `(rows - 1) * (columns - 1)` cells in row-major order: below
+ * BPX_HEIGHT_FIELD_HOLE, or BPX_HEIGHT_FIELD_HOLE. */
 BpxStatus bpx_height_field_create(BpxPhysics* physics, uint32_t rows, uint32_t columns, const int16_t* heights,
-                                  BpxMesh** out);
+                                  const uint8_t* materials, BpxMesh** out);
+
+/* The highest material index of a triangle mesh or height field (0 if it has none),
+ * ignoring holes. */
+uint32_t bpx_mesh_max_material_index(const BpxMesh* mesh);
 
 /* Releases the caller's reference. */
 void bpx_mesh_release(BpxMesh* mesh);

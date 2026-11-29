@@ -542,6 +542,20 @@ bool hasTriangles(const PxShape& shape) {
     return type == PxGeometryType::eTRIANGLEMESH || type == PxGeometryType::eHEIGHTFIELD;
 }
 
+// The material index of internal triangle `face` of a triangle mesh or height field
+// shape; 0 for a mesh without material indices.
+uint32_t faceMaterial(const PxShape& shape, PxU32 face) {
+    const PxGeometry& geometry = shape.getGeometry();
+    PxMaterialTableIndex index = 0;
+    if (geometry.getType() == PxGeometryType::eTRIANGLEMESH) {
+        const PxTriangleMesh* mesh = static_cast<const PxTriangleMeshGeometry&>(geometry).triangleMesh;
+        if (face < mesh->getNbTriangles()) index = mesh->getTriangleMaterialIndex(face);
+    } else if (geometry.getType() == PxGeometryType::eHEIGHTFIELD) {
+        index = static_cast<const PxHeightFieldGeometry&>(geometry).heightField->getTriangleMaterialIndex(face);
+    }
+    return index == 0xffff ? 0 : index;
+}
+
 // Cooking reorders mesh triangles; maps a triangle index of `shape` back to the
 // order given to cooking.
 uint32_t originalFace(const PxShape& shape, PxU32 face) {
@@ -2369,7 +2383,24 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
         const PxRigidBody* body = rigid.is<PxRigidBody>();
         if (body != nullptr && !isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
     }
-    PxShape* shape = PxRigidActorExt::createExclusiveShape(rigid, geometry.any(), material, flags);
+    PxShape* shape = nullptr;
+    if (desc->extra_material_count == 0) {
+        shape = PxRigidActorExt::createExclusiveShape(rigid, geometry.any(), material, flags);
+    } else {
+        const uint32_t kind = desc->geometry.kind;
+        if (desc->extra_materials == nullptr || desc->extra_material_count >= 0xffff ||
+            (kind != BPX_GEOMETRY_TRIANGLE_MESH && kind != BPX_GEOMETRY_HEIGHT_FIELD)) {
+            return BPX_ERR_INVALID_ARGUMENT;
+        }
+        // createExclusiveShape takes non-const pointers but does not modify the materials.
+        std::vector<PxMaterial*> slots{const_cast<PxMaterial*>(&material)};
+        for (uint32_t i = 0; i < desc->extra_material_count; ++i) {
+            if (desc->extra_materials[i] == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+            slots.push_back(const_cast<PxMaterial*>(px(desc->extra_materials[i])));
+        }
+        shape = PxRigidActorExt::createExclusiveShape(rigid, geometry.any(), slots.data(),
+                                                      static_cast<PxU16>(slots.size()), flags);
+    }
     if (shape == nullptr) return BPX_ERR_CREATION_FAILED;
 
     // NaN keeps the default; the pair must satisfy rest < contact, contact >= 0.
@@ -2510,6 +2541,7 @@ BpxQueryHit toHit(const PxActorShape& target) {
     out.body = userData(target.actor->userData);
     out.flags = BPX_HIT_FOUND;
     out.face_index = BPX_NO_FACE;
+    out.material_index = BPX_NO_FACE;
     return out;
 }
 
@@ -2522,6 +2554,7 @@ BpxQueryHit toHit(const PxActorShape& target, const PxLocationHit& hit) {
     // Convex meshes report polygon indices, which are not triangles.
     if (hit.flags.isSet(PxHitFlag::eFACE_INDEX) && hasTriangles(*target.shape)) {
         out.face_index = originalFace(*target.shape, hit.faceIndex);
+        out.material_index = faceMaterial(*target.shape, hit.faceIndex);
     }
     return out;
 }
@@ -2854,7 +2887,8 @@ extern "C" BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* p
 
 extern "C" BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const BpxVec3* vertices,
                                             uint32_t vertex_count, const uint32_t* indices,
-                                            uint32_t triangle_count, bool gpu, BpxBytes* out) {
+                                            uint32_t triangle_count, const uint16_t* material_indices,
+                                            bool gpu, BpxBytes* out) {
     if (physics == nullptr || out == nullptr || vertex_count < 3 || triangle_count == 0 || indices == nullptr ||
         !validPoints(vertices, vertex_count)) {
         return BPX_ERR_INVALID_ARGUMENT;
@@ -2870,6 +2904,10 @@ extern "C" BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const Bpx
     desc.triangles.count = triangle_count;
     desc.triangles.stride = 3 * sizeof(uint32_t);
     desc.triangles.data = indices;
+    if (material_indices != nullptr) {
+        desc.materialIndices.stride = sizeof(PxMaterialTableIndex);
+        desc.materialIndices.data = material_indices;
+    }
     PxDefaultMemoryOutputStream stream;
     PxTriangleMeshCookingResult::Enum result;
     if (!PxCookTriangleMesh(cookingParams(*physics, gpu), desc, stream, &result) ||
@@ -2898,7 +2936,7 @@ extern "C" BpxStatus bpx_mesh_create(BpxPhysics* physics, uint32_t kind, const u
 }
 
 extern "C" BpxStatus bpx_height_field_create(BpxPhysics* physics, uint32_t rows, uint32_t columns,
-                                             const int16_t* heights, BpxMesh** out) {
+                                             const int16_t* heights, const uint8_t* materials, BpxMesh** out) {
     if (physics == nullptr || physics->physics == nullptr || rows < 2 || columns < 2 || heights == nullptr ||
         out == nullptr || uint64_t{rows} * columns > UINT32_MAX) {
         return BPX_ERR_INVALID_ARGUMENT;
@@ -2909,6 +2947,18 @@ extern "C" BpxStatus bpx_height_field_create(BpxPhysics* physics, uint32_t rows,
         samples[i].materialIndex0 = 0;
         samples[i].materialIndex1 = 0;
     }
+    if (materials != nullptr) {
+        // A cell's two triangles take their materials from its first sample.
+        for (uint32_t row = 0; row + 1 < rows; ++row) {
+            for (uint32_t column = 0; column + 1 < columns; ++column) {
+                const uint8_t material = materials[size_t{row} * (columns - 1) + column];
+                if (material > BPX_HEIGHT_FIELD_HOLE) return BPX_ERR_INVALID_ARGUMENT;
+                PxHeightFieldSample& sample = samples[size_t{row} * columns + column];
+                sample.materialIndex0 = material;
+                sample.materialIndex1 = material;
+            }
+        }
+    }
     PxHeightFieldDesc desc;
     desc.nbRows = rows;
     desc.nbColumns = columns;
@@ -2918,6 +2968,26 @@ extern "C" BpxStatus bpx_height_field_create(BpxPhysics* physics, uint32_t rows,
     if (field == nullptr) return BPX_ERR_CREATION_FAILED;
     *out = reinterpret_cast<BpxMesh*>(field);
     return BPX_OK;
+}
+
+extern "C" uint32_t bpx_mesh_max_material_index(const BpxMesh* mesh) {
+    if (mesh == nullptr) return 0;
+    const PxBase* base = reinterpret_cast<const PxBase*>(mesh);
+    PxU32 highest = 0;
+    if (const PxTriangleMesh* triangles = base->is<PxTriangleMesh>()) {
+        // Meshes cooked without material indices report 0xffff.
+        for (PxU32 i = 0; i < triangles->getNbTriangles(); ++i) {
+            const PxMaterialTableIndex index = triangles->getTriangleMaterialIndex(i);
+            if (index != 0xffff) highest = PxMax(highest, PxU32(index));
+        }
+    } else if (const PxHeightField* field = base->is<PxHeightField>()) {
+        const PxU32 count = 2 * field->getNbRows() * field->getNbColumns();
+        for (PxU32 i = 0; i < count; ++i) {
+            const PxMaterialTableIndex index = field->getTriangleMaterialIndex(i);
+            if (index != PxHeightFieldMaterial::eHOLE) highest = PxMax(highest, PxU32(index));
+        }
+    }
+    return highest;
 }
 
 extern "C" void bpx_mesh_release(BpxMesh* mesh) {

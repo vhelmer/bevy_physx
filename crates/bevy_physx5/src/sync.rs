@@ -18,7 +18,12 @@ use bevy::ecs::world::DeferredWorld;
 use bevy::math::{Isometry3d, Vec3A};
 use bevy::prelude::*;
 
-use crate::backend::{ActiveBody, BodyProperties, ForceMode, MassOverride, ShapeFilter, ShapeRole};
+use bevy::asset::AssetId;
+
+use crate::backend::{
+    ActiveBody, BodyProperties, ForceMode, Geometry, MassOverride, ShapeDesc, ShapeFilter,
+    ShapeRole,
+};
 use crate::collider::{
     ColliderDisabled, ColliderOf, ColliderOffsets, ExcludeFromQueries, GeometryError, PhysicsError,
     QueryOnly, Sensor, shape_desc,
@@ -29,13 +34,14 @@ use crate::dynamics::{BodyCommand, BodyCommands};
 use crate::events::{CollisionEvents, ReportContacts};
 use crate::interpolation::InterpolationState;
 use crate::layers::CollisionLayers;
-use crate::mesh::MeshCooking;
+use crate::mesh::{ColliderMesh, MeshCooking};
 use crate::{
     AngularDamping, AngularInertia, AngularVelocity, Articulation, ArticulationLink, Ccd,
-    CenterOfMass, Collider, ColliderDensity, ConstantForce, ConstantTorque, DefaultMaterial,
-    Gravity, GravityScale, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
-    MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed, PhysicsBackend, PhysicsMaterial,
-    PhysicsStats, RigidBody, RigidBodyDisabled, SleepThreshold, Sleeping, SolverIterations,
+    CenterOfMass, Collider, ColliderDensity, ColliderMaterials, ConstantForce, ConstantTorque,
+    DefaultMaterial, Gravity, GravityScale, LinearDamping, LinearVelocity, LockedAxes, Mass,
+    MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed, PhysicsBackend,
+    PhysicsMaterial, PhysicsStats, RigidBody, RigidBodyDisabled, SleepThreshold, Sleeping,
+    SolverIterations,
 };
 
 /// Entities whose physics objects must be reconciled in the next `Prepare`.
@@ -180,6 +186,7 @@ pub(crate) struct ChangeFilters<'w, 's> {
                 Changed<Collider>,
                 Changed<ColliderDensity>,
                 Changed<PhysicsMaterial>,
+                Changed<ColliderMaterials>,
                 Changed<Sensor>,
                 Changed<ColliderDisabled>,
                 Changed<QueryOnly>,
@@ -254,6 +261,7 @@ pub(crate) struct EcsState<'w, 's> {
     disabled_bodies: Query<'w, 's, (), With<RigidBodyDisabled>>,
     asleep: Query<'w, 's, (), With<Sleeping>>,
     materials: Query<'w, 's, &'static PhysicsMaterial>,
+    collider_materials: Query<'w, 's, &'static ColliderMaterials>,
     errors: Query<'w, 's, (), With<PhysicsError>>,
     tree: TransformTree<'w, 's>,
     children: Query<'w, 's, &'static Children>,
@@ -284,6 +292,47 @@ impl EcsState<'_, '_> {
             .or_else(|_| self.materials.get(body))
             .copied()
             .unwrap_or(self.default_material.0)
+    }
+
+    /// Applies `collider`'s [`ColliderMaterials`] to `desc`, checking them against the
+    /// highest material index of its mesh.
+    fn apply_slots(
+        &self,
+        collider: Entity,
+        desc: &mut ShapeDesc,
+        max_material: impl Fn(AssetId<ColliderMesh>) -> Option<u32>,
+    ) -> Result<(), GeometryError> {
+        let Ok(slots) = self.collider_materials.get(collider) else {
+            return Ok(());
+        };
+        let Some((&first, rest)) = slots.0.split_first() else {
+            return Err("ColliderMaterials needs at least one material"
+                .to_string()
+                .into());
+        };
+        desc.material = first;
+        desc.extra_materials = rest.to_vec();
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let highest = match desc.geometry {
+            Geometry::Mesh { mesh, .. } => max_material(mesh),
+            _ => None,
+        };
+        match highest {
+            None => Err(
+                "only triangle-mesh and height-field colliders take more than one \
+                         material"
+                    .to_string()
+                    .into(),
+            ),
+            Some(highest) if highest as usize >= slots.len() => Err(format!(
+                "the mesh uses material index {highest}, but ColliderMaterials has {} slots",
+                slots.len()
+            )
+            .into()),
+            Some(_) => Ok(()),
+        }
     }
 
     /// Whether `collider` is a sensor, and its filtering.
@@ -662,6 +711,7 @@ pub(crate) fn apply_pending_changes(
             (desc.role, offsets) = ecs.role(collider, sensor)?;
             desc.contact_offset = offsets.contact;
             desc.rest_offset = offsets.rest;
+            ecs.apply_slots(collider, &mut desc, |id| scene.mesh_max_material(id))?;
             if scene.uses_direct_gpu()
                 && (sensor || desc.filter.events || desc.filter.contact_points)
             {

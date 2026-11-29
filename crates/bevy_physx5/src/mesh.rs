@@ -9,6 +9,8 @@ use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on};
 
+use bevy_physx5_sys as sys;
+
 use crate::backend::{CookedMesh, MeshInfo, MeshKind, Physics, Scene};
 use crate::sync::PendingChanges;
 use crate::{Collider, CookedColliderMesh, MeshCookingError, MeshCookingSettings, PhysicsBackend};
@@ -27,6 +29,8 @@ use crate::{Collider, CookedColliderMesh, MeshCookingError, MeshCookingSettings,
 #[derive(Asset, TypePath, Debug, Clone, PartialEq)]
 pub struct ColliderMesh {
     data: MeshData,
+    /// Material indices: one per triangle or height-field cell, or none.
+    materials: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +71,7 @@ impl ColliderMesh {
             data: MeshData::ConvexHull {
                 points: points.into(),
             },
+            materials: Vec::new(),
         }
     }
 
@@ -78,6 +83,7 @@ impl ColliderMesh {
                 vertices: vertices.into(),
                 triangles: triangles.into(),
             },
+            materials: Vec::new(),
         }
     }
 
@@ -92,7 +98,23 @@ impl ColliderMesh {
                 heights: heights.into(),
                 size,
             },
+            materials: Vec::new(),
         }
+    }
+
+    /// Marks a height-field cell in [`with_material_indices`](Self::with_material_indices)
+    /// as a hole: nothing collides with it or is hit by queries there.
+    pub const HOLE: u16 = u16::MAX;
+
+    /// Gives each triangle, or each height-field cell, a material index: the slot of
+    /// [`ColliderMaterials`](crate::ColliderMaterials) it uses. A triangle mesh takes
+    /// one index per triangle; a height field one per cell, `(rows - 1) * (columns - 1)`
+    /// in row-major order, each below 127 or [`HOLE`](Self::HOLE). Convex hulls and
+    /// already cooked meshes take none. Ray and shape hits report the index as
+    /// `material_index`.
+    pub fn with_material_indices(mut self, indices: impl Into<Vec<u16>>) -> Self {
+        self.materials = indices.into();
+        self
     }
 
     /// Collision geometry from a render mesh's positions and, for
@@ -157,7 +179,7 @@ impl ColliderMesh {
                 "cannot initialize PhysX for mesh cooking: {error}"
             ))
         })?;
-        cook(&physics, &self.data, settings.gpu)
+        cook(&physics, &self.data, &self.materials, settings.gpu)
             .map(|cooked| CookedColliderMesh::new(cooked, settings))
             .map_err(MeshCookingError::CookingFailed)
     }
@@ -167,6 +189,7 @@ impl From<CookedColliderMesh> for ColliderMesh {
     fn from(cooked: CookedColliderMesh) -> Self {
         Self {
             data: MeshData::Cooked(cooked),
+            materials: Vec::new(),
         }
     }
 }
@@ -183,9 +206,17 @@ pub enum ColliderConstructor {
 }
 
 /// Validates the data and cooks it. Runs on a task pool thread.
-fn cook(physics: &Physics, data: &MeshData, gpu: bool) -> Result<CookedMesh, String> {
+fn cook(
+    physics: &Physics,
+    data: &MeshData,
+    materials: &[u16],
+    gpu: bool,
+) -> Result<CookedMesh, String> {
     let finite = |points: &[Vec3]| points.iter().all(|p| p.is_finite());
     match data {
+        MeshData::ConvexHull { .. } | MeshData::Cooked(_) if !materials.is_empty() => {
+            Err("only triangle meshes and height fields take material indices".into())
+        }
         MeshData::ConvexHull { points } => {
             if points.len() < 4 || !finite(points) {
                 return Err(format!(
@@ -217,8 +248,18 @@ fn cook(physics: &Physics, data: &MeshData, gpu: bool) -> Result<CookedMesh, Str
                     vertices.len()
                 ));
             }
+            if !(materials.is_empty() || materials.len() == triangles.len()) {
+                return Err(format!(
+                    "{} triangles need as many material indices, got {}",
+                    triangles.len(),
+                    materials.len()
+                ));
+            }
+            if materials.contains(&ColliderMesh::HOLE) {
+                return Err("only height fields have holes".into());
+            }
             physics
-                .cook_triangles(vertices, triangles, gpu)
+                .cook_triangles(vertices, triangles, materials, gpu)
                 .map(CookedMesh::Triangles)
                 .map_err(|e| format!("cannot cook the triangle mesh: {e}"))
         }
@@ -247,6 +288,24 @@ fn cook(physics: &Physics, data: &MeshData, gpu: bool) -> Result<CookedMesh, Str
             {
                 return Err("height field heights must be finite and its size positive".into());
             }
+            let cells = (*rows as usize - 1) * (*columns as usize - 1);
+            if !(materials.is_empty() || materials.len() == cells) {
+                return Err(format!(
+                    "a {rows} x {columns} height field has {cells} cells, got {} material indices",
+                    materials.len()
+                ));
+            }
+            let hole = sys::BPX_HEIGHT_FIELD_HOLE as u16;
+            let materials = materials
+                .iter()
+                .map(|&m| match m {
+                    ColliderMesh::HOLE => Ok(hole as u8),
+                    m if m < hole => Ok(m as u8),
+                    m => Err(format!(
+                        "height-field material indices must be below {hole}, got {m}"
+                    )),
+                })
+                .collect::<Result<Vec<u8>, String>>()?;
             // PhysX stores heights as 16-bit integers times a scale.
             let max = heights.iter().fold(0.0f32, |m, h| m.max(h.abs()));
             let height_scale = if max > 0.0 {
@@ -265,6 +324,7 @@ fn cook(physics: &Physics, data: &MeshData, gpu: bool) -> Result<CookedMesh, Str
                     .iter()
                     .map(|h| (h / height_scale).round() as i16)
                     .collect(),
+                materials,
                 info: MeshInfo {
                     kind: MeshKind::HeightField,
                     scale: Vec3::new(spacing.x, height_scale, spacing.y),
@@ -358,10 +418,15 @@ pub(crate) fn cook_meshes(
             cooking.record_result(scene, id, result);
             changed.insert(id);
         } else {
-            let (physics, data) = (Arc::clone(&physics), asset.data.clone());
+            let (physics, data, materials) = (
+                Arc::clone(&physics),
+                asset.data.clone(),
+                asset.materials.clone(),
+            );
             cooking.tasks.insert(
                 id,
-                AsyncComputeTaskPool::get().spawn(async move { cook(&physics, &data, gpu) }),
+                AsyncComputeTaskPool::get()
+                    .spawn(async move { cook(&physics, &data, &materials, gpu) }),
             );
         }
     }

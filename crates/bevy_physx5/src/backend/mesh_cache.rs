@@ -10,7 +10,8 @@ use super::{CookedMesh, MeshInfo, MeshKind, Tolerances};
 use crate::{ColliderMeshKind, GpuMode, PhysicsPlugin};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"BPXM");
-const VERSION: u32 = 1;
+/// Version 2 adds height-field cell materials. Version 1 files are still read.
+const VERSION: u32 = 2;
 const HEADER_BYTES: usize = 32;
 const CONVEX: u32 = 1;
 const TRIANGLES: u32 = 2;
@@ -176,6 +177,7 @@ impl CookedColliderMesh {
                 rows,
                 columns,
                 heights,
+                materials,
                 info,
             } => {
                 write_words(
@@ -192,6 +194,10 @@ impl CookedColliderMesh {
                     ],
                 );
                 bytes.extend(heights.iter().flat_map(|height| height.to_le_bytes()));
+                let count = u32::try_from(materials.len())
+                    .expect("a height field has fewer cells than samples, and samples fit u32");
+                bytes.extend_from_slice(&count.to_le_bytes());
+                bytes.extend_from_slice(materials);
             }
         }
         bytes.extend_from_slice(&checksum(&bytes).to_le_bytes());
@@ -225,7 +231,7 @@ impl CookedColliderMesh {
             kind,
         ] = read_words(header).ok_or(MeshCookingError::InvalidFormat)?;
         if magic != MAGIC
-            || version != VERSION
+            || !(1..=VERSION).contains(&version)
             || u64::from_le_bytes(*stored_checksum) != checksum(body)
         {
             return Err(MeshCookingError::InvalidFormat);
@@ -249,24 +255,45 @@ impl CookedColliderMesh {
             TRIANGLES if !payload.is_empty() && u32::try_from(payload.len()).is_ok() => {
                 CookedMesh::Triangles(payload.to_vec())
             }
-            HEIGHT_FIELD => decode_height_field(payload).ok_or(MeshCookingError::InvalidFormat)?,
+            HEIGHT_FIELD => {
+                decode_height_field(payload, version).ok_or(MeshCookingError::InvalidFormat)?
+            }
             _ => return Err(MeshCookingError::InvalidFormat),
         };
         Ok(Self::new(data, settings))
     }
 }
 
-fn decode_height_field(payload: &[u8]) -> Option<CookedMesh> {
-    let (header, samples) = payload.split_first_chunk::<HEADER_BYTES>()?;
+fn decode_height_field(payload: &[u8], version: u32) -> Option<CookedMesh> {
+    let (header, rest) = payload.split_first_chunk::<HEADER_BYTES>()?;
     let [rows, columns, sx, sy, sz, ox, oy, oz] = read_words(header)?;
-    let (samples, trailing) = samples.as_chunks::<2>();
-    if rows < 2
-        || columns < 2
-        || rows.checked_mul(columns)? as usize != samples.len()
-        || !trailing.is_empty()
-    {
+    if rows < 2 || columns < 2 {
         return None;
     }
+    let sample_bytes = (rows.checked_mul(columns)? as usize).checked_mul(2)?;
+    if rest.len() < sample_bytes {
+        return None;
+    }
+    let (samples, rest) = rest.split_at(sample_bytes);
+    let (samples, _) = samples.as_chunks::<2>();
+    let materials = if version >= 2 {
+        let (count, materials) = rest.split_first_chunk::<4>()?;
+        let count = u32::from_le_bytes(*count) as usize;
+        let cells = (rows as usize - 1) * (columns as usize - 1);
+        if !(count == 0 || count == cells)
+            || materials.len() != count
+            || materials
+                .iter()
+                .any(|&m| u32::from(m) > bevy_physx5_sys::BPX_HEIGHT_FIELD_HOLE)
+        {
+            return None;
+        }
+        materials.to_vec()
+    } else if rest.is_empty() {
+        Vec::new()
+    } else {
+        return None;
+    };
     let vector = |bits: [u32; 3]| Vec3::from_array(bits.map(f32::from_bits));
     let scale = vector([sx, sy, sz]);
     let offset = vector([ox, oy, oz]);
@@ -280,6 +307,7 @@ fn decode_height_field(payload: &[u8]) -> Option<CookedMesh> {
             .iter()
             .map(|&sample| i16::from_le_bytes(sample))
             .collect(),
+        materials,
         info: MeshInfo {
             kind: MeshKind::HeightField,
             scale,
@@ -350,6 +378,30 @@ mod tests {
         // SAFETY: The local payload is untouched. Only the stated SDK build differs.
         let result = unsafe { CookedColliderMesh::from_bytes(&wrong_build) };
         assert_eq!(result, Err(MeshCookingError::IncompatibleBuild));
+    }
+
+    #[test]
+    fn height_field_materials_round_trip_and_version_1_files_load() {
+        let field = |materials: &[u16]| {
+            ColliderMesh::height_field(3, 3, [0.0; 9], bevy::math::Vec2::ONE)
+                .with_material_indices(materials)
+                .cook(MeshCookingSettings::default())
+                .unwrap()
+        };
+        let holey = field(&[1, ColliderMesh::HOLE, 0, 2]);
+        // SAFETY: These bytes were just written by the encoder.
+        let decoded = unsafe { CookedColliderMesh::from_bytes(&holey.to_bytes()) };
+        assert_eq!(decoded, Ok(holey));
+
+        // A version 1 file has no material section: drop its count and re-sign it.
+        let plain = field(&[]);
+        let mut bytes = plain.to_bytes();
+        bytes.truncate(bytes.len() - 8 - 4);
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&checksum(&bytes).to_le_bytes());
+        // SAFETY: A locally encoded file, rewritten in the previous format.
+        let decoded = unsafe { CookedColliderMesh::from_bytes(&bytes) };
+        assert_eq!(decoded, Ok(plain));
     }
 
     #[test]

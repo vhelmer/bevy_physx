@@ -108,6 +108,9 @@ pub enum CookedMesh {
         columns: u32,
         /// `rows * columns` samples in row-major order.
         heights: Vec<i16>,
+        /// The material index of each cell in row-major order, or
+        /// `sys::BPX_HEIGHT_FIELD_HOLE`; empty for all zero.
+        materials: Vec<u8>,
         info: MeshInfo,
     },
 }
@@ -124,6 +127,8 @@ pub struct MeshInfo {
 struct Mesh {
     raw: NonNull<sys::BpxMesh>,
     info: MeshInfo,
+    /// The highest material index of its triangles or cells.
+    max_material: u32,
 }
 
 /// What a scene query may hit.
@@ -194,6 +199,8 @@ pub struct QueryHit {
     pub face_index: Option<u32>,
     /// Barycentric coordinates of a ray hit on that triangle.
     pub barycentric: Option<Vec2>,
+    /// The material slot of that triangle.
+    pub material_index: Option<u16>,
 }
 
 /// A shape for [`Scene::sweep_batch`]; `direction` has unit length.
@@ -219,6 +226,7 @@ impl QueryHit {
             initial_overlap: hit.flags & sys::BPX_HIT_INITIAL_OVERLAP != 0,
             face_index: (hit.face_index != sys::BPX_NO_FACE).then_some(hit.face_index),
             barycentric: (hit.face_index != sys::BPX_NO_FACE).then_some(Vec2::new(hit.u, hit.v)),
+            material_index: u16::try_from(hit.material_index).ok(),
         })
     }
 }
@@ -243,12 +251,15 @@ fn collect_hits(out: &mut Vec<QueryHit>, mut query: impl FnMut(*mut sys::BpxQuer
 }
 
 /// Everything needed to attach a shape to a body.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ShapeDesc {
     pub geometry: Geometry,
     /// Pose of the shape in the body's frame.
     pub local_pose: Isometry3d,
+    /// Material slot 0.
     pub material: PhysicsMaterial,
+    /// Material slots 1 and up, for triangle meshes and height fields.
+    pub extra_materials: Vec<PhysicsMaterial>,
     pub density: f32,
     pub role: ShapeRole,
     pub filter: ShapeFilter,
@@ -438,6 +449,7 @@ struct Shape {
     body: Entity,
     density: f32,
     material: MaterialKey,
+    extra_materials: Vec<MaterialKey>,
     /// A triangle mesh or height field, which dynamic bodies cannot have.
     volumeless: bool,
 }
@@ -877,7 +889,7 @@ impl Scene {
         for collider in &body.colliders {
             if let Some(shape) = self.shapes.remove(collider) {
                 self.pair_identities_dirty = true;
-                self.release_material_use(shape.material);
+                self.release_shape_materials(shape);
             }
         }
         // SAFETY: the actor was created by this scene and is released exactly once,
@@ -1586,19 +1598,31 @@ impl Scene {
                 rows,
                 columns,
                 heights,
+                materials,
                 info,
             } => {
-                if heights.len() as u64 != u64::from(*rows) * u64::from(*columns) {
+                let cells =
+                    u64::from(rows.saturating_sub(1)) * u64::from(columns.saturating_sub(1));
+                if heights.len() as u64 != u64::from(*rows) * u64::from(*columns)
+                    || !(materials.is_empty() || materials.len() as u64 == cells)
+                {
                     return Err(BackendError::InvalidArgument);
                 }
-                // SAFETY: `physics` is live; `heights` has `rows * columns` samples;
-                // `raw` is a valid out-pointer.
+                let materials = if materials.is_empty() {
+                    ptr::null()
+                } else {
+                    materials.as_ptr()
+                };
+                // SAFETY: `physics` is live; `heights` has `rows * columns` samples and
+                // `materials` is null or has one entry per cell; `raw` is a valid
+                // out-pointer.
                 let status = unsafe {
                     sys::bpx_height_field_create(
                         physics,
                         *rows,
                         *columns,
                         heights.as_ptr(),
+                        materials,
                         &mut raw,
                     )
                 };
@@ -1607,9 +1631,23 @@ impl Scene {
         };
         BackendError::check(status)?;
         let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
+        // SAFETY: `raw` is a live mesh created above.
+        let max_material = unsafe { sys::bpx_mesh_max_material_index(raw.as_ptr()) };
         self.release_mesh(id);
-        self.meshes.insert(id, Mesh { raw, info });
+        self.meshes.insert(
+            id,
+            Mesh {
+                raw,
+                info,
+                max_material,
+            },
+        );
         Ok(())
+    }
+
+    /// The highest material index of the triangles or cells of the mesh of `id`.
+    pub fn mesh_max_material(&self, id: MeshId) -> Option<u32> {
+        self.meshes.get(&id).map(|m| m.max_material)
     }
 
     /// Releases this scene's reference to the mesh of `id`.
@@ -1779,6 +1817,22 @@ impl Scene {
         let volumeless = desc.geometry.is_volumeless(&self.meshes);
         let key = self.acquire_material(&desc.material)?;
         let material = self.materials[&key].raw;
+        let mut extra_keys = Vec::with_capacity(desc.extra_materials.len());
+        for extra in &desc.extra_materials {
+            match self.acquire_material(extra) {
+                Ok(extra) => extra_keys.push(extra),
+                Err(e) => {
+                    for key in extra_keys.into_iter().chain([key]) {
+                        self.release_material_use(key);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let extra_raw: Vec<*const sys::BpxMaterial> = extra_keys
+            .iter()
+            .map(|key| self.materials[key].raw.as_ptr().cast_const())
+            .collect();
 
         let flags = match desc.role {
             ShapeRole::Solid => sys::BPX_SHAPE_FLAG_SIMULATION | sys::BPX_SHAPE_FLAG_SCENE_QUERY,
@@ -1796,17 +1850,23 @@ impl Scene {
             filter_id: filter_id(collider),
             contact_offset: desc.contact_offset.unwrap_or(f32::NAN),
             rest_offset: desc.rest_offset.unwrap_or(f32::NAN),
+            extra_materials: extra_raw.as_ptr(),
+            extra_material_count: u32::try_from(extra_raw.len())
+                .map_err(|_| BackendError::InvalidArgument)?,
         };
         let mut raw = ptr::null_mut();
-        // SAFETY: `actor` and `material` are live objects of this exclusively borrowed
-        // scene; `raw_desc` and `raw` are valid for the duration of the call.
+        // SAFETY: `actor` and the materials are live objects of this exclusively
+        // borrowed scene; `raw_desc`, `extra_raw` and `raw` are valid for the duration
+        // of the call.
         let status = unsafe { sys::bpx_actor_attach_shape(actor.as_ptr(), &raw_desc, &mut raw) };
         let raw = match BackendError::check(status)
             .and_then(|()| NonNull::new(raw).ok_or(BackendError::CreationFailed))
         {
             Ok(raw) => raw,
             Err(e) => {
-                self.release_material_use(key);
+                for key in extra_keys.into_iter().chain([key]) {
+                    self.release_material_use(key);
+                }
                 return Err(e);
             }
         };
@@ -1817,6 +1877,7 @@ impl Scene {
                 body,
                 density: desc.density,
                 material: key,
+                extra_materials: extra_keys,
                 volumeless,
             },
         );
@@ -1842,8 +1903,9 @@ impl Scene {
         // SAFETY: `shape.raw` is attached to `body.raw`, both live; the shape record
         // was removed above, so the shape is detached exactly once.
         unsafe { sys::bpx_actor_detach_shape(body.raw.as_ptr(), shape.raw.as_ptr()) };
-        self.release_material_use(shape.material);
-        Some(shape.body)
+        let body = shape.body;
+        self.release_shape_materials(shape);
+        Some(body)
     }
 
     fn acquire_material(&mut self, m: &PhysicsMaterial) -> Result<MaterialKey, BackendError> {
@@ -1867,6 +1929,12 @@ impl Scene {
         let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
         self.materials.insert(key, Material { raw, users: 1 });
         Ok(key)
+    }
+
+    fn release_shape_materials(&mut self, shape: Shape) {
+        for key in shape.extra_materials.into_iter().chain([shape.material]) {
+            self.release_material_use(key);
+        }
     }
 
     fn release_material_use(&mut self, key: MaterialKey) {
@@ -1974,6 +2042,7 @@ mod tests {
             geometry: Geometry::Sphere { radius },
             local_pose: Isometry3d::IDENTITY,
             material: PhysicsMaterial::default(),
+            extra_materials: Vec::new(),
             density,
             role: ShapeRole::Solid,
             filter: ShapeFilter::default(),

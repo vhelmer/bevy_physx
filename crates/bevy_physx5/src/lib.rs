@@ -92,7 +92,7 @@ pub use joint::{
     JointSpring, PrismaticJoint, RevoluteDrive, RevoluteJoint, SphericalJoint, SwingCone,
 };
 pub use layers::{CollisionLayers, LayerMask, PhysicsLayer};
-pub use material::{CombineMode, DefaultMaterial, PhysicsMaterial};
+pub use material::{ColliderMaterials, CombineMode, DefaultMaterial, PhysicsMaterial};
 pub use mesh::{ColliderConstructor, ColliderMesh, ColliderMeshKind};
 #[cfg(feature = "picking")]
 pub use picking::{PhysicsPickingCamera, PhysicsPickingPlugin, PhysicsPickingSettings};
@@ -110,14 +110,14 @@ pub mod prelude {
         ArticulationDrive, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
         ArticulationJointState, ArticulationLink, BroadPhase, Ccd, CenterOfMass,
         CharacterController, CharacterControllerOutput, CharacterHit, CharacterShape, ClosestPoint,
-        Collider, ColliderConstructor, ColliderDensity, ColliderDisabled, ColliderMesh,
-        ColliderMeshKind, ColliderOf, ColliderOffsets, CollidingEntities, CollisionEnded,
-        CollisionEvents, CollisionExclusions, CollisionLayers, CollisionStarted, CombineMode,
-        ConstantForce, ConstantTorque, ContactFriction, ContactModification, ContactsReported,
-        CookedColliderMesh, D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint,
-        ExcludeFromQueries, FixedJoint, GpuMode, GpuReadback, Gravity, GravityScale, JointBroken,
-        JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass,
-        MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed,
+        Collider, ColliderConstructor, ColliderDensity, ColliderDisabled, ColliderMaterials,
+        ColliderMesh, ColliderMeshKind, ColliderOf, ColliderOffsets, CollidingEntities,
+        CollisionEnded, CollisionEvents, CollisionExclusions, CollisionLayers, CollisionStarted,
+        CombineMode, ConstantForce, ConstantTorque, ContactFriction, ContactModification,
+        ContactsReported, CookedColliderMesh, D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial,
+        DistanceJoint, ExcludeFromQueries, FixedJoint, GpuMode, GpuReadback, Gravity, GravityScale,
+        JointBroken, JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes,
+        Mass, MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed,
         MeshCookingError, MeshCookingSettings, OneWayContact, Penetration,
         PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
         PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
@@ -336,6 +336,7 @@ impl Plugin for PhysicsPlugin {
             .register_type::<MaxDepenetrationSpeed>()
             .register_type::<MaxContactImpulse>()
             .register_type::<PhysicsMaterial>()
+            .register_type::<ColliderMaterials>()
             .register_type::<PhysicsError>()
             .register_type::<CharacterController>()
             .register_type::<CharacterControllerOutput>()

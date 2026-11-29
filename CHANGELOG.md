@@ -19,6 +19,10 @@
    `QueryFilter::any_hit`
  - `PhysicsPickingPlugin`, a `bevy_picking` backend for colliders, behind the new
    `picking` feature; the `raycast` example uses it
+ - material indices on triangle meshes and height fields
+   (`ColliderMesh::with_material_indices`), `ColliderMaterials` slots that they
+   select, height-field holes (`ColliderMesh::HOLE`), and `material_index` in
+   `RayHit` and `ShapeHit`
  - character controllers report their `hits` and `ground` with entities, push
    dynamic bodies with `push_force`, can be boxes (`CharacterShape`,
    `CharacterController::cuboid`), have an `up` direction and a `min_move_distance`,
@@ -37,6 +41,10 @@
    penetration
  - bridge ABI 17: controller hits, box controllers, up direction, minimum move
    distance and convex companions for cylinders and cones
+ - bridge ABI 18: material slots, mesh and height-field material indices, holes and
+   material indices in query hits
+ - the cooked mesh file format is version 2, which adds height-field materials;
+   version 1 files still load
 
 ### Fixed
 

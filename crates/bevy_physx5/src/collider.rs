@@ -279,6 +279,7 @@ pub(crate) fn shape_desc(
             geometry: shape.geometry,
             local_pose,
             material,
+            extra_materials: Vec::new(),
             density,
             role: ShapeRole::Solid,
             filter: ShapeFilter::default(),

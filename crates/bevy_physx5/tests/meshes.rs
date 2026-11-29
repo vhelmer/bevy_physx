@@ -417,3 +417,207 @@ fn ray_hits_on_meshes_report_the_triangle() {
     assert_eq!(hit.collider, ground);
     assert_eq!((hit.face_index, hit.barycentric), (None, None));
 }
+
+/// A 10 x 8 plane of four triangles: z < 0 uses material index 0, z > 0 index 1.
+fn two_strip_mesh(materials: [u16; 4]) -> ColliderMesh {
+    let vertices: Vec<Vec3> = [-4.0, 0.0, 4.0]
+        .into_iter()
+        .flat_map(|z| [Vec3::new(-5.0, 0.0, z), Vec3::new(5.0, 0.0, z)])
+        .collect();
+    ColliderMesh::triangles(vertices, [[0, 2, 1], [1, 2, 3], [2, 4, 3], [3, 4, 5]])
+        .with_material_indices(materials)
+}
+
+fn cast_down(app: &mut App, x: f32, z: f32) -> Option<RayHit> {
+    app.world_mut()
+        .run_system_once(move |q: SpatialQuery| {
+            q.cast_ray(
+                Vec3::new(x, 5.0, z),
+                Dir3::NEG_Y,
+                20.0,
+                &QueryFilter::default(),
+            )
+        })
+        .expect("the query system runs")
+}
+
+#[test]
+fn mesh_triangles_use_their_material_slots() {
+    let mut app = app();
+    let ice = PhysicsMaterial::new(0.02, 0.0);
+    let rubber = PhysicsMaterial::new(1.0, 0.0);
+    let mesh = add(&mut app, two_strip_mesh([0, 0, 1, 1]));
+    let tilt = Quat::from_rotation_z(0.35);
+    let ramp = spawn(
+        &mut app,
+        (
+            Collider::mesh(mesh),
+            ColliderMaterials(vec![ice, rubber]),
+            Transform::from_rotation(tilt),
+        ),
+    );
+    wait_for(&mut app, &[ramp]);
+    let crate_at = |app: &mut App, z: f32| {
+        spawn(
+            app,
+            (
+                RigidBody::Dynamic,
+                Collider::cuboid(0.5, 0.5, 0.5),
+                Transform::from_translation(tilt * Vec3::new(0.0, 0.26, z)).with_rotation(tilt),
+            ),
+        )
+    };
+    let (sliding, staying) = (crate_at(&mut app, -2.0), crate_at(&mut app, 2.0));
+    let start = [sliding, staying].map(|c| translation(&app, c));
+    step(&mut app, 60);
+    // Friction averages to 0.26 on ice, below tan(0.35) = 0.36, so the crate
+    // accelerates at about 1 m/s²; on rubber it averages to 0.75 and holds.
+    let slid = translation(&app, sliding).distance(start[0]);
+    let stayed = translation(&app, staying).distance(start[1]);
+    assert!(slid > 0.35, "the crate on ice slid {slid}");
+    assert!(stayed < 0.05, "the crate on rubber moved {stayed}");
+
+    // Beside the crates, which rest near x = 0 or slid down toward -x.
+    let ice_hit = cast_down(&mut app, 3.0, -2.0).expect("a hit");
+    let rubber_hit = cast_down(&mut app, 3.0, 2.0).expect("a hit");
+    assert_eq!((ice_hit.collider, ice_hit.material_index), (ramp, Some(0)));
+    assert_eq!(rubber_hit.material_index, Some(1));
+    assert_eq!(stats(&app).physx_reports, 0);
+}
+
+#[test]
+fn height_field_holes_let_bodies_and_rays_through() {
+    let mut app = app();
+    // Cells of 2 x 2; rows run along X and columns along Z.
+    let field =
+        add(
+            &mut app,
+            ColliderMesh::height_field(3, 3, vec![0.0; 9], Vec2::splat(4.0))
+                .with_material_indices([0, ColliderMesh::HOLE, 1, 0]),
+        );
+    let terrain = spawn(
+        &mut app,
+        (
+            Collider::mesh(field),
+            ColliderMaterials(vec![PhysicsMaterial::default(); 2]),
+        ),
+    );
+    wait_for(&mut app, &[terrain]);
+    let ball_at = |app: &mut App, x: f32| {
+        spawn(
+            app,
+            (
+                RigidBody::Dynamic,
+                Collider::sphere(0.4),
+                Transform::from_xyz(x, 1.0, 1.0),
+            ),
+        )
+    };
+    let (falling, resting) = (ball_at(&mut app, -1.0), ball_at(&mut app, 1.0));
+    step(&mut app, 90);
+    assert!(translation(&app, falling).y < -2.0, "fell through the hole");
+    assert!((translation(&app, resting).y - 0.4).abs() < 0.03);
+
+    assert_eq!(
+        cast_down(&mut app, -1.0, 1.0).map(|h| h.collider),
+        Some(falling)
+    );
+    let solid = cast_down(&mut app, 1.0, -1.0).expect("a hit");
+    assert_eq!((solid.collider, solid.material_index), (terrain, Some(1)));
+}
+
+#[test]
+fn material_slots_are_validated() {
+    let mut app = app();
+    let slots = |n| ColliderMaterials(vec![PhysicsMaterial::default(); n]);
+    let index_two = add(&mut app, two_strip_mesh([0, 0, 2, 2]));
+    let too_few = spawn(&mut app, (Collider::mesh(index_two.clone()), slots(2)));
+    let single = spawn(
+        &mut app,
+        (
+            Collider::mesh(index_two),
+            slots(1),
+            Transform::from_xyz(20.0, 0.0, 0.0),
+        ),
+    );
+    let cuboid = spawn(&mut app, (Collider::cuboid(1.0, 1.0, 1.0), slots(2)));
+    let empty = spawn(&mut app, (Collider::cuboid(1.0, 1.0, 1.0), slots(0)));
+    let wrong_count = add(&mut app, floor_mesh().with_material_indices([0, 1, 2]));
+    let miscounted = spawn(&mut app, Collider::mesh(wrong_count));
+    let hole = add(
+        &mut app,
+        floor_mesh().with_material_indices([0, ColliderMesh::HOLE]),
+    );
+    let holed = spawn(&mut app, Collider::mesh(hole));
+    let hull = add(
+        &mut app,
+        ColliderMesh::convex_hull(unit_cube_points()).with_material_indices([0]),
+    );
+    let convex = spawn(&mut app, Collider::mesh(hull));
+    let colliders = [too_few, single, cuboid, empty, miscounted, holed, convex];
+    wait_for(&mut app, &colliders);
+
+    assert!(
+        error(&app, too_few).contains("material index 2"),
+        "{}",
+        error(&app, too_few)
+    );
+    assert!(
+        has::<ColliderOf>(&app, single),
+        "one slot serves every index"
+    );
+    assert!(error(&app, cuboid).contains("more than one material"));
+    assert!(error(&app, empty).contains("at least one material"));
+    assert!(error(&app, miscounted).contains("material indices"));
+    assert!(error(&app, holed).contains("holes"));
+    assert!(error(&app, convex).contains("material indices"));
+
+    // Fixing the slots builds the collider.
+    app.world_mut().entity_mut(too_few).insert(slots(3));
+    step(&mut app, 1);
+    assert!(has::<ColliderOf>(&app, too_few));
+    assert!(!has::<PhysicsError>(&app, too_few));
+    assert_eq!(stats(&app).physx_reports, 0);
+}
+
+#[test]
+fn cooked_meshes_keep_their_material_indices() {
+    let mut app = app();
+    let settings = MeshCookingSettings::default();
+    let bytes = two_strip_mesh([0, 0, 1, 1])
+        .cook(settings)
+        .unwrap()
+        .to_bytes();
+    // SAFETY: the bytes were just encoded by this build.
+    let cooked = unsafe { CookedColliderMesh::from_bytes(&bytes) }.unwrap();
+    let field_bytes = ColliderMesh::height_field(3, 3, vec![0.0; 9], Vec2::splat(4.0))
+        .with_material_indices([2, ColliderMesh::HOLE, 1, 0])
+        .cook(settings)
+        .unwrap()
+        .to_bytes();
+    // SAFETY: as above.
+    let field = unsafe { CookedColliderMesh::from_bytes(&field_bytes) }.unwrap();
+    let mesh = add(&mut app, cooked.into());
+    let field = add(&mut app, field.into());
+    let slots = ColliderMaterials(vec![PhysicsMaterial::default(); 3]);
+    let floor = spawn(&mut app, (Collider::mesh(mesh), slots.clone()));
+    let terrain = spawn(
+        &mut app,
+        (
+            Collider::mesh(field),
+            slots,
+            Transform::from_xyz(20.0, 0.0, 0.0),
+        ),
+    );
+    wait_for(&mut app, &[floor, terrain]);
+    step(&mut app, 1);
+    assert_eq!(
+        cast_down(&mut app, 0.0, 2.0).unwrap().material_index,
+        Some(1)
+    );
+    assert_eq!(
+        cast_down(&mut app, 19.0, -1.0).unwrap().material_index,
+        Some(2)
+    );
+    assert_eq!(cast_down(&mut app, 19.0, 1.0), None, "the hole");
+}

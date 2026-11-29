@@ -92,7 +92,7 @@ components fill in defaults.
 | Concept | Components |
 |---|---|
 | Body | `RigidBody::{Dynamic, Kinematic, Static}`. It requires `Transform`, `LinearVelocity`, `AngularVelocity` and internal handle components. `RigidBodyDisabled` takes it out of the simulation without despawning it ([ADR 0017](adr/0017-disabled-bodies-and-collider-roles.md)). |
-| Collider | `Collider` (sphere, cuboid, capsule, cylinder, cone, half-space, or a handle to a cooked `ColliderMesh` asset), `PhysicsMaterial` (friction, restitution, combine modes; deduplicated internally by value), `Sensor`, `CollisionLayers`, `ColliderDensity`, `ColliderOffsets`, and the role markers `ColliderDisabled`, `QueryOnly` and `ExcludeFromQueries` |
+| Collider | `Collider` (sphere, cuboid, capsule, cylinder, cone, half-space, or a handle to a cooked `ColliderMesh` asset), `PhysicsMaterial` (friction, restitution, combine modes; deduplicated internally by value), `ColliderMaterials` (material slots selected by mesh and height-field material indices, [ADR 0019](adr/0019-material-slots-and-holes.md)), `Sensor`, `CollisionLayers`, `ColliderDensity`, `ColliderOffsets`, and the role markers `ColliderDisabled`, `QueryOnly` and `ExcludeFromQueries` |
 | Mass | `Mass`, `CenterOfMass`, `AngularInertia`. When absent, they are computed from colliders. |
 | Motion | `LinearDamping`, `AngularDamping`, `MaxLinearSpeed`, `MaxAngularSpeed`, `LockedAxes`, `Ccd`, `SpeculativeCcd`, `GravityScale`, `SolverIterations`, `MaxDepenetrationSpeed`, `MaxContactImpulse` |
 | Events | `CollisionEvents` and `ReportContacts` (opt-in markers on colliders), `CollidingEntities` (maintained by physics) |
@@ -126,7 +126,8 @@ Rules:
   reason, and the component is removed once the input is valid.
 - **Defaults.** Density is 1. Bodies start with no linear or angular damping (PhysX's
   own default angular damping of 0.05 is overridden). Colliders use their own
-  `PhysicsMaterial`, then their body's, then the `DefaultMaterial` resource. Removing
+  `ColliderMaterials` or `PhysicsMaterial`, then their body's `PhysicsMaterial`, then
+  the `DefaultMaterial` resource. Removing
   a mass or motion component restores the default: the computed mass, no damping, a
   linear speed limit of 1e16, PhysX's angular speed limit of 100 rad/s and its sleep
   threshold of `5e-5 * speed_scale²`.
@@ -339,7 +340,9 @@ holds `Res<PhysicsBackend>`, and systems using it run in parallel with each othe
   for static and kinematic bodies only. Assets from a compatible
   `CookedColliderMesh` skip the cooking task and go through the same native mesh
   ownership path. The file format and trust requirements are recorded in
-  [ADR 0015](adr/0015-persistent-cooked-meshes.md).
+  [ADR 0015](adr/0015-persistent-cooked-meshes.md). Triangle meshes and height fields
+  can carry material indices and height fields holes; the backend records each mesh's
+  highest index to validate `ColliderMaterials` ([ADR 0019](adr/0019-material-slots-and-holes.md)).
 
 ## Platform support
 

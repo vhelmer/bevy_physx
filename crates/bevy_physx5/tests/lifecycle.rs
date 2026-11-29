@@ -442,7 +442,8 @@ fn mesh_churn(
         [Vec3::ZERO, Vec3::X, Vec3::Z],
         [[0, 2, 1]],
     ));
-    let field = add(ColliderMesh::height_field(2, 2, [0.0; 4], Vec2::ONE));
+    let field =
+        add(ColliderMesh::height_field(2, 2, [0.0; 4], Vec2::ONE).with_material_indices([1]));
 
     let mut colliders = Vec::new();
     for i in 0..10 {
@@ -465,7 +466,17 @@ fn mesh_churn(
                 .id(),
         );
     }
-    let ground = app.world_mut().spawn(Collider::Mesh(field.clone())).id();
+    let materials = object_counts(physics).materials;
+    let ground = app
+        .world_mut()
+        .spawn((
+            Collider::Mesh(field.clone()),
+            ColliderMaterials(vec![
+                PhysicsMaterial::new(0.1, 0.0),
+                PhysicsMaterial::new(0.9, 0.0),
+            ]),
+        ))
+        .id();
     colliders.push(ground);
     for _ in 0..500 {
         step(app, 1);
@@ -476,6 +487,8 @@ fn mesh_churn(
     }
     assert!(colliders.iter().all(|&c| has::<ColliderOf>(app, c)));
     assert_eq!(object_counts(physics).shapes - baseline.shapes, 21);
+    // The default material of the other colliders, and the ground's two slots.
+    assert_eq!(object_counts(physics).materials - materials, 3);
     assert_eq!(
         mesh_counts(physics, baseline),
         [1, 1, 1],
@@ -501,5 +514,8 @@ fn mesh_churn(
         [1, 0, 1],
         "the hull asset still exists"
     );
+    app.world_mut().despawn(ground);
+    step(app, 1);
+    assert_eq!(object_counts(physics).materials, materials);
     assert_eq!(stats(app).physx_reports, 0);
 }

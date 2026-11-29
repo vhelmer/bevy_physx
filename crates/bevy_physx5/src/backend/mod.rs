@@ -234,22 +234,33 @@ impl Physics {
         })
     }
 
-    /// Cooks a triangle mesh. Thread-safe; problems are also reported as PhysX errors.
+    /// Cooks a triangle mesh with one material index per triangle, or none if
+    /// `materials` is empty. Thread-safe; problems are also reported as PhysX errors.
     pub fn cook_triangles(
         &self,
         vertices: &[Vec3],
         triangles: &[[u32; 3]],
+        materials: &[u16],
         gpu: bool,
     ) -> Result<Vec<u8>, BackendError> {
+        if !(materials.is_empty() || materials.len() == triangles.len()) {
+            return Err(BackendError::InvalidArgument);
+        }
+        let materials = if materials.is_empty() {
+            ptr::null()
+        } else {
+            materials.as_ptr()
+        };
         let vertices: Vec<sys::BpxVec3> = vertices.iter().copied().map(convert::vec3).collect();
         let vertex_count =
             u32::try_from(vertices.len()).map_err(|_| BackendError::InvalidArgument)?;
         let triangle_count =
             u32::try_from(triangles.len()).map_err(|_| BackendError::InvalidArgument)?;
         self.cook(|out| {
-            // SAFETY: `self.raw` is live; `vertices` has `vertex_count` elements and
+            // SAFETY: `self.raw` is live; `vertices` has `vertex_count` elements,
             // `triangles` holds `3 * triangle_count` contiguous indices (`[u32; 3]` has
-            // no padding); `out` is valid.
+            // no padding) and `materials` is null or has one entry per triangle; `out`
+            // is valid.
             unsafe {
                 sys::bpx_cook_triangle_mesh(
                     self.raw.as_ptr(),
@@ -257,6 +268,7 @@ impl Physics {
                     vertex_count,
                     triangles.as_ptr().cast(),
                     triangle_count,
+                    materials,
                     gpu,
                     out,
                 )

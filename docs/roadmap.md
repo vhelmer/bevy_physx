@@ -152,7 +152,7 @@ priorities.
 - **Exit:** every gap marked for Phase 6 in the gap analysis is closed or moved to
   Later with a reason. Each increment has headless tests, and lifecycle changes have
   leak checks.
-- **Status (2026-11-29): in progress.** 6a to 6e are done. Asynchronous queries moved
+- **Status (2026-11-30): in progress.** 6a to 6f are done. Asynchronous queries moved
   to Later: queries are read-only and already run in parallel systems. A maximum
   character speed is not added, because game code supplies the displacement
   ([ADR 0018](adr/0018-character-hits-and-companions.md)).

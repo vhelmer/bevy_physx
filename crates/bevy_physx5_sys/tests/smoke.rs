@@ -148,6 +148,8 @@ fn bridge_end_to_end() {
         filter_id: 0,
         contact_offset: f32::NAN,
         rest_offset: f32::NAN,
+        extra_materials: ptr::null(),
+        extra_material_count: 0,
     };
     // SAFETY: valid scene, descriptors and out-pointers; `ball` is live after create.
     unsafe {
@@ -522,6 +524,8 @@ fn check_events(scene: *mut BpxScene, material: *mut BpxMaterial) {
         filter_id: 0,
         contact_offset: f32::NAN,
         rest_offset: f32::NAN,
+        extra_materials: ptr::null(),
+        extra_material_count: 0,
     };
     let solid = BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY;
     let reporting = BpxFilter {
@@ -651,6 +655,8 @@ fn check_queries(scene: *mut BpxScene, material: *mut BpxMaterial) {
         filter_id: 0,
         contact_offset: f32::NAN,
         rest_offset: f32::NAN,
+        extra_materials: ptr::null(),
+        extra_material_count: 0,
     };
     let mut ground_shape = shape([10.0, 0.5, 10.0], 1);
     ground_shape.user_data = 501;
@@ -963,7 +969,16 @@ fn check_meshes(
     let indices = [0u32, 2, 1, 0, 3, 2];
     // SAFETY: `physics` is live; 4 vertices, 2 triangles.
     let floor_bytes = cook(|out| unsafe {
-        bpx_cook_triangle_mesh(physics, floor.as_ptr(), 4, indices.as_ptr(), 2, false, out)
+        bpx_cook_triangle_mesh(
+            physics,
+            floor.as_ptr(),
+            4,
+            indices.as_ptr(),
+            2,
+            ptr::null(),
+            false,
+            out,
+        )
     });
 
     let (mut convex, mut triangles, mut field) =
@@ -992,7 +1007,7 @@ fn check_meshes(
             "triangle mesh",
         );
         assert_ok(
-            bpx_height_field_create(physics, 3, 3, heights.as_ptr(), &mut field),
+            bpx_height_field_create(physics, 3, 3, heights.as_ptr(), ptr::null(), &mut field),
             "height field",
         );
     }
@@ -1017,6 +1032,8 @@ fn check_meshes(
         filter_id: 0,
         contact_offset: f32::NAN,
         rest_offset: f32::NAN,
+        extra_materials: ptr::null(),
+        extra_material_count: 0,
     };
     let ground = spawn(
         scene,
@@ -1108,6 +1125,108 @@ fn check_meshes(
         );
     }
     assert_eq!(hits[2].flags & BPX_HIT_FOUND, BPX_HIT_FOUND);
+    assert!(hits.iter().all(|h| h.material_index == 0), "{hits:?}");
+    // SAFETY: live meshes.
+    unsafe {
+        assert_eq!(bpx_mesh_max_material_index(triangles), 0);
+        assert_eq!(bpx_mesh_max_material_index(field), 0);
+    }
+
+    // A floor whose two triangles use material slots 1 and 0, and a 3 x 3 height
+    // field whose cells use slots 0 and 1, with one hole.
+    let slots = [0u16, 1];
+    // SAFETY: `physics` is live; 4 vertices, 2 triangles, 2 material indices.
+    let slotted_bytes = cook(|out| unsafe {
+        bpx_cook_triangle_mesh(
+            physics,
+            floor.as_ptr(),
+            4,
+            indices.as_ptr(),
+            2,
+            slots.as_ptr(),
+            false,
+            out,
+        )
+    });
+    let cells = [1u8, BPX_HEIGHT_FIELD_HOLE as u8, 0, 1];
+    let (mut slotted, mut holey) = (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: `physics` is live; the inputs and out-pointers are valid.
+    unsafe {
+        assert_ok(
+            bpx_mesh_create(
+                physics,
+                BPX_MESH_TRIANGLES,
+                slotted_bytes.as_ptr(),
+                slotted_bytes.len(),
+                &mut slotted,
+            ),
+            "slotted mesh",
+        );
+        assert_ok(
+            bpx_height_field_create(physics, 3, 3, heights.as_ptr(), cells.as_ptr(), &mut holey),
+            "holey field",
+        );
+        assert_eq!(bpx_mesh_max_material_index(slotted), 1);
+        assert_eq!(bpx_mesh_max_material_index(holey), 1);
+        let bad = [128u8; 4];
+        assert_eq!(
+            bpx_height_field_create(physics, 3, 3, heights.as_ptr(), bad.as_ptr(), &mut field),
+            BPX_ERR_INVALID_ARGUMENT
+        );
+    }
+    let extra = [material.cast_const()];
+    let slotted_shape = |kind, mesh| BpxShapeDesc {
+        extra_materials: extra.as_ptr(),
+        extra_material_count: 1,
+        ..shape(kind, [1.0; 3], mesh)
+    };
+    let slotted_floor = spawn(
+        scene,
+        BPX_BODY_STATIC,
+        at(330.0, 0.0),
+        710,
+        slotted_shape(BPX_GEOMETRY_TRIANGLE_MESH, slotted),
+    );
+    let holey_terrain = spawn(
+        scene,
+        BPX_BODY_STATIC,
+        at(360.0, 0.0),
+        810,
+        slotted_shape(BPX_GEOMETRY_HEIGHT_FIELD, holey),
+    );
+    // SAFETY: valid actor, descriptor and out-pointer; primitives take one material.
+    unsafe {
+        let status = bpx_actor_attach_shape(
+            cube,
+            &slotted_shape(BPX_GEOMETRY_CONVEX, convex),
+            &mut rejected,
+        );
+        assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
+        assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "material step");
+    }
+    // Rows run along X and columns along Z; the bridge places the field's first
+    // sample at the actor's origin.
+    let rays = [
+        down(333.0, -5.0),
+        down(327.0, 5.0),
+        down(360.5, 0.5),
+        down(360.5, 1.5),
+        down(361.5, 0.5),
+    ];
+    let mut hits = [BpxQueryHit::default(); 5];
+    // SAFETY: `scene` is live; `rays` and `hits` have five elements.
+    let found = unsafe { bpx_scene_raycast(scene, rays.as_ptr(), 5, &filter, hits.as_mut_ptr()) };
+    assert_eq!(found, 4, "{hits:?}");
+    // Triangle 0 is (0, 2, 1), the half with z < x.
+    let by_face = |hit: &BpxQueryHit| slots[hit.face_index as usize] as u32;
+    for hit in &hits[..2] {
+        assert_eq!(hit.collider, 0);
+        assert_eq!(hit.material_index, by_face(hit), "{hit:?}");
+    }
+    assert_ne!(hits[0].material_index, hits[1].material_index);
+    assert_eq!(hits[2].material_index, 1, "{:?}", hits[2]);
+    assert_eq!(hits[3].flags & BPX_HIT_FOUND, 0, "the hole: {:?}", hits[3]);
+    assert_eq!(hits[4].material_index, 0, "{:?}", hits[4]);
 
     // Shapes keep their meshes alive after the creator's references are released.
     // SAFETY: each reference and actor is released once.
@@ -1115,11 +1234,15 @@ fn check_meshes(
         bpx_mesh_release(convex);
         bpx_mesh_release(triangles);
         bpx_mesh_release(field);
+        bpx_mesh_release(slotted);
+        bpx_mesh_release(holey);
         bpx_physics_object_counts(physics, &mut counts);
         assert_eq!(counts.convex_meshes, baseline.convex_meshes + 1);
         bpx_actor_release(cube);
         bpx_actor_release(ground);
         bpx_actor_release(terrain);
+        bpx_actor_release(slotted_floor);
+        bpx_actor_release(holey_terrain);
         assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "mesh cleanup step");
         bpx_physics_object_counts(physics, &mut counts);
     }
@@ -1145,6 +1268,8 @@ fn check_convex_cores_offsets_and_enabling(scene: *mut BpxScene, material: *mut 
         filter_id: 0,
         contact_offset,
         rest_offset,
+        extra_materials: ptr::null(),
+        extra_material_count: 0,
     };
     let mass_of = |actor: *mut BpxActor| {
         let mut mass = 0.0;
@@ -1253,6 +1378,8 @@ fn check_controllers(physics: *mut BpxPhysics, scene: *mut BpxScene, material: *
         filter_id: 0,
         contact_offset: f32::NAN,
         rest_offset: f32::NAN,
+        extra_materials: ptr::null(),
+        extra_material_count: 0,
     };
     let counts = || {
         let mut counts = BpxObjectCounts::default();

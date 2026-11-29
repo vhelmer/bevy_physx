@@ -400,6 +400,9 @@ pub struct RayHit {
     /// Where on that triangle: `point` is `(1 - u - v) * a + u * b + v * c` for its
     /// corners `a`, `b` and `c`, with `(u, v)` stored here.
     pub barycentric: Option<Vec2>,
+    /// That triangle's material index: its slot in
+    /// [`ColliderMaterials`](crate::ColliderMaterials), 0 if the mesh has none.
+    pub material_index: Option<u16>,
 }
 
 impl From<backend::QueryHit> for RayHit {
@@ -412,6 +415,7 @@ impl From<backend::QueryHit> for RayHit {
             normal: hit.normal,
             face_index: hit.face_index,
             barycentric: hit.barycentric,
+            material_index: hit.material_index,
         }
     }
 }
@@ -435,6 +439,9 @@ pub struct ShapeHit {
     pub initial_overlap: bool,
     /// The triangle touched, for triangle meshes and height fields.
     pub face_index: Option<u32>,
+    /// That triangle's material index: its slot in
+    /// [`ColliderMaterials`](crate::ColliderMaterials), 0 if the mesh has none.
+    pub material_index: Option<u16>,
 }
 
 impl From<backend::QueryHit> for ShapeHit {
@@ -447,6 +454,7 @@ impl From<backend::QueryHit> for ShapeHit {
             normal: hit.normal,
             initial_overlap: hit.initial_overlap,
             face_index: hit.face_index,
+            material_index: hit.material_index,
         }
     }
 }

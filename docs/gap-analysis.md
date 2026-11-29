@@ -54,7 +54,7 @@ or it is a notable difference from O3DE; **low** means it is useful but optional
 | Characters | Hit reports with the entities touched; pushing dynamic bodies | O3DE `onShapeHit` | medium | 6e (done) |
 | Characters | Box controller, up direction, minimum move distance, maximum speed (not needed: game code supplies the displacement), ground detection | O3DE `Character`, `CharacterGameplayComponent` | medium | 6e (done) |
 | Characters | Collision with cylinder and cone colliders, which the PhysX controller ignores (`PxConvexCoreGeometry`) | PhysX CCT | high | 6e (done) |
-| Meshes | Several materials per triangle mesh or height field; height-field holes | O3DE material slots, per-sample height-field materials | high | 6f |
+| Meshes | Several materials per triangle mesh or height field; height-field holes | O3DE material slots, per-sample height-field materials | high | 6f (done) |
 | Joints | Collision between jointed bodies; joint force read-back | PhysX `eCOLLISION_ENABLED`, `PxConstraint::getForce` | medium | 6g |
 | Articulations | Joint friction, armature and maximum joint velocity; incoming joint force (O3DE force sensors); mimic joints | O3DE `ArticulationLinkConfiguration`, sensors; PhysX `PxArticulationMimicJoint` | medium | 6g |
 | Characters | Ragdolls, and `PxAggregate` for groups of bodies | O3DE `Ragdoll`, `RagdollComponent` | medium | 6h |

@@ -54,6 +54,7 @@ fn first_hit_placeholder() -> RayHit {
         normal: Vec3::ZERO,
         face_index: None,
         barycentric: None,
+        material_index: None,
     }
 }
 
