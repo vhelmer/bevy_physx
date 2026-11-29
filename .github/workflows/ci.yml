@@ -59,6 +59,8 @@ jobs:
         shell: bash
       - run: scripts/ci-test.sh -p bevy_physx5 --features debug-render
         shell: bash
+      - run: scripts/ci-test.sh -p bevy_physx5 --features omni-pvd --test omni_pvd
+        shell: bash
       - run: scripts/ci-test.sh --workspace --exclude bevy_physx5_examples --release
         shell: bash
       # These runners do not install a CUDA toolkit.

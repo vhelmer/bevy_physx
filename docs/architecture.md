@@ -301,7 +301,11 @@ holds `Res<PhysicsBackend>`, and systems using it run in parallel with each othe
 - **Debugging.** `PhysicsDebugPlugin` (feature `debug-render`) draws PhysX's own
   `PxRenderBuffer` with gizmos. The `PhysicsGizmos` gizmo group selects what PhysX
   visualizes; disabling the group sets the visualization scale to 0, so it costs
-  nothing. OmniPVD and PVD support sit behind a `pvd` feature.
+  nothing. The `omni-pvd` feature links the SDK's OmniPVD runtime in supported
+  native configurations. The first `PhysicsPlugin` can request a process-wide
+  file capture before any scenes exist. The bridge writes it from PhysX and
+  finalizes it when the last reference to the SDK is released.
+  See [ADR 0014](adr/0014-omnipvd-file-capture.md).
 - **Sync cost.** `benches/sync.rs` measures it. Read-back and writes scale with the
   number of active bodies (about 75 ns each on a desktop CPU). Every body also costs a
   change-detection tick comparison per query and step (about 6 ns in total).

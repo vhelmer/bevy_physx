@@ -40,6 +40,30 @@ without a working CUDA device. Leave `PHYSX5_GPU_LIBRARY` unset to verify
 automatic module discovery, or set it to the absolute path of the matching
 module to verify an explicit deployment path.
 
+## OmniPVD capture
+
+Enable the `omni-pvd` Cargo feature and request a new `.ovd` file on the
+first physics plugin initialized in the process.
+
+```rust
+use bevy_physx5::prelude::*;
+
+let physics = PhysicsPlugin {
+    omni_pvd_capture: Some("simulation.ovd".into()),
+    ..Default::default()
+};
+```
+
+PhysX records all scenes until the shared instance is released.
+Existing files are preserved. If the capture cannot start, the app
+logs a warning and continues simulating. Check `PhysicsStats::omni_pvd_active`
+to confirm recording. Use a native `debug`, `checked` or `profile` SDK build.
+`PHYSX5_CONFIG=profile` enables capture with Cargo's `--release`.
+Import the completed file in a compatible
+[NVIDIA OmniPVD viewer](https://nvidia-omniverse.github.io/PhysX/ovphysx/0.8.0/tutorials/omnipvd_recording.html#capture-format-and-compatibility).
+
+## Quick start
+
 ```rust,no_run
 use bevy::prelude::*;
 use bevy_physx5::prelude::*;

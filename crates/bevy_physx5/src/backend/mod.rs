@@ -9,6 +9,7 @@
 
 use std::ffi::CStr;
 use std::fmt;
+use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
@@ -46,6 +47,12 @@ pub enum BackendError {
     GpuTransfer,
     /// PhysX cannot perform this operation in a Direct GPU scene.
     DirectGpuUnsupported,
+    /// The linked SDK has no OmniPVD support.
+    OmniPvdUnavailable,
+    /// The process-wide PhysX instance already exists.
+    OmniPvdBusy,
+    /// The capture file could not be created or written.
+    OmniPvdIo,
     /// The bridge returned a status code this crate does not know.
     Unknown(u32),
 }
@@ -61,6 +68,9 @@ impl BackendError {
             sys::BPX_ERR_GPU_UNAVAILABLE => Err(Self::GpuUnavailable),
             sys::BPX_ERR_GPU_TRANSFER => Err(Self::GpuTransfer),
             sys::BPX_ERR_DIRECT_GPU_UNSUPPORTED => Err(Self::DirectGpuUnsupported),
+            sys::BPX_ERR_OMNI_PVD_UNAVAILABLE => Err(Self::OmniPvdUnavailable),
+            sys::BPX_ERR_OMNI_PVD_BUSY => Err(Self::OmniPvdBusy),
+            sys::BPX_ERR_OMNI_PVD_IO => Err(Self::OmniPvdIo),
             other => Err(Self::Unknown(other)),
         }
     }
@@ -78,6 +88,9 @@ impl fmt::Display for BackendError {
             Self::GpuUnavailable => f.write_str("GPU simulation unavailable (requires the gpu feature, a working CUDA device and disabled enhanced determinism)"),
             Self::GpuTransfer => f.write_str("Direct GPU transfer failed"),
             Self::DirectGpuUnsupported => f.write_str("unsupported with Direct GPU readback"),
+            Self::OmniPvdUnavailable => f.write_str("requires the omni-pvd feature and a debug, checked or profile PhysX build"),
+            Self::OmniPvdBusy => f.write_str("capture must be requested by the first PhysicsPlugin in the process"),
+            Self::OmniPvdIo => f.write_str("could not create or write a new capture file"),
             Self::Unknown(code) => write!(f, "unknown bridge status {code}"),
         }
     }
@@ -147,15 +160,64 @@ unsafe impl Sync for Physics {}
 impl Physics {
     /// Acquires the shared PhysX instance, creating it on first use.
     pub fn acquire(tolerances: Tolerances) -> Result<Arc<Self>, BackendError> {
+        Self::acquire_using(tolerances, |desc, out| {
+            // SAFETY: Both pointers are valid for the duration of the call.
+            unsafe { sys::bpx_physics_acquire(desc, out) }
+        })
+    }
+
+    pub(crate) fn acquire_with_omni_pvd(
+        tolerances: Tolerances,
+        path: &Path,
+    ) -> Result<(Arc<Self>, Result<(), BackendError>), BackendError> {
+        #[cfg(not(windows))]
+        let mut path = {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(windows)]
+        let mut path: Vec<u16> = {
+            use std::os::windows::ffi::OsStrExt;
+            path.as_os_str().encode_wide().collect()
+        };
+        if path.is_empty() || path.contains(&0) {
+            return Self::acquire(tolerances)
+                .map(|physics| (physics, Err(BackendError::InvalidArgument)));
+        }
+        path.push(0);
+        let mut capture = sys::BPX_OK;
+        let physics = Self::acquire_using(tolerances, |desc, out| {
+            // SAFETY: All pointers are valid for the duration of the call. The path
+            // is NUL-terminated, with the target's native character width.
+            unsafe {
+                sys::bpx_physics_acquire_with_omni_pvd(
+                    desc,
+                    path.as_ptr().cast(),
+                    out,
+                    &mut capture,
+                )
+            }
+        })?;
+        Ok((physics, BackendError::check(capture)))
+    }
+
+    fn acquire_using(
+        tolerances: Tolerances,
+        acquire: impl FnOnce(&sys::BpxPhysicsDesc, &mut *mut sys::BpxPhysics) -> sys::BpxStatus,
+    ) -> Result<Arc<Self>, BackendError> {
         let desc = sys::BpxPhysicsDesc {
             length_scale: tolerances.length,
             speed_scale: tolerances.speed,
         };
         let mut raw = ptr::null_mut();
-        // SAFETY: `desc` and `raw` are valid for the duration of the call.
-        BackendError::check(unsafe { sys::bpx_physics_acquire(&desc, &mut raw) })?;
+        BackendError::check(acquire(&desc, &mut raw))?;
         let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
         Ok(Arc::new(Self { raw }))
+    }
+
+    pub(crate) fn omni_pvd_active(&self) -> bool {
+        // SAFETY: This counted reference keeps the shared physics instance alive.
+        unsafe { sys::bpx_physics_omni_pvd_active(self.raw.as_ptr()) }
     }
 
     /// Cooks the convex hull of `points`. Thread-safe; problems are also reported as
@@ -239,7 +301,7 @@ impl Physics {
 
 impl Drop for Physics {
     fn drop(&mut self) {
-        // SAFETY: each `Physics` owns exactly one reference from `bpx_physics_acquire`;
+        // SAFETY: each `Physics` owns exactly one shared instance reference;
         // scenes hold an `Arc<Physics>`, so none can outlive this release.
         unsafe { sys::bpx_physics_release(self.raw.as_ptr()) };
     }

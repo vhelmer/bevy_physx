@@ -112,6 +112,8 @@ that milestone reaches its exit criteria. The target design is in
   The `contact_rules` example compares one-way and solid platforms and pair
   exclusions. Tests cover runtime rule changes, sensors, material overrides and
   swept CCD on CPU and standard CUDA, plus pair exclusions with Direct GPU.
+  The optional `omni-pvd` feature records scenes to an `.ovd` file from startup.
+  The `articulation` example can record a swinging chain for inspection.
 
 ## Later and research
 

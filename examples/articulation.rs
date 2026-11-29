@@ -11,7 +11,10 @@ fn main() {
     App::new()
         .add_plugins((
             DefaultPlugins,
-            PhysicsPlugin::default(),
+            PhysicsPlugin {
+                omni_pvd_capture: std::env::var_os("EXAMPLE_OMNI_PVD").map(Into::into),
+                ..default()
+            },
             ExamplePlugin {
                 description: "A chain of spherical joints swings from a fixed base. R adds a link.",
                 camera: OrbitCamera::looking_at(Vec3::new(-2.5, 5.5, 0.0), 20.0),

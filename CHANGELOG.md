@@ -72,6 +72,8 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
  - `CollisionExclusions` for collider and body pairs, including sensor overlaps
  - `ContactModification` for friction, restitution and one-way contacts, with a
    `contact_rules` example
+ - `omni-pvd` feature and `PhysicsPlugin::omni_pvd_capture` for offline PhysX
+   inspection from a recorded `.ovd` file
 
 ### Changed
 

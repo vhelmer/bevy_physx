@@ -82,11 +82,7 @@ impl Config {
                 ("PX_PROFILE", "1"),
                 ("PX_SUPPORT_PVD", "1"),
             ],
-            Self::Release => &[
-                ("NDEBUG", "1"),
-                ("PX_SUPPORT_PVD", "0"),
-                ("PX_SUPPORT_OMNI_PVD", "0"),
-            ],
+            Self::Release => &[("NDEBUG", "1"), ("PX_SUPPORT_PVD", "0")],
         }
     }
 }
@@ -132,6 +128,8 @@ fn main() {
 
     let config = Config::from_env();
     let gpu_enabled = cfg!(feature = "gpu");
+    // The SDK disables its OmniPVD integration in the native release configuration.
+    let omni_pvd = cfg!(feature = "omni-pvd") && config != Config::Release;
 
     let prebuilt = env::var_os("PHYSX5_PREBUILT_DIR");
     let (include_dir, lib_root) = match &prebuilt {
@@ -142,7 +140,15 @@ fn main() {
         None => {
             let sdk = out_dir.join("physx");
             sync_dir(&vendored, &sdk);
-            let lib_root = build_sdk(&sdk, &bridge, &out_dir, platform, config, gpu_enabled);
+            let lib_root = build_sdk(
+                &sdk,
+                &bridge,
+                &out_dir,
+                platform,
+                config,
+                gpu_enabled,
+                omni_pvd,
+            );
             (sdk.join("include"), lib_root)
         }
     };
@@ -168,8 +174,16 @@ fn main() {
         };
         find_library(&libraries, &lib_root, name)
     });
-    compile_bridge(&bridge, &include_dir, config, &target_os, gpu_module);
-    link_sdk(&libraries, &lib_root, &target_os);
+    let omni_pvd_headers = vendored.join("pvdruntime/include");
+    compile_bridge(
+        &bridge,
+        &include_dir,
+        config,
+        &target_os,
+        gpu_module,
+        omni_pvd.then_some(omni_pvd_headers.as_path()),
+    );
+    link_sdk(&libraries, &lib_root, &target_os, omni_pvd);
 }
 
 /// Configures and builds the SDK. Returns the directory below which the libraries are.
@@ -180,6 +194,7 @@ fn build_sdk(
     platform: &str,
     config: Config,
     gpu_enabled: bool,
+    omni_pvd: bool,
 ) -> PathBuf {
     let build_dir = out_dir.join("physx-build");
     let lib_dir = out_dir.join("physx-lib");
@@ -220,7 +235,11 @@ fn build_sdk(
         })
         .arg("-DPX_GENERATE_GPU_STATIC_LIBRARIES=OFF")
         .arg("-DPX_BUILDSNIPPETS=OFF")
-        .arg("-DPX_BUILDPVDRUNTIME=OFF")
+        .arg(if omni_pvd {
+            "-DPX_BUILDPVDRUNTIME=ON"
+        } else {
+            "-DPX_BUILDPVDRUNTIME=OFF"
+        })
         .arg(format!("-DCMAKE_BUILD_TYPE={}", config.name()));
     if gpu_enabled {
         if let Some(root) = env::var_os("CUDAToolkit_ROOT") {
@@ -280,6 +299,7 @@ fn compile_bridge(
     config: Config,
     target_os: &str,
     gpu_module: Option<&Path>,
+    omni_pvd_headers: Option<&Path>,
 ) {
     let mut build = cc::Build::new();
     build
@@ -300,6 +320,11 @@ fn compile_bridge(
     for (name, value) in config.defines() {
         build.define(name, Some(*value));
     }
+    if let Some(headers) = omni_pvd_headers {
+        build.include(headers).define("PX_SUPPORT_OMNI_PVD", "1");
+    } else {
+        build.define("PX_SUPPORT_OMNI_PVD", "0");
+    }
     if target_os == "windows" {
         build.define("WIN32", None).define("WIN64", None);
     } else {
@@ -311,14 +336,18 @@ fn compile_bridge(
     build.compile("bpx_bridge");
 }
 
-fn link_sdk(libraries: &[PathBuf], lib_root: &Path, target_os: &str) {
+fn link_sdk(libraries: &[PathBuf], lib_root: &Path, target_os: &str, omni_pvd: bool) {
     let (prefix, suffix) = if target_os == "windows" {
         ("", "_static_64.lib")
     } else {
         ("lib", "_static_64.a")
     };
 
-    for lib in PHYSX_LIBS {
+    for lib in PHYSX_LIBS
+        .iter()
+        .copied()
+        .chain(omni_pvd.then_some("PVDRuntime"))
+    {
         let file_name = format!("{prefix}{lib}{suffix}");
         let path = find_library(libraries, lib_root, &file_name);
         println!(
@@ -326,6 +355,9 @@ fn link_sdk(libraries: &[PathBuf], lib_root: &Path, target_os: &str) {
             path.parent().unwrap().display()
         );
         println!("cargo:rustc-link-lib=static={lib}_static_64");
+    }
+    if omni_pvd && target_os == "windows" {
+        println!("cargo:rustc-link-lib=dylib=ws2_32");
     }
 }
 

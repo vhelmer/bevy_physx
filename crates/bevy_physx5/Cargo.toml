@@ -18,6 +18,8 @@ default = []
 debug-render = ["bevy/bevy_gizmos"]
 ## Builds the PhysX GPU module from source using the CUDA Toolkit.
 gpu = ["bevy_physx5_sys/gpu"]
+## Enables OmniPVD file capture in PhysX debug, checked and profile configurations.
+omni-pvd = ["bevy_physx5_sys/omni-pvd"]
 
 [dependencies]
 bevy_physx5_sys.workspace = true

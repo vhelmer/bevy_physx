@@ -11,6 +11,9 @@ pub const BPX_ERR_SIMULATION: u32 = 4;
 pub const BPX_ERR_GPU_UNAVAILABLE: u32 = 5;
 pub const BPX_ERR_GPU_TRANSFER: u32 = 6;
 pub const BPX_ERR_DIRECT_GPU_UNSUPPORTED: u32 = 7;
+pub const BPX_ERR_OMNI_PVD_UNAVAILABLE: u32 = 8;
+pub const BPX_ERR_OMNI_PVD_BUSY: u32 = 9;
+pub const BPX_ERR_OMNI_PVD_IO: u32 = 10;
 pub const BPX_ERROR_DEBUG_INFO: u32 = 1;
 pub const BPX_ERROR_DEBUG_WARNING: u32 = 2;
 pub const BPX_ERROR_INVALID_PARAMETER: u32 = 4;
@@ -188,6 +191,17 @@ unsafe extern "C" {
         desc: *const BpxPhysicsDesc,
         out_physics: *mut *mut BpxPhysics,
     ) -> BpxStatus;
+}
+unsafe extern "C" {
+    pub fn bpx_physics_acquire_with_omni_pvd(
+        desc: *const BpxPhysicsDesc,
+        capture_path: *const ::core::ffi::c_void,
+        out_physics: *mut *mut BpxPhysics,
+        out_capture_status: *mut BpxStatus,
+    ) -> BpxStatus;
+}
+unsafe extern "C" {
+    pub fn bpx_physics_omni_pvd_active(physics: *const BpxPhysics) -> bool;
 }
 unsafe extern "C" {
     pub fn bpx_physics_release(physics: *mut BpxPhysics);

@@ -19,6 +19,10 @@
 #include "PxPhysicsAPI.h"
 #include "vehicle/PxVehicleAPI.h"
 
+#if PX_SUPPORT_OMNI_PVD
+#include "omni_pvd.h"
+#endif
+
 #if PX_SUPPORT_GPU_PHYSX
 #include <filesystem>
 #include <string>
@@ -408,6 +412,36 @@ struct BpxPhysics {
     PxPhysics* physics = nullptr;
     PxTolerancesScale scale;
     uint32_t refcount = 0;
+#if PX_SUPPORT_OMNI_PVD
+    PxOmniPvd* omniPvd = nullptr;
+    bpx::OmniPvdFile capture{errors};
+
+    void releaseOmniPvd() {
+        if (omniPvd) omniPvd->release();
+        capture.closeStream();
+    }
+
+    BpxStatus startCapture(const void* path) {
+        if (!omniPvd) return BPX_ERR_CREATION_FAILED;
+        OmniPvdWriter* writer = omniPvd->getWriter();
+        if (!writer) return BPX_ERR_CREATION_FAILED;
+        if (!capture.create(path)) return BPX_ERR_OMNI_PVD_IO;
+        writer->setWriteStream(capture);
+        if (omniPvd->startSampling() && capture.flush()) return BPX_OK;
+        if (omniPvd->isSampling()) omniPvd->stopSampling();
+        capture.closeStream();
+        return capture.healthy() ? BPX_ERR_CREATION_FAILED : BPX_ERR_OMNI_PVD_IO;
+    }
+#endif
+
+    // The caller has released any needed extensions and no scene remains.
+    ~BpxPhysics() {
+        if (physics) physics->release();
+#if PX_SUPPORT_OMNI_PVD
+        releaseOmniPvd();
+#endif
+        if (foundation) foundation->release();
+    }
 };
 
 struct BpxScene {
@@ -484,7 +518,9 @@ extern "C" uint32_t bpx_physx_version(void) { return PX_PHYSICS_VERSION; }
 // Physics
 // ---------------------------------------------------------------------------
 
-extern "C" BpxStatus bpx_physics_acquire(const BpxPhysicsDesc* desc, BpxPhysics** out_physics) {
+namespace {
+BpxStatus acquirePhysics(const BpxPhysicsDesc* desc, const void* capturePath,
+                         BpxPhysics** out_physics, BpxStatus* captureStatus) {
     if (desc == nullptr || out_physics == nullptr) return BPX_ERR_INVALID_ARGUMENT;
     if (!isPositive(desc->length_scale) || !isPositive(desc->speed_scale)) return BPX_ERR_INVALID_ARGUMENT;
 
@@ -496,6 +532,7 @@ extern "C" BpxStatus bpx_physics_acquire(const BpxPhysicsDesc* desc, BpxPhysics*
         }
         ++gPhysics->refcount;
         *out_physics = gPhysics;
+        if (captureStatus) *captureStatus = BPX_ERR_OMNI_PVD_BUSY;
         return BPX_OK;
     }
 
@@ -511,31 +548,60 @@ extern "C" BpxStatus bpx_physics_acquire(const BpxPhysicsDesc* desc, BpxPhysics*
         return BPX_ERR_CREATION_FAILED;
     }
 
+#if PX_SUPPORT_OMNI_PVD
+    if (capturePath) state->omniPvd = PxCreateOmniPvd(*state->foundation);
+    state->physics = PxCreatePhysics(PX_PHYSICS_VERSION, *state->foundation, state->scale,
+                                     false, nullptr, state->omniPvd);
+#else
+    (void)capturePath;
     state->physics = PxCreatePhysics(PX_PHYSICS_VERSION, *state->foundation, state->scale);
+#endif
     if (state->physics == nullptr) {
-        state->foundation->release();
         delete state;
         return BPX_ERR_CREATION_FAILED;
     }
 
     if (!PxInitExtensions(*state->physics, nullptr)) {
-        state->physics->release();
-        state->foundation->release();
         delete state;
         return BPX_ERR_CREATION_FAILED;
     }
     if (!PxInitVehicleExtension(*state->foundation)) {
         PxCloseExtensions();
-        state->physics->release();
-        state->foundation->release();
         delete state;
         return BPX_ERR_CREATION_FAILED;
     }
 
+    if (captureStatus) {
+#if PX_SUPPORT_OMNI_PVD
+        *captureStatus = state->startCapture(capturePath);
+#else
+        *captureStatus = BPX_ERR_OMNI_PVD_UNAVAILABLE;
+#endif
+    }
     state->refcount = 1;
     gPhysics = state;
     *out_physics = state;
     return BPX_OK;
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_physics_acquire(const BpxPhysicsDesc* desc, BpxPhysics** out_physics) {
+    return acquirePhysics(desc, nullptr, out_physics, nullptr);
+}
+
+extern "C" BpxStatus bpx_physics_acquire_with_omni_pvd(const BpxPhysicsDesc* desc, const void* capture_path,
+                                                      BpxPhysics** out_physics, BpxStatus* out_capture_status) {
+    if (!capture_path || !out_capture_status) return BPX_ERR_INVALID_ARGUMENT;
+    return acquirePhysics(desc, capture_path, out_physics, out_capture_status);
+}
+
+extern "C" bool bpx_physics_omni_pvd_active(const BpxPhysics* physics) {
+#if PX_SUPPORT_OMNI_PVD
+    return physics && physics->omniPvd && physics->capture.healthy() && physics->omniPvd->isSampling();
+#else
+    (void)physics;
+    return false;
+#endif
 }
 
 extern "C" void bpx_physics_release(BpxPhysics* physics) {
@@ -548,8 +614,6 @@ extern "C" void bpx_physics_release(BpxPhysics* physics) {
 
     PxCloseVehicleExtension();
     PxCloseExtensions();
-    physics->physics->release();
-    physics->foundation->release();
     gPhysics = nullptr;
     delete physics;
 }
@@ -810,6 +874,12 @@ extern "C" BpxStatus bpx_scene_step(BpxScene* scene, float dt) {
     // Build the query structures now, so that queries until the next step only read
     // and may run concurrently.
     scene->scene->flushQueryUpdates();
+#if PX_SUPPORT_OMNI_PVD
+    if (bpx_physics_omni_pvd_active(scene->owner)) {
+        PxOmniPvd::ScopedExclusiveWriter lock(scene->owner->omniPvd);
+        scene->owner->capture.flush();
+    }
+#endif
     if (!fetched || errorState != 0) return BPX_ERR_SIMULATION;
 #if PX_SUPPORT_GPU_PHYSX
     if (scene->directGpu != nullptr) scene->directGpu->finishStep();

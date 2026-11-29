@@ -5,7 +5,7 @@
 #   e.g. scripts/vendor-physx.sh ovphysx-0.8.0
 #
 # Only the parts needed to build the SDK are copied: public headers, sources
-# (CPU and GPU), the OmniPVD runtime headers, the CMake entry point and header
+# (CPU and GPU), the OmniPVD runtime, the CMake entry point and header
 # templates, and the license and notice files.
 # Snippets, documentation, packman bootstrap and tooling are left out.
 # The exact upstream tag and commit are recorded in VENDORED.toml.

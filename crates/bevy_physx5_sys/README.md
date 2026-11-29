@@ -32,6 +32,11 @@ matching module as well as the static CPU libraries. The host executable loads t
 module when it requests a GPU scene. See the deployment details in
 [ADR 0009](../../docs/adr/0009-loadable-physx-gpu.md).
 
+The `omni-pvd` feature statically links `PVDRuntime` in native `debug`,
+`checked` and `profile` configurations. A prebuilt SDK must match this
+configuration and include its `PVDRuntime` archive. Native `release` builds
+report capture as unavailable.
+
 ## License
 
 The bridge and the Rust code are licensed under `MIT OR Apache-2.0`. The vendored PhysX

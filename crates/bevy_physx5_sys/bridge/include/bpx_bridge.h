@@ -69,6 +69,12 @@ typedef uint32_t BpxStatus;
 #define BPX_ERR_GPU_TRANSFER 6u
 /* The operation is unavailable in a Direct GPU API scene. */
 #define BPX_ERR_DIRECT_GPU_UNSUPPORTED 7u
+/* The linked SDK was built without OmniPVD. */
+#define BPX_ERR_OMNI_PVD_UNAVAILABLE 8u
+/* Capture was requested after the shared SDK was initialized. */
+#define BPX_ERR_OMNI_PVD_BUSY 9u
+/* The capture file could not be created or written. */
+#define BPX_ERR_OMNI_PVD_IO 10u
 
 /* ------------------------------------------------------------------------- */
 /* Versions                                                                  */
@@ -103,6 +109,18 @@ typedef struct BpxPhysicsDesc {
  * BPX_ERR_INCOMPATIBLE if it already exists with different tolerances.
  */
 BpxStatus bpx_physics_acquire(const BpxPhysicsDesc* desc, BpxPhysics** out_physics);
+
+/*
+ * Requests a process-wide .ovd capture on the first acquire. capture_path is a
+ * NUL-terminated native path (bytes on Linux, UTF-16 on Windows). The file must
+ * be new. On BPX_OK, out_capture_status reports whether recording started;
+ * a capture failure does not prevent ordinary physics initialization.
+ */
+BpxStatus bpx_physics_acquire_with_omni_pvd(const BpxPhysicsDesc* desc, const void* capture_path,
+                                          BpxPhysics** out_physics, BpxStatus* out_capture_status);
+
+/* Reports whether this process-wide instance is currently recording. */
+bool bpx_physics_omni_pvd_active(const BpxPhysics* physics);
 
 /* Drops one reference. The last release destroys PhysX; all scenes, actors,
  * shapes and materials must have been released before that. */

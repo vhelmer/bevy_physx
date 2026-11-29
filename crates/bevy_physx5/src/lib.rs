@@ -28,6 +28,7 @@
 #![deny(unsafe_code)]
 
 use std::num::NonZero;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -178,6 +179,14 @@ pub struct PhysicsPlugin {
     pub enhanced_determinism: bool,
     /// Simulation scratch memory, in 16 KiB blocks. Avoids allocations during steps.
     pub scratch_blocks: u32,
+    /// Record this process's PhysX scenes to a new OmniPVD `.ovd` file.
+    ///
+    /// Set on the first physics plugin initialized in the process. The recording
+    /// ends when that shared PhysX instance is released. Existing files
+    /// are preserved. Capture requires the `omni-pvd` Cargo feature and a native
+    /// `debug`, `checked` or `profile` build. If capture cannot start, the plugin
+    /// logs a warning and simulation continues.
+    pub omni_pvd_capture: Option<PathBuf>,
 }
 
 impl Default for PhysicsPlugin {
@@ -195,6 +204,7 @@ impl Default for PhysicsPlugin {
             gpu_readback: GpuReadback::Standard,
             enhanced_determinism: false,
             scratch_blocks: 16,
+            omni_pvd_capture: None,
         }
     }
 }
@@ -209,10 +219,23 @@ impl PhysicsPlugin {
 
 impl Plugin for PhysicsPlugin {
     fn build(&self, app: &mut App) {
-        let physics = backend::Physics::acquire(backend::Tolerances {
+        let tolerances = backend::Tolerances {
             length: self.length_scale,
             speed: self.speed_scale,
-        })
+        };
+        let physics = if let Some(path) = &self.omni_pvd_capture {
+            backend::Physics::acquire_with_omni_pvd(tolerances, path).map(|(physics, capture)| {
+                if let Err(error) = capture {
+                    warn!(
+                        "bevy_physx5: cannot record OmniPVD to {}: {error}",
+                        path.display()
+                    );
+                }
+                physics
+            })
+        } else {
+            backend::Physics::acquire(tolerances)
+        }
         .unwrap_or_else(|e| panic!("bevy_physx5: cannot initialize PhysX: {e}"));
 
         let gravity = app
@@ -337,6 +360,7 @@ impl Plugin for PhysicsPlugin {
             let mut stats = app.world_mut().resource_mut::<PhysicsStats>();
             stats.gpu_active = gpu_active;
             stats.direct_gpu_active = direct_gpu_active;
+            stats.omni_pvd_active = physics.omni_pvd_active();
         }
 
         schedule::configure(app, self.schedule);
@@ -423,6 +447,8 @@ pub struct PhysicsStats {
     pub gpu_active: bool,
     /// PhysX selected the Direct GPU API for this scene.
     pub direct_gpu_active: bool,
+    /// The process-wide PhysX instance is recording an OmniPVD file.
+    pub omni_pvd_active: bool,
     /// Completed simulation steps.
     pub steps: u64,
     /// Total simulated time in seconds.
@@ -471,6 +497,9 @@ fn step_simulation(
     let start = bevy::platform::time::Instant::now();
     let result = backend.scene.step(dt);
     stats.step_time = start.elapsed();
+    if stats.omni_pvd_active {
+        stats.omni_pvd_active = backend.scene.physics().omni_pvd_active();
+    }
     match result {
         Ok(()) => {
             stats.steps += 1;

@@ -26,3 +26,12 @@ cargo run --release --example cube_stacks
 
 Controls in every example: drag with the left or right mouse button to orbit, scroll to
 zoom, `Space` to pause, `F1` to toggle the PhysX debug render, `Esc` to quit.
+
+Record the articulation scene to a new OmniPVD file:
+
+```sh
+EXAMPLE_OMNI_PVD=target/articulation.ovd cargo run --example articulation --features bevy_physx5/omni-pvd
+```
+
+Close the example to finalize the file, then import it with a compatible
+[NVIDIA OmniPVD viewer](https://nvidia-omniverse.github.io/PhysX/ovphysx/0.8.0/tutorials/omnipvd_recording.html#capture-format-and-compatibility).
