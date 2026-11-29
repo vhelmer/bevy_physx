@@ -59,3 +59,11 @@ path = "raycast.rs"
 [[example]]
 name = "mesh_colliders"
 path = "mesh_colliders.rs"
+
+[[example]]
+name = "articulation"
+path = "articulation.rs"
+
+[[example]]
+name = "test_articulation_drives"
+path = "test_articulation_drives.rs"

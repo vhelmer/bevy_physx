@@ -47,6 +47,10 @@ fn apps_release_their_physx_objects() {
         let mut app = mesh_app();
         mesh_churn(&mut app, physics, &baseline);
     }
+    {
+        let mut app = weightless_app();
+        articulation_churn(&mut app, physics, &baseline);
+    }
 
     let after = object_counts(physics);
     assert_eq!(after.scenes, baseline.scenes);
@@ -56,9 +60,55 @@ fn apps_release_their_physx_objects() {
     assert_eq!(after.triangle_meshes, baseline.triangle_meshes);
     assert_eq!(after.height_fields, baseline.height_fields);
     assert_eq!(after.constraints, baseline.constraints);
+    assert_eq!(after.articulations, baseline.articulations);
 
     // SAFETY: releases the reference acquired above, exactly once.
     unsafe { sys::bpx_physics_release(physics) };
+}
+
+fn articulation_churn(
+    app: &mut App,
+    physics: *mut sys::BpxPhysics,
+    baseline: &sys::BpxObjectCounts,
+) {
+    let counts = |app: &mut App| {
+        step(app, 1);
+        let counts = object_counts(physics);
+        (
+            counts.articulations - baseline.articulations,
+            counts.shapes - baseline.shapes,
+        )
+    };
+    let root = app
+        .world_mut()
+        .spawn(Articulation {
+            fixed_base: true,
+            self_collision: false,
+        })
+        .id();
+    assert_eq!(counts(app), (1, 0));
+    for _ in 0..12 {
+        let link = app
+            .world_mut()
+            .spawn((ArticulationLink(root), Collider::sphere(0.25)))
+            .id();
+        let leaf = app
+            .world_mut()
+            .spawn((ArticulationLink(link), Collider::sphere(0.25)))
+            .id();
+        assert_eq!(counts(app), (1, 2));
+        app.world_mut().despawn(link);
+        assert!(app.world().get_entity(leaf).is_err());
+        assert_eq!(counts(app), (1, 0));
+    }
+
+    app.world_mut().despawn(root);
+    assert_eq!(counts(app), (0, 0));
+    let root = app.world_mut().spawn(Articulation::default()).id();
+    app.world_mut()
+        .spawn((ArticulationLink(root), Collider::sphere(0.25)));
+    assert_eq!(counts(app), (1, 1));
+    assert_eq!(stats(app).physx_reports, 0);
 }
 
 fn joint_churn(app: &mut App, physics: *mut sys::BpxPhysics, baseline: &sys::BpxObjectCounts) {

@@ -19,6 +19,8 @@ mod convert;
 mod joint;
 mod scene;
 
+pub(crate) use scene::{ArticulationNode, DesiredArticulation};
+
 #[cfg(feature = "debug-render")]
 pub use scene::DebugLine;
 pub use scene::{

@@ -385,6 +385,7 @@ extern "C" void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCo
     out_counts->triangle_meshes = p.getNbTriangleMeshes();
     out_counts->height_fields = p.getNbHeightFields();
     out_counts->constraints = p.getNbConstraints();
+    out_counts->articulations = p.getNbArticulations();
 }
 
 extern "C" bool bpx_physics_pop_error(BpxPhysics* physics, BpxErrorReport* out_report) {
@@ -753,6 +754,13 @@ bool hasVolume(PxGeometryType::Enum type) {
 
 extern "C" BpxStatus bpx_actor_set_global_pose(BpxActor* actor, BpxTransform pose, bool wake) {
     if (actor == nullptr || !isValid(pose)) return BPX_ERR_INVALID_ARGUMENT;
+    if (auto* link = px(actor)->is<PxArticulationLink>()) {
+        if (link->getInboundJoint() != nullptr || link->getScene() == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+        PxArticulationReducedCoordinate& articulation = link->getArticulation();
+        articulation.setRootGlobalPose(toPx(pose), wake);
+        articulation.updateKinematic(PxArticulationKinematicFlag::ePOSITION);
+        return BPX_OK;
+    }
     const PxRigidBody* body = asBody(actor);
     if (body != nullptr && isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
     px(actor)->setGlobalPose(toPx(pose), wake);
@@ -913,14 +921,15 @@ extern "C" BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass) 
 }
 
 extern "C" BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProperties* properties) {
-    PxRigidDynamic* body = asDynamic(actor);
+    PxRigidBody* body = asBody(actor);
     if (body == nullptr || properties == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    auto* rigid = body->is<PxRigidDynamic>();
     const BpxBodyProperties& p = *properties;
     const auto nonNegative = [](float v) { return isFinite(v) && v >= 0.0f; };
     const auto velocityLimit = [&](float v) { return nonNegative(v) && v <= 1e16f; };
     if (!nonNegative(p.linear_damping) || !nonNegative(p.angular_damping) ||
         !velocityLimit(p.max_linear_velocity) || !velocityLimit(p.max_angular_velocity) ||
-        !nonNegative(p.sleep_threshold) || (p.lock_flags & ~0x3Fu) != 0) {
+        (rigid != nullptr && (!nonNegative(p.sleep_threshold) || (p.lock_flags & ~0x3Fu) != 0))) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
 
@@ -928,17 +937,23 @@ extern "C" BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProp
     body->setAngularDamping(p.angular_damping);
     body->setMaxLinearVelocity(p.max_linear_velocity);
     body->setMaxAngularVelocity(p.max_angular_velocity);
-    body->setSleepThreshold(p.sleep_threshold);
-    body->setRigidDynamicLockFlags(PxRigidDynamicLockFlags(static_cast<PxU8>(p.lock_flags)));
-    body->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, (p.flags & BPX_BODY_FLAG_DISABLE_GRAVITY) != 0);
-    body->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, (p.flags & BPX_BODY_FLAG_CCD) != 0 && !isKinematic(*body));
-    body->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, (p.flags & BPX_BODY_FLAG_SPECULATIVE_CCD) != 0);
+    if (rigid != nullptr) {
+        rigid->setSleepThreshold(p.sleep_threshold);
+        rigid->setRigidDynamicLockFlags(PxRigidDynamicLockFlags(static_cast<PxU8>(p.lock_flags)));
+        rigid->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, (p.flags & BPX_BODY_FLAG_DISABLE_GRAVITY) != 0);
+        rigid->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, (p.flags & BPX_BODY_FLAG_CCD) != 0 && !isKinematic(*rigid));
+        rigid->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, (p.flags & BPX_BODY_FLAG_SPECULATIVE_CCD) != 0);
+    }
     return BPX_OK;
 }
 
 extern "C" BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3 torque, uint32_t mode, bool wake) {
-    PxRigidDynamic* body = asDynamic(actor);
+    PxRigidBody* body = asBody(actor);
     if (body == nullptr || isKinematic(*body) || !isFinite(force) || !isFinite(torque)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (body->is<PxArticulationLink>() &&
+        (body->getScene() == nullptr || (mode != BPX_FORCE_MODE_FORCE && mode != BPX_FORCE_MODE_ACCELERATION))) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
     PxForceMode::Enum pxMode;
@@ -955,6 +970,13 @@ extern "C" BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3
 }
 
 extern "C" BpxStatus bpx_actor_wake_up(BpxActor* actor) {
+    if (actor != nullptr) {
+        if (auto* link = px(actor)->is<PxArticulationLink>()) {
+            if (link->getScene() == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+            link->getArticulation().wakeUp();
+            return BPX_OK;
+        }
+    }
     PxRigidDynamic* body = asDynamic(actor);
     if (body == nullptr || isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
     body->wakeUp();
@@ -962,6 +984,13 @@ extern "C" BpxStatus bpx_actor_wake_up(BpxActor* actor) {
 }
 
 extern "C" BpxStatus bpx_actor_put_to_sleep(BpxActor* actor) {
+    if (actor != nullptr) {
+        if (auto* link = px(actor)->is<PxArticulationLink>()) {
+            if (link->getScene() == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+            link->getArticulation().putToSleep();
+            return BPX_OK;
+        }
+    }
     PxRigidDynamic* body = asDynamic(actor);
     if (body == nullptr || isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
     body->putToSleep();
@@ -1202,6 +1231,214 @@ extern "C" void bpx_joint_release(BpxJoint* raw) {
     joint->release();
     wakeJointActor(a);
     wakeJointActor(b);
+}
+
+// ---------------------------------------------------------------------------
+// Reduced-coordinate articulations
+// ---------------------------------------------------------------------------
+
+namespace {
+PxArticulationReducedCoordinate* px(BpxArticulation* articulation) {
+    return reinterpret_cast<PxArticulationReducedCoordinate*>(articulation);
+}
+
+constexpr PxArticulationAxis::Enum kArticulationAxes[] = {
+    PxArticulationAxis::eX, PxArticulationAxis::eY, PxArticulationAxis::eZ,
+    PxArticulationAxis::eTWIST, PxArticulationAxis::eSWING1, PxArticulationAxis::eSWING2,
+};
+constexpr PxArticulationJointType::Enum kArticulationJointTypes[] = {
+    PxArticulationJointType::eFIX, PxArticulationJointType::eREVOLUTE,
+    PxArticulationJointType::ePRISMATIC, PxArticulationJointType::eSPHERICAL,
+};
+constexpr PxArticulationMotion::Enum kArticulationMotions[] = {
+    PxArticulationMotion::eLOCKED, PxArticulationMotion::eLIMITED, PxArticulationMotion::eFREE,
+};
+
+bool validArticulationJoint(const BpxArticulationJointDesc& desc) {
+    if (desc.kind > BPX_ARTICULATION_SPHERICAL ||
+        !isValid(desc.parent_frame) || !isValid(desc.child_frame)) {
+        return false;
+    }
+    size_t linear = 0, angular = 0;
+    for (size_t i = 0; i < BPX_D6_AXIS_COUNT; ++i) {
+        const BpxD6AxisMotion& motion = desc.motion[i];
+        if (motion.mode > BPX_D6_FREE) return false;
+        if (motion.mode == BPX_D6_LOCKED) continue;
+        if (i < kD6Twist) ++linear;
+        else ++angular;
+        if (motion.mode == BPX_D6_LIMITED) {
+            if (!validBounds(motion.min, motion.max) || motion.min == motion.max) return false;
+            const float bound = desc.kind == BPX_ARTICULATION_SPHERICAL ? PxPi : PxTwoPi;
+            if (i >= kD6Twist && (motion.min < -bound || motion.max > bound)) return false;
+        }
+    }
+    switch (desc.kind) {
+        case BPX_ARTICULATION_FIXED: return linear == 0 && angular == 0;
+        case BPX_ARTICULATION_REVOLUTE: return linear == 0 && angular == 1;
+        case BPX_ARTICULATION_PRISMATIC: return linear == 1 && angular == 0;
+        case BPX_ARTICULATION_SPHERICAL: return linear == 0 && angular > 0;
+        default: return false;
+    }
+}
+
+void configureArticulationJoint(PxArticulationJointReducedCoordinate& joint,
+                                const BpxArticulationJointDesc& desc) {
+    joint.setParentPose(toPx(desc.parent_frame));
+    joint.setChildPose(toPx(desc.child_frame));
+    joint.setJointType(kArticulationJointTypes[desc.kind]);
+    for (size_t i = 0; i < BPX_D6_AXIS_COUNT; ++i) {
+        const BpxD6AxisMotion& motion = desc.motion[i];
+        if (motion.mode == BPX_D6_LOCKED) continue;
+        const auto axis = kArticulationAxes[i];
+        joint.setMotion(axis, kArticulationMotions[motion.mode]);
+        if (motion.mode == BPX_D6_LIMITED) {
+            joint.setLimitParams(axis, PxArticulationLimit(motion.min, motion.max));
+        }
+    }
+}
+
+void recordArticulationShapes(PxArticulationReducedCoordinate& articulation) {
+    PxArticulationLink* links[16];
+    const PxU32 total = articulation.getNbLinks();
+    for (PxU32 start = 0; start < total; start += 16) {
+        const PxU32 n = articulation.getLinks(links, 16, start);
+        for (PxU32 i = 0; i < n; ++i) recordRemovedShapes(*links[i]);
+    }
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_articulation_create(BpxScene* scene, bool fixed_base, bool self_collision,
+                                              BpxArticulation** out) {
+    if (scene == nullptr || out == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    PxArticulationReducedCoordinate* articulation = scene->owner->physics->createArticulationReducedCoordinate();
+    if (articulation == nullptr) return BPX_ERR_CREATION_FAILED;
+    articulation->setArticulationFlag(PxArticulationFlag::eFIX_BASE, fixed_base);
+    articulation->setArticulationFlag(PxArticulationFlag::eDISABLE_SELF_COLLISION, !self_collision);
+    *out = reinterpret_cast<BpxArticulation*>(articulation);
+    return BPX_OK;
+}
+
+extern "C" void bpx_articulation_release(BpxArticulation* raw) {
+    if (raw == nullptr) return;
+    auto& articulation = *px(raw);
+    // Remove the articulation while the shape and joint pointers are all live.
+    if (PxScene* scene = articulation.getScene()) {
+        recordArticulationShapes(articulation);
+        scene->removeArticulation(articulation);
+    }
+    articulation.release();
+}
+
+extern "C" BpxStatus bpx_articulation_set_active(BpxScene* scene, BpxArticulation* raw, bool active) {
+    if (scene == nullptr || raw == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    auto& articulation = *px(raw);
+    PxScene* owner = articulation.getScene();
+    if (owner != nullptr && owner != scene->scene) return BPX_ERR_INVALID_ARGUMENT;
+    if (active && owner == nullptr) {
+        if (articulation.getNbLinks() == 0) return BPX_ERR_INVALID_ARGUMENT;
+        if (!scene->scene->addArticulation(articulation)) return BPX_ERR_CREATION_FAILED;
+    } else if (!active && owner != nullptr) {
+        recordArticulationShapes(articulation);
+        owner->removeArticulation(articulation);
+    }
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_articulation_link_create(BpxArticulation* raw, BpxActor* parent,
+                                                   BpxTransform pose, uint64_t user_data,
+                                                   const BpxArticulationJointDesc* desc, BpxActor** out) {
+    if (raw == nullptr || out == nullptr || !isValid(pose)) return BPX_ERR_INVALID_ARGUMENT;
+    auto& articulation = *px(raw);
+    if (articulation.getScene() != nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    PxArticulationLink* parent_link = parent == nullptr ? nullptr : px(parent)->is<PxArticulationLink>();
+    if (parent == nullptr) {
+        if (desc != nullptr || articulation.getNbLinks() != 0) return BPX_ERR_INVALID_ARGUMENT;
+    } else if (parent_link == nullptr || &parent_link->getArticulation() != &articulation ||
+               desc == nullptr || !validArticulationJoint(*desc)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    auto* link = articulation.createLink(parent_link, toPx(pose));
+    if (link == nullptr) return BPX_ERR_CREATION_FAILED;
+    link->userData = reinterpret_cast<void*>(static_cast<uintptr_t>(user_data));
+    link->setAngularDamping(0.0f);
+    link->setActorFlag(PxActorFlag::eSEND_SLEEP_NOTIFIES, true);
+    if (desc != nullptr) configureArticulationJoint(*link->getInboundJoint(), *desc);
+    *out = reinterpret_cast<BpxActor*>(static_cast<PxRigidActor*>(link));
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_articulation_link_release(BpxActor* actor) {
+    auto* link = actor == nullptr ? nullptr : px(actor)->is<PxArticulationLink>();
+    if (link == nullptr || link->getScene() != nullptr || link->getNbChildren() != 0) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    link->release();
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_articulation_set_drives(BpxActor* actor, const BpxArticulationDrive* drives) {
+    auto* link = actor == nullptr ? nullptr : px(actor)->is<PxArticulationLink>();
+    if (link == nullptr || drives == nullptr || link->getInboundJoint() == nullptr) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    auto& joint = *link->getInboundJoint();
+    float position_bound = PX_MAX_F32;
+    if (joint.getJointType() == PxArticulationJointType::eSPHERICAL) position_bound = PxPi;
+    if (joint.getJointType() == PxArticulationJointType::eREVOLUTE) position_bound = PxTwoPi;
+    for (size_t i = 0; i < BPX_D6_AXIS_COUNT; ++i) {
+        const BpxArticulationDrive& d = drives[i];
+        if (d.drive.enabled && (!validD6Drive(d.drive) || !isFinite(d.position) ||
+            PxAbs(d.position) > position_bound || !isFinite(d.velocity) ||
+            joint.getMotion(kArticulationAxes[i]) == PxArticulationMotion::eLOCKED)) {
+            return BPX_ERR_INVALID_ARGUMENT;
+        }
+    }
+    for (size_t i = 0; i < BPX_D6_AXIS_COUNT; ++i) {
+        const auto axis = kArticulationAxes[i];
+        if (joint.getMotion(axis) == PxArticulationMotion::eLOCKED) continue;
+        const BpxArticulationDrive& d = drives[i];
+        if (d.drive.enabled) {
+            const auto mode = d.drive.acceleration ? PxArticulationDriveType::eACCELERATION
+                                                   : PxArticulationDriveType::eFORCE;
+            joint.setDriveParams(axis, PxArticulationDrive(d.drive.stiffness, d.drive.damping,
+                                                           PxPerformanceEnvelope(d.drive.force_limit), mode));
+            joint.setDriveTarget(axis, d.position, false);
+            joint.setDriveVelocity(axis, d.velocity, false);
+        } else {
+            joint.setDriveParams(axis, PxArticulationDrive(0.0f, 0.0f, PxPerformanceEnvelope(),
+                                                           PxArticulationDriveType::eNONE));
+        }
+    }
+    if (link->getScene() != nullptr) link->getArticulation().wakeUp();
+    return BPX_OK;
+}
+
+extern "C" uint32_t bpx_articulation_joint_states(const BpxArticulation* raw,
+                                                  BpxArticulationJointState* out, uint32_t capacity) {
+    if (raw == nullptr) return 0;
+    const auto& articulation = *reinterpret_cast<const PxArticulationReducedCoordinate*>(raw);
+    const PxU32 total = articulation.getNbLinks();
+    if (total == 0 || articulation.getScene() == nullptr) return 0;
+    // The root is the first link created and has no inbound joint.
+    if (out == nullptr) return total - 1;
+    PxArticulationLink* links[16];
+    const PxU32 end = PxMin(total - 1, capacity);
+    for (PxU32 start = 0; start < end; start += 16) {
+        const PxU32 n = articulation.getLinks(links, PxMin(16u, end - start), start + 1);
+        for (PxU32 i = 0; i < n; ++i) {
+            auto& state = out[start + i];
+            state = {};
+            state.link = userData(links[i]->userData);
+            const auto& joint = *links[i]->getInboundJoint();
+            for (size_t j = 0; j < BPX_D6_AXIS_COUNT; ++j) {
+                const auto axis = kArticulationAxes[j];
+                if (joint.getMotion(axis) == PxArticulationMotion::eLOCKED) continue;
+                state.position[j] = joint.getJointPosition(axis);
+                state.velocity[j] = joint.getJointVelocity(axis);
+            }
+        }
+    }
+    return total - 1;
 }
 
 namespace {

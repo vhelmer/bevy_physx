@@ -314,7 +314,7 @@ pub(crate) struct JointDescription<'a> {
     pub kind: JointKind<'a>,
 }
 
-fn valid_frame(frame: Isometry3d) -> bool {
+pub(crate) fn valid_frame(frame: Isometry3d) -> bool {
     let norm_squared = frame.rotation.length_squared();
     frame.translation.is_finite() && norm_squared.is_finite() && norm_squared > 0.0
 }

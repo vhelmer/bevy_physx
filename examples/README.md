@@ -18,6 +18,8 @@ cargo run --release --example cube_stacks
 | `detect_contacts` | Collision events, a sensor and `CollidingEntities` |
 | `raycast` | `SpatialQuery`: picking under the cursor and a batch of rays |
 | `mesh_colliders` | Convex hulls, a triangle mesh and a height field |
+| `articulation` | A swinging fixed-base chain. Press `R` to extend it. |
+| `test_articulation_drives` | Position and velocity drives on articulated arms |
 
 Controls in every example: drag with the left or right mouse button to orbit, scroll to
 zoom, `Space` to pause, `F1` to toggle the PhysX debug render, `Esc` to quit.

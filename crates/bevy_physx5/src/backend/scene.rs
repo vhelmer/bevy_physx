@@ -11,9 +11,14 @@ use bevy::math::{Isometry3d, Vec3};
 use super::convert;
 use super::{BackendError, BroadPhase, Physics, Solver};
 use crate::joint::JointDescription;
-use crate::{ColliderMesh, CombineMode, JointBroken, PhysicsMaterial, RigidBody};
+use crate::{
+    ArticulationJointState, ColliderMesh, CombineMode, JointBroken, PhysicsMaterial, RigidBody,
+};
 use bevy::asset::AssetId;
 use bevy_physx5_sys as sys;
+
+mod articulation;
+pub(crate) use articulation::{ArticulationNode, DesiredArticulation};
 
 /// Parameters for [`Scene::new`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -342,6 +347,8 @@ struct Body {
     /// Created for a collider without a rigid body; owned by that collider entity.
     implicit: bool,
     colliders: Vec<Entity>,
+    /// The articulation owns this actor when set.
+    articulation: Option<Entity>,
 }
 
 #[derive(Debug)]
@@ -415,6 +422,9 @@ impl Joint {
 pub struct Scene {
     raw: NonNull<sys::BpxScene>,
     bodies: EntityHashMap<Body>,
+    articulations: EntityHashMap<articulation::NativeArticulation>,
+    articulation_states_raw: Vec<sys::BpxArticulationJointState>,
+    articulation_states: Vec<(Entity, ArticulationJointState)>,
     joints: EntityHashMap<Joint>,
     /// Includes joints still waiting for an actor to be created.
     joints_by_body: EntityHashMap<EntityHashSet>,
@@ -480,6 +490,9 @@ impl Scene {
         Ok(Self {
             raw,
             bodies: EntityHashMap::default(),
+            articulations: EntityHashMap::default(),
+            articulation_states_raw: Vec::new(),
+            articulation_states: Vec::new(),
             joints: EntityHashMap::default(),
             joints_by_body: EntityHashMap::default(),
             dirty_joints: EntityHashSet::default(),
@@ -617,7 +630,7 @@ impl Scene {
         let (Some(a), Some(b)) = (a, b) else {
             return Ok(());
         };
-        if a.implicit || b.implicit {
+        if a.implicit || b.implicit || a.articulation.is_some() || b.articulation.is_some() {
             return Ok(());
         }
         let desc = super::joint::descriptor(entity, desc);
@@ -702,6 +715,7 @@ impl Scene {
                 kind,
                 implicit,
                 colliders: Vec::new(),
+                articulation: None,
             },
         );
         if kind == RigidBody::Kinematic {
@@ -721,6 +735,9 @@ impl Scene {
     /// Releases the body of `entity`, its joints and its shapes. Returns the
     /// colliders that were attached to it, so the caller can attach them elsewhere.
     pub fn release_body(&mut self, entity: Entity) -> Vec<Entity> {
+        if self.articulation_owner(entity).is_some() {
+            return Vec::new();
+        }
         let Some(body) = self.bodies.remove(&entity) else {
             return Vec::new();
         };
@@ -754,6 +771,9 @@ impl Scene {
         entity: Entity,
         kind: RigidBody,
     ) -> Result<Vec<Entity>, BackendError> {
+        if self.articulation_owner(entity).is_some() {
+            return Err(BackendError::InvalidArgument);
+        }
         let body = self
             .bodies
             .get_mut(&entity)
@@ -918,7 +938,8 @@ impl Scene {
             lock_flags: u32::from(p.locked_axes),
             flags,
         };
-        // SAFETY: `raw` is a live dynamic actor of this exclusively borrowed scene.
+        // SAFETY: `raw` is a live non-static actor of this exclusively borrowed scene.
+        // The bridge applies the properties supported by that actor type.
         BackendError::check(unsafe { sys::bpx_actor_set_properties(raw.as_ptr(), &raw_properties) })
     }
 
@@ -1467,12 +1488,13 @@ fn drain<T: Default + Clone>(buffer: &mut Vec<T>, mut copy: impl FnMut(*mut T, u
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        // Release joints before actors (with their shapes), then release the
+        // Release joints, articulations and actors (with their shapes), then the
         // remaining materials and meshes, the scene, and finally physics.
         for (_, mut joint) in self.joints.drain() {
             joint.release();
         }
         self.joints_by_body.clear();
+        self.release_all_articulations();
         let bodies: Vec<Entity> = self.bodies.keys().copied().collect();
         for entity in bodies {
             self.release_body(entity);

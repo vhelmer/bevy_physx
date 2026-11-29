@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 8u
+#define BPX_BRIDGE_ABI_VERSION 9u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -111,6 +111,7 @@ typedef struct BpxObjectCounts {
     uint32_t triangle_meshes;
     uint32_t height_fields;
     uint32_t constraints;
+    uint32_t articulations;
 } BpxObjectCounts;
 
 void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCounts* out_counts);
@@ -419,7 +420,9 @@ typedef struct BpxBodyProperties {
     uint32_t flags;      /* BPX_BODY_FLAG_* */
 } BpxBodyProperties;
 
-/* Dynamic and kinematic bodies only. All values are validated before any is applied. */
+/* Applies damping and speed limits to dynamic and kinematic bodies and articulation
+ * links. Sleep threshold, lock flags and actor flags apply only to standalone
+ * bodies. The applicable values are validated before any are applied. */
 BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProperties* properties);
 
 #define BPX_FORCE_MODE_FORCE 0u
@@ -543,6 +546,54 @@ BpxStatus bpx_joint_create(BpxScene* scene, BpxActor* actor0, BpxActor* actor1,
 
 /* Release the joint before releasing either of its actors or the scene. */
 void bpx_joint_release(BpxJoint* joint);
+
+/* Reduced-coordinate articulations own their links and inbound joints. */
+typedef struct BpxArticulation BpxArticulation;
+
+#define BPX_ARTICULATION_FIXED 0u
+#define BPX_ARTICULATION_REVOLUTE 1u
+#define BPX_ARTICULATION_PRISMATIC 2u
+#define BPX_ARTICULATION_SPHERICAL 3u
+
+typedef struct BpxArticulationJointDesc {
+    uint32_t kind; /* BPX_ARTICULATION_* */
+    BpxTransform parent_frame;
+    BpxTransform child_frame;
+    BpxD6AxisMotion motion[BPX_D6_AXIS_COUNT];
+} BpxArticulationJointDesc;
+
+typedef struct BpxArticulationDrive {
+    BpxD6Drive drive;
+    float position;
+    float velocity;
+} BpxArticulationDrive;
+
+typedef struct BpxArticulationJointState {
+    uint64_t link;
+    float position[BPX_D6_AXIS_COUNT];
+    float velocity[BPX_D6_AXIS_COUNT];
+} BpxArticulationJointState;
+
+BpxStatus bpx_articulation_create(BpxScene* scene, bool fixed_base, bool self_collision,
+                                 BpxArticulation** out);
+void bpx_articulation_release(BpxArticulation* articulation);
+
+/* Adds a populated articulation to the scene or removes it for topology edits. */
+BpxStatus bpx_articulation_set_active(BpxScene* scene, BpxArticulation* articulation, bool active);
+
+/* Links may only be added while off-scene. For the root, parent and joint are null.
+ * For other links, joint frames determine the pose when the articulation is added. */
+BpxStatus bpx_articulation_link_create(BpxArticulation* articulation, BpxActor* parent,
+                                      BpxTransform pose, uint64_t user_data,
+                                      const BpxArticulationJointDesc* joint, BpxActor** out);
+
+/* Only an off-scene leaf link can be released individually. */
+BpxStatus bpx_articulation_link_release(BpxActor* link);
+BpxStatus bpx_articulation_set_drives(BpxActor* link, const BpxArticulationDrive* drives);
+
+/* Reads one state per non-root link, with the same count/copy contract as active actors. */
+uint32_t bpx_articulation_joint_states(const BpxArticulation* articulation,
+                                         BpxArticulationJointState* out, uint32_t capacity);
 
 #define BPX_GEOMETRY_SPHERE 0u  /* params[0] = radius */
 #define BPX_GEOMETRY_BOX 1u     /* params[0..3] = half extents */

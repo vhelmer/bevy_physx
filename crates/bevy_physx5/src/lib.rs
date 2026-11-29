@@ -34,6 +34,7 @@ use std::time::Duration;
 use bevy::ecs::schedule::{InternedScheduleLabel, ScheduleLabel};
 use bevy::prelude::*;
 
+mod articulation;
 mod backend;
 mod body;
 mod collider;
@@ -50,6 +51,10 @@ mod query;
 mod schedule;
 mod sync;
 
+pub use articulation::{
+    Articulation, ArticulationChildren, ArticulationDrive, ArticulationJoint,
+    ArticulationJointDrives, ArticulationJointKind, ArticulationJointState, ArticulationLink,
+};
 pub use backend::{BroadPhase, Solver};
 pub use body::{AngularVelocity, LinearVelocity, RigidBody};
 pub use collider::{Collider, ColliderDensity, ColliderOf, PhysicsError, Sensor};
@@ -78,7 +83,9 @@ pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
 /// Commonly used types.
 pub mod prelude {
     pub use crate::{
-        AngularDamping, AngularInertia, AngularVelocity, BroadPhase, Ccd, CenterOfMass, Collider,
+        AngularDamping, AngularInertia, AngularVelocity, Articulation, ArticulationChildren,
+        ArticulationDrive, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
+        ArticulationJointState, ArticulationLink, BroadPhase, Ccd, CenterOfMass, Collider,
         ColliderConstructor, ColliderDensity, ColliderMesh, ColliderMeshKind, ColliderOf,
         CollidingEntities, CollisionEnded, CollisionEvents, CollisionLayers, CollisionStarted,
         CombineMode, ConstantForce, ConstantTorque, ContactsReported, D6Axis, D6Drive, D6Joint,
@@ -184,6 +191,12 @@ impl Plugin for PhysicsPlugin {
         };
 
         app.register_type::<Gravity>()
+            .register_type::<Articulation>()
+            .register_type::<ArticulationLink>()
+            .register_type::<ArticulationChildren>()
+            .register_type::<ArticulationJoint>()
+            .register_type::<ArticulationJointDrives>()
+            .register_type::<ArticulationJointState>()
             .register_type::<PhysicsStats>()
             .register_type::<DefaultMaterial>()
             .register_type::<RigidBody>()
@@ -235,6 +248,7 @@ impl Plugin for PhysicsPlugin {
             .init_resource::<DefaultMaterial>()
             .init_resource::<PhysicsStats>()
             .init_resource::<sync::PendingChanges>()
+            .init_resource::<articulation::PendingArticulations>()
             .init_resource::<joint::PendingJoints>()
             .init_resource::<sync::LastReadback>()
             .init_resource::<dynamics::BodyCommands>()
@@ -244,7 +258,8 @@ impl Plugin for PhysicsPlugin {
                 default_sleep_threshold: 5e-5 * self.speed_scale * self.speed_scale,
             })
             .add_observer(sync::on_parent_inserted)
-            .add_observer(sync::on_parent_discarded);
+            .add_observer(sync::on_parent_discarded)
+            .add_observer(articulation::on_link_discarded);
 
         schedule::configure(app, self.schedule);
 
@@ -252,17 +267,28 @@ impl Plugin for PhysicsPlugin {
             PhysicsSchedule,
             (
                 (
+                    articulation::reconcile_articulations,
                     sync::apply_pending_changes,
                     sync::apply_body_properties,
                     joint::reconcile_joints,
                 )
                     .chain()
                     .in_set(PhysicsSystems::Prepare),
-                (sync_gravity, sync::write_user_changes, sync::write_forces)
+                (
+                    sync_gravity,
+                    sync::write_user_changes,
+                    articulation::write_articulation_drives,
+                    sync::write_forces,
+                )
                     .chain()
                     .in_set(PhysicsSystems::WriteBackend),
                 step_simulation.in_set(PhysicsSystems::Step),
-                sync::read_active_bodies.in_set(PhysicsSystems::ReadBackend),
+                (
+                    sync::read_active_bodies,
+                    articulation::read_articulation_states,
+                )
+                    .chain()
+                    .in_set(PhysicsSystems::ReadBackend),
                 (
                     report_physx_errors,
                     events::emit_events,

@@ -99,13 +99,14 @@ components fill in defaults.
 | Forces | `ConstantForce` and `ConstantTorque` for persistent forces. Impulses are one-shot commands (`commands.entity(e).apply_impulse(..)`) and are never re-applied. |
 | Sleep | `Sleeping` (read-only marker maintained by physics), `SleepThreshold`, and the `WakeUp` / `PutToSleep` commands |
 | Joints | A joint is its own entity holding one of `FixedJoint`, `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` or `D6Joint`. All have two body references, local frames and break thresholds. Revolute and D6 joints expose drives, and distance joints can use a spring. |
-| Articulations | `Articulation` on the root, `ArticulationLink` and `ArticulationJoint` on links, with the parent expressed through a Bevy **relationship**, so links can arrive over several ticks |
+| Articulations | `Articulation` on the root, the `ArticulationLink` relationship and `ArticulationJoint` on links, optional `ArticulationJointDrives`, and measured `ArticulationJointState` ([ADR 0008](adr/0008-articulation-trees.md)) |
 | Controllers | `CharacterController` (PxController) with a move-and-slide command API |
 | Vehicles | Later: Vehicle2 SDK components |
 
 Rules:
 
-- A collider attaches to the body on its own entity or on its nearest ancestor, so
+- A collider attaches to the rigid body or articulation link on its own entity or
+  on its nearest Bevy ancestor, so
   compound colliders follow the Bevy hierarchy. Physics records the link in the
   read-only `ColliderOf` component. A collider with no body above it gets its own
   implicit static body. Adding a body above it later takes the collider over.
@@ -130,7 +131,9 @@ Rules:
   linear speed limit of 1e16, PhysX's angular speed limit of 100 rad/s and its sleep
   threshold of `5e-5 * speed_scale²`.
 - **Dynamics.** Changing a motion property wakes the body, so that the change takes
-  effect. `GravityScale` disables PhysX gravity for the body and adds `g * scale` as
+  effect. `LinearDamping`, `AngularDamping`, `MaxLinearSpeed` and `MaxAngularSpeed`
+  apply to standalone rigid bodies and articulation links. `GravityScale` disables
+  PhysX gravity for the body and adds `g * scale` as
   an acceleration before each step, without waking a sleeping body. `ConstantForce`
   and `ConstantTorque` are added before each step and wake the body only when they
   change. A kinematic body with a non-zero velocity moves by it, starting from its
@@ -145,12 +148,12 @@ Rules:
 ## Lifecycle
 
 Lifecycle is reconciliation of dirty entities (ADR 0005). Component hooks
-(`on_discard` on `RigidBody`, `Collider`, `ColliderDensity`, `PhysicsMaterial`, and
-joint components), observers on `ChildOf`, and change filters mark entities for
+(`on_discard` on body, collider, joint and articulation settings), relationship
+observers, and change filters mark entities for
 reconciliation. `PhysicsSystems::Prepare` compares the ECS state of each dirty
-entity with the backend in this order. It processes bodies (release, create,
+entity with the backend in this order. It processes articulation trees, bodies (release, create,
 change type), colliders (detach, re-resolve the body, attach), mass and motion
-properties, then joints. Articulations follow in a later increment. Despawn,
+properties, then rigid-body joints. Despawn,
 component removal, type changes and re-parenting go through the same path. This
 decouples FFI timing from ECS storage timing.
 
@@ -159,6 +162,11 @@ an explicit rigid body. It releases native joints before releasing an endpoint
 actor, then reconciles those joints against any recreated actors. A change to a
 static actor's pose wakes dynamic bodies connected to it by an active joint. A
 broken joint stays broken until its component changes.
+
+The backend temporarily removes an articulation from the scene to edit the tree.
+Unaffected links retain their actors and joint coordinates. Drive changes take effect
+in `WriteBackend` without editing the tree. The bridge reads the measured coordinates
+and velocities in batches after the step.
 
 ## Schedule
 

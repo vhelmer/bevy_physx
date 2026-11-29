@@ -9,7 +9,7 @@ Avian and Rapier that uses PhysX fully, including GPU-accelerated simulation.
 > plugin simulates rigid bodies with primitive and compound colliders, materials,
 > mass, damping, forces, CCD and sleep on Bevy 0.20's fixed timestep, with a gizmo
 > debug render, plus collision layers, sensors, collision events, spatial queries and
-> mesh colliders. Rigid-body joints are available as part of Phase 3 of the
+> mesh colliders, rigid-body joints and reduced-coordinate articulations. See the
 > [roadmap](docs/roadmap.md). The API will change.
 
 ## Repository layout

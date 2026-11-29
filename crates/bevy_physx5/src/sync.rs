@@ -26,10 +26,11 @@ use crate::events::{CollisionEvents, ReportContacts};
 use crate::layers::CollisionLayers;
 use crate::mesh::MeshCooking;
 use crate::{
-    AngularDamping, AngularInertia, AngularVelocity, Ccd, CenterOfMass, Collider, ColliderDensity,
-    ConstantForce, ConstantTorque, DefaultMaterial, Gravity, GravityScale, LinearDamping,
-    LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed, PhysicsBackend,
-    PhysicsMaterial, PhysicsStats, RigidBody, SleepThreshold, Sleeping,
+    AngularDamping, AngularInertia, AngularVelocity, Articulation, ArticulationLink, Ccd,
+    CenterOfMass, Collider, ColliderDensity, ConstantForce, ConstantTorque, DefaultMaterial,
+    Gravity, GravityScale, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
+    MaxLinearSpeed, PhysicsBackend, PhysicsMaterial, PhysicsStats, RigidBody, SleepThreshold,
+    Sleeping,
 };
 
 /// Entities whose physics objects must be reconciled in the next `Prepare`.
@@ -52,6 +53,12 @@ pub(crate) struct PendingChanges {
 impl PendingChanges {
     pub(crate) fn mark_collider(&mut self, entity: Entity) {
         self.colliders.insert(entity);
+    }
+
+    pub(crate) fn mark_articulation_body(&mut self, entity: Entity) {
+        self.bodies.insert(entity);
+        self.mass.insert(entity);
+        self.properties.insert(entity);
     }
 }
 
@@ -118,13 +125,14 @@ pub(crate) fn on_parent_discarded(
 
 // --- Transform helpers -----------------------------------------------------------
 
-type TransformTree<'w, 's> = Query<'w, 's, (&'static Transform, Option<&'static ChildOf>)>;
+pub(crate) type TransformTree<'w, 's> =
+    Query<'w, 's, (&'static Transform, Option<&'static ChildOf>)>;
 
 /// World transform of `entity` from its own and its ancestors' [`Transform`]s.
 ///
 /// Unlike [`GlobalTransform`], which Bevy updates in `PostUpdate`, this is current
 /// for entities spawned or moved earlier in the same frame.
-fn world_transform(entity: Entity, tree: &TransformTree) -> Option<GlobalTransform> {
+pub(crate) fn world_transform(entity: Entity, tree: &TransformTree) -> Option<GlobalTransform> {
     let (transform, mut parent) = tree.get(entity).ok()?;
     let mut world = GlobalTransform::from(*transform);
     while let Some(child_of) = parent {
@@ -137,7 +145,7 @@ fn world_transform(entity: Entity, tree: &TransformTree) -> Option<GlobalTransfo
     Some(world)
 }
 
-fn pose(world: &GlobalTransform) -> Isometry3d {
+pub(crate) fn pose(world: &GlobalTransform) -> Isometry3d {
     let (_, rotation, translation) = world.to_scale_rotation_translation();
     Isometry3d::new(translation, rotation)
 }
@@ -175,7 +183,15 @@ pub(crate) struct ChangeFilters<'w, 's> {
             )>,
         ),
     >,
-    body_materials: Query<'w, 's, Entity, (With<RigidBody>, Changed<PhysicsMaterial>)>,
+    body_materials: Query<
+        'w,
+        's,
+        Entity,
+        (
+            Or<(With<RigidBody>, With<Articulation>, With<ArticulationLink>)>,
+            Changed<PhysicsMaterial>,
+        ),
+    >,
     failed_bodies: Query<'w, 's, Entity, (With<RigidBody>, With<PhysicsError>, Changed<Transform>)>,
     collider_transforms:
         Query<'w, 's, (Entity, Ref<'static, Transform>), (With<Collider>, Changed<Transform>)>,
@@ -188,6 +204,7 @@ pub(crate) struct ChangeFilters<'w, 's> {
 #[derive(SystemParam)]
 pub(crate) struct EcsState<'w, 's> {
     bodies: Query<'w, 's, &'static RigidBody>,
+    articulation_bodies: Query<'w, 's, (), Or<(With<Articulation>, With<ArticulationLink>)>>,
     colliders: Query<'w, 's, (&'static Collider, Option<&'static ColliderDensity>)>,
     filters: Query<
         'w,
@@ -209,11 +226,11 @@ pub(crate) struct EcsState<'w, 's> {
 
 impl EcsState<'_, '_> {
     /// The entity whose body `collider` belongs to: itself or its nearest ancestor
-    /// with a [`RigidBody`].
+    /// with a rigid body or articulation.
     fn body_of_collider(&self, collider: Entity) -> Option<Entity> {
         let mut current = Some(collider);
         while let Some(entity) = current {
-            if self.bodies.contains(entity) {
+            if self.bodies.contains(entity) || self.articulation_bodies.contains(entity) {
                 return Some(entity);
             }
             current = self
@@ -368,7 +385,7 @@ pub(crate) fn apply_pending_changes(
     }
     for entity in std::mem::take(&mut pending.hierarchy) {
         for e in ecs.subtree(entity) {
-            if ecs.bodies.contains(e) {
+            if ecs.bodies.contains(e) || scene.articulation_owner(e) == Some(e) {
                 pending.bodies.insert(e);
             }
             if ecs.colliders.contains(e) {
@@ -383,7 +400,20 @@ pub(crate) fn apply_pending_changes(
 
     // Bodies first, so colliders find the body they belong to.
     for entity in std::mem::take(&mut pending.bodies) {
-        let desired = ecs.bodies.get(entity).ok().copied();
+        if let Some(root) = scene.articulation_owner(entity) {
+            if root == entity
+                && let Some(world) = world_transform(entity, &ecs.tree)
+                && let Err(error) = scene.set_pose(entity, pose(&world))
+            {
+                outcomes.error(entity, format!("cannot move the articulation: {error}"));
+            }
+            continue;
+        }
+        let desired = if ecs.articulation_bodies.contains(entity) {
+            None
+        } else {
+            ecs.bodies.get(entity).ok().copied()
+        };
         let current = scene.body_kind(entity);
         let implicit = scene.is_implicit(entity);
         match (current, desired) {
@@ -488,7 +518,14 @@ pub(crate) fn apply_pending_changes(
                     scene.release_body(collider);
                 }
                 if scene.body_kind(body).is_none() {
-                    outcomes.error(collider, "its rigid body could not be created".into());
+                    if ecs.articulation_bodies.contains(body) {
+                        built_scale.remove(&collider);
+                        outcomes
+                            .0
+                            .push((collider, Outcome::ColliderRemoved { clear_error: false }));
+                    } else {
+                        outcomes.error(collider, "its rigid body could not be created".into());
+                    }
                     continue;
                 }
                 body
@@ -600,7 +637,7 @@ pub(crate) fn apply_body_properties(
     changed_mass: Query<
         Entity,
         (
-            With<RigidBody>,
+            Or<(With<RigidBody>, With<Articulation>, With<ArticulationLink>)>,
             Or<(
                 Changed<Mass>,
                 Changed<CenterOfMass>,
@@ -610,20 +647,31 @@ pub(crate) fn apply_body_properties(
     >,
     changed_properties: Query<
         Entity,
-        (
-            With<RigidBody>,
-            Or<(
-                Changed<LinearDamping>,
-                Changed<AngularDamping>,
-                Changed<MaxLinearSpeed>,
-                Changed<MaxAngularSpeed>,
-                Changed<LockedAxes>,
-                Changed<Ccd>,
-                Changed<SpeculativeCcd>,
-                Changed<GravityScale>,
-                Changed<SleepThreshold>,
-            )>,
-        ),
+        Or<(
+            (
+                With<RigidBody>,
+                Or<(
+                    Changed<LinearDamping>,
+                    Changed<AngularDamping>,
+                    Changed<MaxLinearSpeed>,
+                    Changed<MaxAngularSpeed>,
+                    Changed<LockedAxes>,
+                    Changed<Ccd>,
+                    Changed<SpeculativeCcd>,
+                    Changed<GravityScale>,
+                    Changed<SleepThreshold>,
+                )>,
+            ),
+            (
+                Or<(With<Articulation>, With<ArticulationLink>)>,
+                Or<(
+                    Changed<LinearDamping>,
+                    Changed<AngularDamping>,
+                    Changed<MaxLinearSpeed>,
+                    Changed<MaxAngularSpeed>,
+                )>,
+            ),
+        )>,
     >,
     masses: Query<MassQuery>,
     properties: Query<PropertiesQuery>,
@@ -710,7 +758,13 @@ pub(crate) fn write_user_changes(
     mut backend: ResMut<PhysicsBackend>,
     last_readback: Res<LastReadback>,
     ticks: SystemChangeTick,
-    poses: Query<(Entity, Ref<Transform>), (With<RigidBody>, Changed<Transform>)>,
+    poses: Query<
+        (Entity, Ref<Transform>),
+        (
+            Or<(With<RigidBody>, With<Articulation>)>,
+            Changed<Transform>,
+        ),
+    >,
     velocities: Query<
         (
             Entity,
@@ -726,7 +780,10 @@ pub(crate) fn write_user_changes(
     let user_changed = |tick: Tick| tick.is_newer_than(last_readback.0, ticks.this_run());
 
     for (entity, transform) in &poses {
-        if !user_changed(transform.last_changed()) || scene.is_implicit(entity) {
+        if !user_changed(transform.last_changed())
+            || scene.is_implicit(entity)
+            || scene.is_child_articulation_link(entity)
+        {
             continue;
         }
         if scene.body_kind(entity).is_none() {
@@ -742,6 +799,7 @@ pub(crate) fn write_user_changes(
     for (entity, linear, angular, kind) in &velocities {
         if *kind != RigidBody::Dynamic
             || scene.body_kind(entity) != Some(RigidBody::Dynamic)
+            || scene.articulation_owner(entity).is_some()
             || !(user_changed(linear.last_changed()) || user_changed(angular.last_changed()))
         {
             continue;
@@ -776,7 +834,8 @@ pub(crate) fn write_forces(
         |scene: &crate::backend::Scene, e| scene.body_kind(e) == Some(RigidBody::Dynamic);
 
     for (entity, scale) in &scaled {
-        if scale.0 != 0.0 && is_dynamic(scene, entity) {
+        if scale.0 != 0.0 && is_dynamic(scene, entity) && scene.articulation_owner(entity).is_none()
+        {
             // Like gravity itself, this does not wake a sleeping body.
             let acceleration = gravity.0 * scale.0;
             if let Err(e) = scene.add_force(
@@ -856,10 +915,41 @@ pub(crate) fn write_forces(
 
 type BodyState<'a> = (
     &'a mut Transform,
-    &'a RigidBody,
+    Option<&'a RigidBody>,
     &'a mut LinearVelocity,
     &'a mut AngularVelocity,
 );
+
+fn readback_parent_transform(
+    mut entity: Entity,
+    tree: &TransformTree,
+    poses: &EntityHashMap<Isometry3d>,
+) -> Option<GlobalTransform> {
+    let mut descendants = GlobalTransform::IDENTITY;
+    let (mut transform, mut parent) = tree.get(entity).ok()?;
+    loop {
+        if let Some(pose) = poses.get(&entity) {
+            let scale = world_transform(entity, tree)?
+                .to_scale_rotation_translation()
+                .0;
+            let world = GlobalTransform::from(Transform {
+                translation: pose.translation.into(),
+                rotation: pose.rotation,
+                scale,
+            });
+            return Some(world * descendants);
+        }
+        descendants = GlobalTransform::from(*transform) * descendants;
+        let Some(ancestor) = parent else {
+            return Some(descendants);
+        };
+        entity = ancestor.parent();
+        let Ok(next) = tree.get(entity) else {
+            return Some(descendants);
+        };
+        (transform, parent) = next;
+    }
+}
 
 /// Writes the state of the bodies that moved during the last step, and their sleep
 /// state changes.
@@ -874,18 +964,30 @@ pub(crate) fn read_active_bodies(
     ticks: SystemChangeTick,
     mut queries: ParamSet<(TransformTree, Query<BodyState>)>,
     mut active: Local<Vec<(ActiveBody, Option<GlobalTransform>)>>,
+    mut poses: Local<EntityHashMap<Isometry3d>>,
     mut sleep: Local<Vec<(Entity, bool)>>,
 ) {
     active.clear();
     {
         let tree = queries.p0();
-        active.extend(backend.scene.active_bodies().iter().map(|body| {
+        let bodies = backend.scene.active_bodies();
+        let mut poses_indexed = false;
+        active.extend(bodies.iter().map(|body| {
             // Bodies with a parent store their pose relative to it.
             let parent = tree
                 .get(body.entity)
                 .ok()
                 .and_then(|(_, p)| p)
-                .and_then(|p| world_transform(p.parent(), &tree));
+                .and_then(|p| {
+                    // Parent and child can move in the same step. Build the pose
+                    // index only when an active body has a Bevy parent.
+                    if !poses_indexed {
+                        poses.clear();
+                        poses.extend(bodies.iter().map(|body| (body.entity, body.pose)));
+                        poses_indexed = true;
+                    }
+                    readback_parent_transform(p.parent(), &tree, &poses)
+                });
             (*body, parent)
         }));
     }
@@ -911,7 +1013,7 @@ pub(crate) fn read_active_bodies(
             new.rotation = local.rotation;
         }
         transform.set_if_neq(new);
-        if *kind == RigidBody::Dynamic {
+        if kind.is_none_or(|kind| *kind == RigidBody::Dynamic) {
             linear.set_if_neq(LinearVelocity(body.linear_velocity));
             angular.set_if_neq(AngularVelocity(body.angular_velocity));
         }

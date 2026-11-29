@@ -58,6 +58,9 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
  - `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` and
    `D6Joint` with motion limits, native drives where supported, and the same break
    thresholds and events as fixed joints
+ - reduced-coordinate `Articulation` trees with incremental link changes, fixed,
+   revolute, prismatic and spherical joints, per-axis drives and joint-state read-back
+ - `articulation` and `test_articulation_drives` examples
 
 ### Changed
 
@@ -66,6 +69,11 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
  - license is now `MIT OR Apache-2.0` (the inherited code stays available under MIT)
  - PhysX is built with precise floating-point math on Windows too, so Windows and
    Linux simulate alike
+
+### Fixed
+
+ - damping and speed limits now apply to articulation links
+ - the articulation chain example uses damping to prevent numerical instability
 
 ### Removed
 

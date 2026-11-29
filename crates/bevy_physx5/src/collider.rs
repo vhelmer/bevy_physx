@@ -119,8 +119,8 @@ pub struct ColliderOf {
 }
 
 impl ColliderOf {
-    /// The entity of the body. For a collider without a [`RigidBody`] above it, this
-    /// is the collider itself, which then acts as a static body.
+    /// The entity of the rigid body or articulation link. A standalone collider
+    /// acts as its own static body.
     pub fn body(&self) -> Entity {
         self.body
     }

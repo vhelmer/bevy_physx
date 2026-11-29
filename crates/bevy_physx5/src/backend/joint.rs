@@ -15,7 +15,7 @@ fn range(limit: Option<JointLimit>) -> sys::BpxJointRange {
     })
 }
 
-fn axis_motion(motion: D6Motion) -> sys::BpxD6AxisMotion {
+pub(super) fn axis_motion(motion: D6Motion) -> sys::BpxD6AxisMotion {
     match motion {
         D6Motion::Locked => sys::BpxD6AxisMotion {
             mode: sys::BPX_D6_LOCKED,
@@ -33,7 +33,7 @@ fn axis_motion(motion: D6Motion) -> sys::BpxD6AxisMotion {
     }
 }
 
-fn d6_drive(drive: Option<D6Drive>) -> sys::BpxD6Drive {
+pub(super) fn d6_drive(drive: Option<D6Drive>) -> sys::BpxD6Drive {
     drive.map_or_else(sys::BpxD6Drive::default, |drive| sys::BpxD6Drive {
         stiffness: drive.stiffness,
         damping: drive.damping,
