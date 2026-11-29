@@ -7,8 +7,9 @@ primitive and compound colliders, materials, mass, velocities, damping, forces a
 impulses, CCD, sleep and scale, collision layers, sensors, collision events, spatial
 queries, pair exclusions, contact modification, mesh colliders, six rigid-body joint
 types, reduced-coordinate articulations,
-capsule character controllers and four-wheel Vehicle2 vehicles, with a gizmo debug render
-(feature `debug-render`). See the
+capsule character controllers and four-wheel Vehicle2 vehicles, transform
+interpolation and disabled bodies, with a gizmo debug render (feature `debug-render`)
+and a `bevy_picking` backend (feature `picking`). See the
 [roadmap](https://github.com/vhelmer/bevy_physx/blob/master/docs/roadmap.md).
 For upgrades from `bevy_mod_physx` 0.9, see the
 [migration guide](https://github.com/vhelmer/bevy_physx/blob/master/docs/migration-0.9.md).

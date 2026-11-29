@@ -152,14 +152,17 @@ priorities.
 - **Exit:** every gap marked for Phase 6 in the gap analysis is closed or moved to
   Later with a reason. Each increment has headless tests, and lifecycle changes have
   leak checks.
-- **Status (2026-11-29): in progress.** 6a, 6b and 6c are done. The character
+- **Status (2026-11-29): in progress.** 6a to 6d are done. Asynchronous queries moved
+  to Later: queries are read-only and already run in parallel systems. The character
   controller does not collide with cylinders and cones yet, a PhysX limitation that
   6e addresses.
 
 ## Later and research
 
-GPU particles (PBD) and deformables, SDF colliders, CUDA–wgpu interop, multiple
-scenes, scene query and simulation separation for networking or rollback.
+GPU particles (PBD) and deformables, SDF colliders, CUDA–wgpu interop, asynchronous
+scene queries (O3DE `QuerySceneAsyncBatch`; `SpatialQuery` systems already run in
+parallel), multiple scenes, scene query and simulation separation for networking or
+rollback.
 
 From the [gap analysis](gap-analysis.md): convex decomposition (V-HACD, which needs a
 new dependency) and fitting primitives to meshes, a live PVD connection, origin

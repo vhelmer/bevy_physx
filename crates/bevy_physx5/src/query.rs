@@ -4,7 +4,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::math::Isometry3d;
 use bevy::prelude::*;
 
-use crate::backend::{self, QueryFilterDesc};
+use crate::backend::{self, QueryFilterDesc, ShapeCastDesc};
 use crate::collider::{GeometryError, geometry};
 use crate::{Collider, LayerMask, PhysicsBackend};
 
@@ -94,6 +94,22 @@ impl SpatialQuery<'_> {
         out.extend(hits.into_iter().map(|h| h.map(RayHit::from)));
     }
 
+    /// The closest collider hit by a ray for which `predicate` returns true. Use it
+    /// for conditions that layers and exclusions cannot express; the predicate runs in
+    /// Rust after PhysX found all hits along the ray, never inside PhysX.
+    pub fn cast_ray_predicate(
+        &self,
+        origin: Vec3,
+        direction: Dir3,
+        max_distance: f32,
+        filter: &QueryFilter,
+        mut predicate: impl FnMut(&RayHit) -> bool,
+    ) -> Option<RayHit> {
+        let mut hits = Vec::new();
+        self.ray_hits(origin, direction, max_distance, filter, &mut hits);
+        hits.into_iter().find(|hit| predicate(hit))
+    }
+
     /// The first collider hit by `shape` at `pose` moving along `direction`.
     ///
     /// The shape is used at unit scale. Half-spaces cannot be cast and find nothing.
@@ -115,14 +131,36 @@ impl SpatialQuery<'_> {
                 max_distance,
                 &filter.desc(),
             )
-            .map(|hit| ShapeHit {
-                collider: hit.collider,
-                body: hit.body,
-                distance: hit.distance,
-                point: hit.position,
-                normal: hit.normal,
-                initial_overlap: hit.initial_overlap,
+            .map(ShapeHit::from)
+    }
+
+    /// The first hit of each shape cast, in one call into PhysX. Replaces the contents
+    /// of `out` with one entry per cast; invalid casts have no hit.
+    pub fn cast_shapes(
+        &self,
+        casts: &[ShapeCast],
+        filter: &QueryFilter,
+        out: &mut Vec<Option<ShapeHit>>,
+    ) {
+        let scene = &self.backend.scene;
+        let descs: Vec<_> = casts
+            .iter()
+            .map(|c| {
+                // An invalid shape becomes a half-space, which the bridge never hits.
+                let (geometry, pose) = query_shape(&c.shape, c.pose, scene)
+                    .unwrap_or((backend::Geometry::Plane, c.pose));
+                ShapeCastDesc {
+                    geometry,
+                    pose,
+                    direction: c.direction.into(),
+                    max_distance: c.max_distance,
+                }
             })
+            .collect();
+        let mut hits = Vec::with_capacity(descs.len());
+        scene.sweep_batch(&descs, &filter.desc(), &mut hits);
+        out.clear();
+        out.extend(hits.into_iter().map(|h| h.map(ShapeHit::from)));
     }
 
     /// The colliders that overlap `shape` at `pose`, in no particular order. Replaces
@@ -145,6 +183,71 @@ impl SpatialQuery<'_> {
             .scene
             .overlap(&geometry, pose, &filter.desc(), &mut hits);
         out.extend(hits.iter().map(|h| h.collider));
+    }
+
+    /// The overlaps of many shapes, in one call into PhysX: `out[i]` lists the
+    /// colliders that `shapes[i]` overlaps. Reuses the vectors already in `out`.
+    pub fn overlaps(
+        &self,
+        shapes: &[ShapeOverlap],
+        filter: &QueryFilter,
+        out: &mut Vec<Vec<Entity>>,
+    ) {
+        let scene = &self.backend.scene;
+        let queries: Vec<_> = shapes
+            .iter()
+            .map(|o| {
+                query_shape(&o.shape, o.pose, scene).unwrap_or((backend::Geometry::Plane, o.pose))
+            })
+            .collect();
+        out.resize_with(shapes.len(), Vec::new);
+        scene.overlap_batch(&queries, &filter.desc(), out);
+    }
+
+    /// The colliders that contain `point`, in no particular order. Replaces the
+    /// contents of `out`. Triangle meshes and height fields have no inside and are
+    /// never found; a half-space contains the points on its solid side.
+    pub fn colliders_containing_point(
+        &self,
+        point: Vec3,
+        filter: &QueryFilter,
+        out: &mut Vec<Entity>,
+    ) {
+        let mut hits = Vec::new();
+        self.backend
+            .scene
+            .point_overlap(point, &filter.desc(), &mut hits);
+        out.clear();
+        out.extend(hits.iter().map(|h| h.collider));
+    }
+
+    /// The point on `collider` closest to `point`, in world space. A point inside the
+    /// collider is its own closest point. For a triangle mesh, the closest point on its
+    /// surface. `None` if `collider` has no shape or is a height field.
+    ///
+    /// Unlike the scene queries, this also works for sensors and disabled bodies.
+    pub fn closest_point(&self, collider: Entity, point: Vec3) -> Option<ClosestPoint> {
+        self.backend
+            .scene
+            .closest_point(collider, point)
+            .map(|(point, distance)| ClosestPoint { point, distance })
+    }
+
+    /// How far and in which direction `shape` at `pose` must move to stop overlapping
+    /// `collider`, or `None` if they do not overlap. The shape is used at unit scale.
+    pub fn penetration(
+        &self,
+        shape: &Collider,
+        pose: Isometry3d,
+        collider: Entity,
+    ) -> Option<Penetration> {
+        let scene = &self.backend.scene;
+        let (geometry, pose) = query_shape(shape, pose, scene)?;
+        let (direction, depth) = scene.penetration(collider, &geometry, pose)?;
+        Some(Penetration {
+            direction: Dir3::new(direction).ok()?,
+            depth,
+        })
     }
 }
 
@@ -192,6 +295,10 @@ pub struct QueryFilter {
     pub static_bodies: bool,
     /// Hit colliders of dynamic and kinematic bodies.
     pub dynamic_bodies: bool,
+    /// Ray and shape casts return the first hit PhysX finds instead of the closest,
+    /// which is cheaper; use it for line-of-sight tests. Lists of hits and overlaps
+    /// ignore it.
+    pub any_hit: bool,
     /// Entity bits, sorted and deduplicated.
     excluded: Vec<u64>,
 }
@@ -202,6 +309,7 @@ impl Default for QueryFilter {
             mask: LayerMask::ALL,
             static_bodies: true,
             dynamic_bodies: true,
+            any_hit: false,
             excluded: Vec::new(),
         }
     }
@@ -235,6 +343,12 @@ impl QueryFilter {
         self
     }
 
+    /// Returns any hit instead of the closest; see [`QueryFilter::any_hit`].
+    pub fn any_hit(mut self) -> Self {
+        self.any_hit = true;
+        self
+    }
+
     /// The excluded colliders and bodies.
     pub fn excluded(&self) -> impl Iterator<Item = Entity> + '_ {
         self.excluded
@@ -248,6 +362,7 @@ impl QueryFilter {
             static_bodies: self.static_bodies,
             dynamic_bodies: self.dynamic_bodies,
             exclude: &self.excluded,
+            any_hit: self.any_hit,
         }
     }
 }
@@ -279,6 +394,12 @@ pub struct RayHit {
     pub point: Vec3,
     /// The surface normal at `point`.
     pub normal: Vec3,
+    /// The triangle hit, for triangle meshes and height fields: an index into the
+    /// triangles of the [`ColliderMesh`](crate::ColliderMesh).
+    pub face_index: Option<u32>,
+    /// Where on that triangle: `point` is `(1 - u - v) * a + u * b + v * c` for its
+    /// corners `a`, `b` and `c`, with `(u, v)` stored here.
+    pub barycentric: Option<Vec2>,
 }
 
 impl From<backend::QueryHit> for RayHit {
@@ -289,6 +410,8 @@ impl From<backend::QueryHit> for RayHit {
             distance: hit.distance,
             point: hit.position,
             normal: hit.normal,
+            face_index: hit.face_index,
+            barycentric: hit.barycentric,
         }
     }
 }
@@ -310,4 +433,72 @@ pub struct ShapeHit {
     /// The shape already overlapped the collider at its start; `distance` is 0 and
     /// `point` and `normal` are not meaningful.
     pub initial_overlap: bool,
+    /// The triangle touched, for triangle meshes and height fields.
+    pub face_index: Option<u32>,
+}
+
+impl From<backend::QueryHit> for ShapeHit {
+    fn from(hit: backend::QueryHit) -> Self {
+        Self {
+            collider: hit.collider,
+            body: hit.body,
+            distance: hit.distance,
+            point: hit.position,
+            normal: hit.normal,
+            initial_overlap: hit.initial_overlap,
+            face_index: hit.face_index,
+        }
+    }
+}
+
+/// A shape cast for [`SpatialQuery::cast_shapes`].
+#[derive(Reflect, Debug, Clone, PartialEq)]
+#[reflect(Debug, PartialEq)]
+pub struct ShapeCast {
+    /// The shape, used at unit scale.
+    pub shape: Collider,
+    /// Where the shape starts, in world space.
+    pub pose: Isometry3d,
+    /// Unit direction in world space.
+    pub direction: Dir3,
+    /// Maximum distance in world units.
+    pub max_distance: f32,
+}
+
+/// A shape for [`SpatialQuery::overlaps`].
+#[derive(Reflect, Debug, Clone, PartialEq)]
+#[reflect(Debug, PartialEq)]
+pub struct ShapeOverlap {
+    /// The shape, used at unit scale.
+    pub shape: Collider,
+    /// Where the shape is, in world space.
+    pub pose: Isometry3d,
+}
+
+/// The result of [`SpatialQuery::closest_point`].
+#[derive(Reflect, Debug, Clone, Copy, PartialEq)]
+#[reflect(Debug, PartialEq)]
+pub struct ClosestPoint {
+    /// The closest point on the collider, in world space.
+    pub point: Vec3,
+    /// Its distance from the queried point; 0 if that point is inside.
+    pub distance: f32,
+}
+
+impl ClosestPoint {
+    /// Whether the queried point is inside the collider (or on its surface).
+    pub fn is_inside(&self) -> bool {
+        self.distance == 0.0
+    }
+}
+
+/// The result of [`SpatialQuery::penetration`]: moving the shape by
+/// `direction * depth` separates it from the collider.
+#[derive(Reflect, Debug, Clone, Copy, PartialEq)]
+#[reflect(Debug, PartialEq)]
+pub struct Penetration {
+    /// Unit direction in world space.
+    pub direction: Dir3,
+    /// Penetration depth, `>= 0`.
+    pub depth: f32,
 }

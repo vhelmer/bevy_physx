@@ -104,14 +104,14 @@ jobs:
       # The examples are built and linted by the lint job.
       - run: scripts/ci-test.sh --workspace --exclude bevy_physx5_examples
         shell: bash
-      - run: scripts/ci-test.sh -p bevy_physx5 --features debug-render
+      - run: scripts/ci-test.sh -p bevy_physx5 --features debug-render,picking
         shell: bash
       - run: scripts/ci-test.sh -p bevy_physx5 --features omni-pvd --test omni_pvd
         shell: bash
       - run: scripts/ci-test.sh --workspace --exclude bevy_physx5_examples --release
         shell: bash
       # These runners do not install a CUDA toolkit.
-      - run: cargo doc -p bevy_physx5 -p bevy_physx5_sys --no-deps --features debug-render
+      - run: cargo doc -p bevy_physx5 -p bevy_physx5_sys --no-deps --features debug-render,picking
 
   msrv:
     name: MSRV

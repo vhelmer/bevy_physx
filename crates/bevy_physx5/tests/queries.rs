@@ -52,6 +52,8 @@ fn first_hit_placeholder() -> RayHit {
         distance: 0.0,
         point: Vec3::ZERO,
         normal: Vec3::ZERO,
+        face_index: None,
+        barycentric: None,
     }
 }
 
@@ -379,4 +381,194 @@ fn cylinders_and_cones_work_in_queries() {
         out
     });
     assert_eq!(found, vec![cylinder]);
+}
+
+#[test]
+fn any_hit_casts_find_a_hit() {
+    let mut app = weightless_app();
+    let near = wall(&mut app, 5.0);
+    let far = wall(&mut app, 10.0);
+    step(&mut app, 1);
+    let hit = cast_x(&mut app, QueryFilter::default().any_hit()).unwrap();
+    assert!(hit.collider == near || hit.collider == far);
+    assert_eq!(
+        cast_x(
+            &mut app,
+            QueryFilter::default().any_hit().excluding([near, far])
+        ),
+        None
+    );
+}
+
+#[test]
+fn shape_cast_batches_match_single_casts() {
+    let mut app = weightless_app();
+    let near = wall(&mut app, 5.0);
+    spawn(
+        &mut app,
+        (
+            Collider::cuboid(1.0, 1.0, 1.0),
+            Transform::from_xyz(0.0, 0.0, 8.0),
+        ),
+    );
+    step(&mut app, 1);
+    let casts = vec![
+        ShapeCast {
+            shape: Collider::sphere(0.5),
+            pose: Isometry3d::IDENTITY,
+            direction: Dir3::X,
+            max_distance: 100.0,
+        },
+        ShapeCast {
+            shape: Collider::capsule(0.25, 1.0),
+            pose: Isometry3d::IDENTITY,
+            direction: Dir3::Z,
+            max_distance: 100.0,
+        },
+        ShapeCast {
+            shape: Collider::half_space(Dir3::X),
+            pose: Isometry3d::IDENTITY,
+            direction: Dir3::X,
+            max_distance: 100.0,
+        },
+        ShapeCast {
+            shape: Collider::sphere(0.5),
+            pose: Isometry3d::IDENTITY,
+            direction: Dir3::NEG_X,
+            max_distance: 100.0,
+        },
+    ];
+    let (batch, single) = query(&mut app, move |q| {
+        let mut out = vec![None; 7];
+        q.cast_shapes(&casts, &QueryFilter::default(), &mut out);
+        let single: Vec<_> = casts
+            .iter()
+            .map(|c| {
+                q.cast_shape(
+                    &c.shape,
+                    c.pose,
+                    c.direction,
+                    c.max_distance,
+                    &QueryFilter::default(),
+                )
+            })
+            .collect();
+        (out, single)
+    });
+    assert_eq!(batch, single);
+    assert_eq!(batch[0].unwrap().collider, near);
+    assert!((batch[1].unwrap().distance - 7.25).abs() < 1e-3);
+    assert_eq!(batch[2..], [None, None]);
+}
+
+#[test]
+fn overlap_batches_list_each_shape_s_colliders() {
+    let mut app = weightless_app();
+    let a = cube(&mut app, 0.0);
+    let b = cube(&mut app, 3.0);
+    step(&mut app, 1);
+    let at = |x: f32, radius: f32| ShapeOverlap {
+        shape: Collider::sphere(radius),
+        pose: Isometry3d::from_translation(Vec3::new(x, 0.0, 0.0)),
+    };
+    let shapes = vec![at(0.0, 0.5), at(20.0, 0.5), at(1.5, 2.0), at(3.0, 0.1)];
+    let mut found = query(&mut app, move |q| {
+        // Stale contents are replaced.
+        let mut out = vec![vec![Entity::PLACEHOLDER]; 6];
+        q.overlaps(&shapes, &QueryFilter::default(), &mut out);
+        out
+    });
+    assert_eq!(found.len(), 4);
+    found[2].sort();
+    let mut both = vec![a, b];
+    both.sort();
+    assert_eq!(found, vec![vec![a], vec![], both, vec![b]]);
+}
+
+#[test]
+fn point_queries_find_containing_colliders_and_closest_points() {
+    let mut app = test_app();
+    let ground = spawn(&mut app, Collider::half_space(Dir3::Y));
+    let ball = spawn(
+        &mut app,
+        (
+            RigidBody::Kinematic,
+            Collider::sphere(1.0),
+            Transform::from_xyz(0.0, 3.0, 0.0),
+        ),
+    );
+    let sensor = spawn(
+        &mut app,
+        (
+            Collider::sphere(1.0),
+            Sensor,
+            Transform::from_xyz(5.0, 3.0, 0.0),
+        ),
+    );
+    step(&mut app, 1);
+
+    let containing = |app: &mut App, point: Vec3| {
+        query(app, move |q| {
+            let mut out = vec![Entity::PLACEHOLDER];
+            q.colliders_containing_point(point, &QueryFilter::default(), &mut out);
+            out
+        })
+    };
+    assert_eq!(containing(&mut app, Vec3::new(0.0, 3.5, 0.0)), [ball]);
+    assert_eq!(containing(&mut app, Vec3::new(0.0, -1.0, 0.0)), [ground]);
+    assert_eq!(containing(&mut app, Vec3::new(0.0, 1.5, 0.0)), []);
+    // Sensors are not query shapes.
+    assert_eq!(containing(&mut app, Vec3::new(5.0, 3.0, 0.0)), []);
+
+    let closest = |app: &mut App, collider: Entity, point: Vec3| {
+        query(app, move |q| q.closest_point(collider, point))
+    };
+    let outside = closest(&mut app, ball, Vec3::new(4.0, 3.0, 0.0)).unwrap();
+    assert_near(outside.point, Vec3::new(1.0, 3.0, 0.0), 1e-4);
+    assert!((outside.distance - 3.0).abs() < 1e-4 && !outside.is_inside());
+    let inside = closest(&mut app, ball, Vec3::new(0.2, 3.0, 0.0)).unwrap();
+    assert!(inside.is_inside() && inside.point == Vec3::new(0.2, 3.0, 0.0));
+    let above = closest(&mut app, ground, Vec3::new(2.0, 4.0, 1.0)).unwrap();
+    assert_near(above.point, Vec3::new(2.0, 0.0, 1.0), 1e-4);
+    // Unlike scene queries, this works for sensors.
+    let near_sensor = closest(&mut app, sensor, Vec3::new(5.0, 6.0, 0.0)).unwrap();
+    assert!((near_sensor.distance - 2.0).abs() < 1e-4);
+    assert_eq!(closest(&mut app, Entity::PLACEHOLDER, Vec3::ZERO), None);
+}
+
+#[test]
+fn penetration_separates_overlapping_shapes() {
+    let mut app = weightless_app();
+    let wall = wall(&mut app, 5.0);
+    step(&mut app, 1);
+    let penetration = |app: &mut App, x: f32| {
+        query(app, move |q| {
+            q.penetration(
+                &Collider::sphere(0.5),
+                Isometry3d::from_translation(Vec3::new(x, 0.0, 0.0)),
+                wall,
+            )
+        })
+    };
+    // The sphere reaches 0.2 into the wall's near face at x = 4.5.
+    let p = penetration(&mut app, 4.2).unwrap();
+    assert_near(p.direction.into(), Vec3::NEG_X, 1e-3);
+    assert!((p.depth - 0.2).abs() < 1e-3, "{p:?}");
+    assert_eq!(penetration(&mut app, 3.0), None);
+}
+
+#[test]
+fn ray_predicates_skip_rejected_hits() {
+    let mut app = weightless_app();
+    let near = wall(&mut app, 5.0);
+    let far = wall(&mut app, 10.0);
+    step(&mut app, 1);
+    let first = query(&mut app, move |q| {
+        q.cast_ray_predicate(Vec3::ZERO, Dir3::X, 100.0, &QueryFilter::default(), |hit| {
+            hit.collider != near
+        })
+    })
+    .unwrap();
+    assert_eq!(first.collider, far);
+    assert!((first.distance - 9.5).abs() < 1e-4);
 }

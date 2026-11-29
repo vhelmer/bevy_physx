@@ -266,11 +266,18 @@ See [ADR 0006](adr/0006-contact-events-and-removed-shapes.md) and
 ## Scene queries
 
 A `SpatialQuery` `SystemParam` offers `cast_ray`, `ray_hits` (all hits, sorted),
-`cast_rays` (a batch in one FFI call), `cast_shape` (sweep) and `overlap`. A later
-increment adds `closest_point` and an optional Rust predicate. A `QueryFilter` selects
-layers (against `CollisionLayers` memberships), excludes colliders or bodies, and
-selects static or dynamic bodies. Exclusion runs in the bridge as a C++ pre-filter
+`cast_rays` (a batch in one FFI call), `cast_shape` (sweep), `cast_shapes` (a batch),
+`overlap`, `overlaps` (a batch), `colliders_containing_point`, `closest_point`,
+`penetration` and `cast_ray_predicate`. A `QueryFilter` selects layers (against
+`CollisionLayers` memberships), excludes colliders or bodies, selects static or
+dynamic bodies, and can accept any hit instead of the closest. Exclusion runs in the bridge as a C++ pre-filter
 that binary-searches a sorted list of entity bits, so no Rust code runs inside PhysX.
+The predicate of `cast_ray_predicate` runs in Rust over the sorted hits after PhysX
+returned them, so no Rust runs inside PhysX. Ray and shape hits on triangle meshes and
+height fields carry the triangle index, mapped back to the order given to cooking, and
+ray hits carry barycentric coordinates. `PhysicsPickingPlugin` (feature `picking`) is a
+`bevy_picking` backend built on `ray_hits`; it reports collider entities, and pointer
+events bubble up to bodies through the hierarchy.
 Results contain `Entity` values, never pointers. Sensors, disabled bodies and colliders
 with `ExcludeFromQueries` are never hit; `QueryOnly` colliders are. Convex meshes can be cast and overlapped; triangle meshes and height fields
 can only be hit.

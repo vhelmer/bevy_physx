@@ -44,7 +44,7 @@ cargo clippy --workspace --all-targets -- -D warnings   # must pass (CI gate)
 cargo fmt --all --check                             # must pass (CI gate)
 cargo test --workspace                              # all tests
 cargo test -p bevy_physx5 --test <name>             # one integration test file
-cargo test -p bevy_physx5 --features debug-render   # include the debug render
+cargo test -p bevy_physx5 --features debug-render,picking  # optional features
 cargo run --example <name>                          # an example (see examples/)
 cargo bench -p bevy_physx5 --bench sync             # sync cost by active bodies
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps

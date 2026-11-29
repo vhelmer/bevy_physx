@@ -52,6 +52,8 @@ mod joint;
 mod layers;
 mod material;
 mod mesh;
+#[cfg(feature = "picking")]
+mod picking;
 mod query;
 mod schedule;
 mod sync;
@@ -90,7 +92,12 @@ pub use joint::{
 pub use layers::{CollisionLayers, LayerMask, PhysicsLayer};
 pub use material::{CombineMode, DefaultMaterial, PhysicsMaterial};
 pub use mesh::{ColliderConstructor, ColliderMesh, ColliderMeshKind};
-pub use query::{QueryFilter, RayCast, RayHit, ShapeHit, SpatialQuery};
+#[cfg(feature = "picking")]
+pub use picking::{PhysicsPickingCamera, PhysicsPickingPlugin, PhysicsPickingSettings};
+pub use query::{
+    ClosestPoint, Penetration, QueryFilter, RayCast, RayHit, ShapeCast, ShapeHit, ShapeOverlap,
+    SpatialQuery,
+};
 pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
 pub use vehicle::{Vehicle, VehicleControls, VehicleState, VehicleWheel, VehicleWheelState};
 
@@ -100,25 +107,28 @@ pub mod prelude {
         AngularDamping, AngularInertia, AngularVelocity, Articulation, ArticulationChildren,
         ArticulationDrive, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
         ArticulationJointState, ArticulationLink, BroadPhase, Ccd, CenterOfMass,
-        CharacterController, CharacterControllerOutput, Collider, ColliderConstructor,
-        ColliderDensity, ColliderDisabled, ColliderMesh, ColliderMeshKind, ColliderOf,
-        ColliderOffsets, CollidingEntities, CollisionEnded, CollisionEvents, CollisionExclusions,
-        CollisionLayers, CollisionStarted, CombineMode, ConstantForce, ConstantTorque,
-        ContactFriction, ContactModification, ContactsReported, CookedColliderMesh, D6Axis,
-        D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries, FixedJoint,
-        GpuMode, GpuReadback, Gravity, GravityScale, JointBroken, JointLimit, JointSpring,
-        LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
+        CharacterController, CharacterControllerOutput, ClosestPoint, Collider,
+        ColliderConstructor, ColliderDensity, ColliderDisabled, ColliderMesh, ColliderMeshKind,
+        ColliderOf, ColliderOffsets, CollidingEntities, CollisionEnded, CollisionEvents,
+        CollisionExclusions, CollisionLayers, CollisionStarted, CombineMode, ConstantForce,
+        ConstantTorque, ContactFriction, ContactModification, ContactsReported, CookedColliderMesh,
+        D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries,
+        FixedJoint, GpuMode, GpuReadback, Gravity, GravityScale, JointBroken, JointLimit,
+        JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
         MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed, MeshCookingError,
-        MeshCookingSettings, OneWayContact, PhysicsDiagnosticsPlugin, PhysicsEntityCommands,
-        PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats,
-        PhysicsSystems, PrismaticJoint, QueryFilter, QueryOnly, RayCast, RayHit, ReportContacts,
-        RevoluteDrive, RevoluteJoint, RigidBody, RigidBodyDisabled, Sensor, SensorEntered,
-        SensorExited, ShapeHit, SleepThreshold, Sleeping, Solver, SolverIterations, SpatialQuery,
-        SpeculativeCcd, SphericalJoint, SwingCone, TransformInterpolation, Vehicle,
-        VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
+        MeshCookingSettings, OneWayContact, Penetration, PhysicsDiagnosticsPlugin,
+        PhysicsEntityCommands, PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin,
+        PhysicsSchedule, PhysicsStats, PhysicsSystems, PrismaticJoint, QueryFilter, QueryOnly,
+        RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint, RigidBody,
+        RigidBodyDisabled, Sensor, SensorEntered, SensorExited, ShapeCast, ShapeHit, ShapeOverlap,
+        SleepThreshold, Sleeping, Solver, SolverIterations, SpatialQuery, SpeculativeCcd,
+        SphericalJoint, SwingCone, TransformInterpolation, Vehicle, VehicleControls, VehicleState,
+        VehicleWheel, VehicleWheelState,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
+    #[cfg(feature = "picking")]
+    pub use crate::{PhysicsPickingCamera, PhysicsPickingPlugin, PhysicsPickingSettings};
 }
 
 /// Selects GPU rigid-body dynamics and broad phase at scene initialization.
@@ -355,6 +365,10 @@ impl Plugin for PhysicsPlugin {
             .register_type::<RayCast>()
             .register_type::<RayHit>()
             .register_type::<ShapeHit>()
+            .register_type::<ShapeCast>()
+            .register_type::<ShapeOverlap>()
+            .register_type::<ClosestPoint>()
+            .register_type::<Penetration>()
             .add_message::<CollisionStarted>()
             .add_message::<CollisionEnded>()
             .add_message::<SensorEntered>()

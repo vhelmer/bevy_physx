@@ -28,8 +28,8 @@ pub(crate) use scene::{ArticulationNode, DesiredArticulation};
 pub use scene::DebugLine;
 pub use scene::{
     ActiveBody, BodyProperties, ContactEvent, ContactPoint, CookedMesh, ForceMode, Geometry,
-    MassOverride, MeshInfo, MeshKind, QueryFilterDesc, QueryHit, Ray, Scene, SceneDesc, ShapeDesc,
-    ShapeFilter, ShapeRole, TriggerEvent,
+    MassOverride, MeshInfo, MeshKind, QueryFilterDesc, QueryHit, Ray, Scene, SceneDesc,
+    ShapeCastDesc, ShapeDesc, ShapeFilter, ShapeRole, TriggerEvent,
 };
 
 /// Why a backend operation failed.

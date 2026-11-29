@@ -17,7 +17,7 @@ cargo run --release --example cube_stacks
 | `restitution` | Bounciness from 0 to 1 and combine modes |
 | `fixed_timestep` | Physics driven by Bevy's fixed timestep at a custom rate |
 | `detect_contacts` | Collision events, a sensor and `CollidingEntities` |
-| `raycast` | `SpatialQuery`: picking under the cursor and a batch of rays |
+| `raycast` | `PhysicsPickingPlugin` for hover and click, and a batch of rays with `SpatialQuery` |
 | `mesh_colliders` | Convex hulls, a triangle mesh and a height field |
 | `articulation` | A swinging fixed-base chain. Press `R` to extend it. |
 | `test_articulation_drives` | Position and velocity drives on articulated arms |

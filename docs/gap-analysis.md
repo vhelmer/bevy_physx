@@ -46,11 +46,11 @@ or it is a notable difference from O3DE; **low** means it is useful but optional
 | Bodies | Solver iteration counts, max depenetration velocity, max contact impulse | O3DE `setSolverIterationCounts`; PhysX SDK | high | 6c (done) |
 | Colliders | Cylinder and cone primitives (now only through `ColliderMesh`) | O3DE `ShapeType::Cylinder`; PhysX `PxConvexCoreGeometry` | high | 6c (done) |
 | Scene | Bounce threshold velocity and the PCM switch | O3DE `SceneConfiguration` | medium | 6c (done) |
-| Queries | Batched shape casts and overlaps; asynchronous queries | O3DE `QuerySceneBatch`, `QuerySceneAsyncBatch` | medium | 6d |
-| Queries | Face index and barycentric coordinates in hits; any-hit mode | O3DE `HitFlags` | medium | 6d |
-| Queries | Closest point, point containment and penetration depth | PhysX `PxGeometryQuery`; Avian `project_point` | medium | 6d |
-| Queries | A Rust predicate filter (promised by `architecture.md`) | O3DE filter callback | medium | 6d |
-| Queries | A `bevy_picking` backend | Avian | medium | 6d |
+| Queries | Batched shape casts and overlaps; asynchronous queries (moved to Later: queries are read-only and run in parallel systems) | O3DE `QuerySceneBatch`, `QuerySceneAsyncBatch` | medium | 6d (done) |
+| Queries | Face index and barycentric coordinates in hits; any-hit mode | O3DE `HitFlags` | medium | 6d (done) |
+| Queries | Closest point, point containment and penetration depth | PhysX `PxGeometryQuery`; Avian `project_point` | medium | 6d (done) |
+| Queries | A Rust predicate filter (promised by `architecture.md`) | O3DE filter callback | medium | 6d (done) |
+| Queries | A `bevy_picking` backend | Avian | medium | 6d (done) |
 | Characters | Hit reports with the entities touched; pushing dynamic bodies | O3DE `onShapeHit` | medium | 6e |
 | Characters | Box controller, up direction, minimum move distance, maximum speed, ground detection | O3DE `Character`, `CharacterGameplayComponent` | medium | 6e |
 | Characters | Collision with cylinder and cone colliders, which the PhysX controller ignores (`PxConvexCoreGeometry`) | PhysX CCT | high | 6e |

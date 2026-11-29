@@ -1,9 +1,11 @@
-//! Ray casts: picking under the cursor and a batched "lidar" sweep.
+//! Ray casts: picking with `bevy_picking` and a batched "lidar" sweep.
 
 use std::f32::consts::TAU;
 
+use bevy::picking::events::{PointerClick, PointerOut, PointerOver};
+use bevy::picking::hover::HoverMap;
+use bevy::picking::pointer::PointerId;
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
 use bevy_physx5::prelude::*;
 use bevy_physx5_examples::{ExamplePlugin, GROUND, OrbitCamera, Paint, palette};
 
@@ -15,15 +17,16 @@ fn main() {
         .add_plugins((
             DefaultPlugins,
             PhysicsPlugin::default(),
+            PhysicsPickingPlugin,
             ExamplePlugin {
                 description: "The body under the cursor is highlighted, with the hit point \
-                              and normal; I pushes it. The lidar in the middle casts a batch \
-                              of rays every frame and ignores the ground.",
+                              and normal; a click pushes it. The lidar in the middle casts a \
+                              batch of rays every frame and ignores the ground.",
                 camera: OrbitCamera::looking_at(Vec3::new(0.0, 1.0, 0.0), 16.0),
             },
         ))
         .add_systems(Startup, setup)
-        .add_systems(Update, (pick, lidar))
+        .add_systems(Update, (draw_hover, lidar))
         .run();
 }
 
@@ -39,6 +42,8 @@ fn setup(mut commands: Commands) {
         Transform::from_xyz(0.0, -0.25, 0.0),
         Paint(GROUND),
         Ground,
+        // Neither hovered nor blocking: the pointer sees through it.
+        Pickable::IGNORE,
     ));
     commands.spawn((
         Lidar,
@@ -56,64 +61,69 @@ fn setup(mut commands: Commands) {
             1 => Collider::sphere(0.5),
             _ => Collider::capsule(0.35, 0.6),
         };
-        commands.spawn((
-            RigidBody::Dynamic,
-            collider,
-            Transform::from_translation(position + Vec3::Y * i as f32 * 0.2),
-            Paint(palette(i)),
-        ));
+        commands
+            .spawn((
+                RigidBody::Dynamic,
+                collider,
+                Transform::from_translation(position + Vec3::Y * i as f32 * 0.2),
+                Paint(palette(i)),
+            ))
+            .observe(highlight)
+            .observe(unhighlight)
+            .observe(push);
     }
 }
 
-/// Highlights the body under the cursor and draws the hit.
-#[allow(clippy::too_many_arguments)]
-fn pick(
-    query: SpatialQuery,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform)>,
-    ground: Query<Entity, With<Ground>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mut commands: Commands,
+/// Highlights a body while the pointer is over it, with `PhysicsPickingPlugin`.
+fn highlight(
+    over: On<PointerOver>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     handles: Query<&MeshMaterial3d<StandardMaterial>>,
-    mut gizmos: Gizmos,
-    mut hovered: Local<Option<(Entity, Color)>>,
+    mut commands: Commands,
 ) {
-    let mut set_color = |entity: Entity, color: Color| -> Option<Color> {
-        let mut material = materials.get_mut(&handles.get(entity).ok()?.0)?;
-        Some(std::mem::replace(&mut material.base_color, color))
-    };
-
-    let ray = windows
-        .single()
-        .ok()
-        .and_then(Window::cursor_position)
-        .zip(cameras.single().ok())
-        .and_then(|(cursor, (camera, transform))| camera.viewport_to_world(transform, cursor).ok());
-    let filter = QueryFilter::default().excluding(ground.iter());
-    let hit = ray.and_then(|ray| {
-        query
-            .cast_ray(ray.origin, ray.direction, 100.0, &filter)
-            .map(|hit| (ray, hit))
-    });
-
-    let target = hit.map(|(_, hit)| hit.body);
-    if hovered.map(|(entity, _)| entity) != target {
-        if let Some((entity, color)) = hovered.take() {
-            set_color(entity, color);
-        }
-        if let Some(entity) = target {
-            *hovered = set_color(entity, HOVERED).map(|old| (entity, old));
-        }
+    let entity = over.entity;
+    if let Ok(handle) = handles.get(entity)
+        && let Some(mut material) = materials.get_mut(&handle.0)
+    {
+        let old = std::mem::replace(&mut material.base_color, HOVERED);
+        commands.entity(entity).insert(Highlighted(old));
     }
+}
 
-    if let Some((ray, hit)) = hit {
-        gizmos.sphere(hit.point, 0.06, Color::WHITE);
-        gizmos.arrow(hit.point, hit.point + hit.normal, Color::WHITE);
-        if keys.just_pressed(KeyCode::KeyI) {
-            commands
-                .entity(hit.body)
-                .apply_impulse(*ray.direction * 5.0);
+/// The color a highlighted body had.
+#[derive(Component)]
+struct Highlighted(Color);
+
+fn unhighlight(
+    out: On<PointerOut>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    bodies: Query<(&MeshMaterial3d<StandardMaterial>, &Highlighted)>,
+    mut commands: Commands,
+) {
+    if let Ok((handle, old)) = bodies.get(out.entity) {
+        if let Some(mut material) = materials.get_mut(&handle.0) {
+            material.base_color = old.0;
+        }
+        commands.entity(out.entity).remove::<Highlighted>();
+    }
+}
+
+/// Pushes a clicked body away from the camera.
+fn push(click: On<PointerClick>, mut commands: Commands) {
+    if let Some(normal) = click.hit.normal {
+        commands.entity(click.entity).apply_impulse(-normal * 5.0);
+    }
+}
+
+/// Draws where the mouse pointer hits the hovered body.
+fn draw_hover(hover: Res<HoverMap>, mut gizmos: Gizmos) {
+    let Some(hits) = hover.get(&PointerId::Mouse) else {
+        return;
+    };
+    for hit in hits.values() {
+        if let (Some(point), Some(normal)) = (hit.position, hit.normal) {
+            gizmos.sphere(point, 0.06, Color::WHITE);
+            gizmos.arrow(point, point + normal, Color::WHITE);
         }
     }
 }

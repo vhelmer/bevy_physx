@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 15u
+#define BPX_BRIDGE_ABI_VERSION 16u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -855,6 +855,9 @@ BpxStatus bpx_shape_set_filter(BpxShape* shape, BpxFilter filter);
 
 #define BPX_QUERY_STATIC (1u << 0)  /* hit static bodies */
 #define BPX_QUERY_DYNAMIC (1u << 1) /* hit dynamic and kinematic bodies */
+/* Raycasts and sweeps return any hit along the way instead of the closest one, which
+ * is cheaper; use it for line-of-sight tests. */
+#define BPX_QUERY_ANY_HIT (1u << 2)
 
 typedef struct BpxQueryFilter {
     /* Hits shapes whose memberships intersect the mask. */
@@ -870,6 +873,8 @@ typedef struct BpxQueryFilter {
 /* The query started inside the shape; position and normal are not meaningful. */
 #define BPX_HIT_INITIAL_OVERLAP (1u << 1)
 
+#define BPX_NO_FACE 0xFFFFFFFFu
+
 typedef struct BpxQueryHit {
     uint64_t collider; /* shape user data */
     uint64_t body;     /* actor user data */
@@ -877,6 +882,13 @@ typedef struct BpxQueryHit {
     float distance;
     BpxVec3 normal;
     uint32_t flags; /* BPX_HIT_* */
+    /* Triangle hit on a triangle mesh (in the order given to cooking) or height field,
+     * else BPX_NO_FACE. */
+    uint32_t face_index;
+    /* Barycentric coordinates of a ray hit on that triangle: the point is
+     * (1 - u - v) * v0 + u * v1 + v * v2. Zero otherwise. */
+    float u;
+    float v;
 } BpxQueryHit;
 
 typedef struct BpxRay {
@@ -905,6 +917,46 @@ bool bpx_scene_sweep(const BpxScene* scene, const BpxGeometry* geometry, BpxTran
  * set. Planes cannot be used. Copies at most `capacity` hits and returns the total. */
 uint32_t bpx_scene_overlap(const BpxScene* scene, const BpxGeometry* geometry, BpxTransform pose,
                            const BpxQueryFilter* filter, BpxQueryHit* out, uint32_t capacity);
+
+typedef struct BpxShapeCast {
+    BpxGeometry geometry;
+    BpxTransform pose;
+    BpxVec3 direction; /* unit length */
+    float max_distance;
+} BpxShapeCast;
+
+/* Closest hit of each of `count` sweeps, with the same contract as bpx_scene_raycast.
+ * An invalid sweep has no hit. */
+uint32_t bpx_scene_sweep_batch(const BpxScene* scene, const BpxShapeCast* casts, uint32_t count,
+                               const BpxQueryFilter* filter, BpxQueryHit* out);
+
+typedef struct BpxShapeOverlap {
+    BpxGeometry geometry;
+    BpxTransform pose;
+} BpxShapeOverlap;
+
+/* The overlaps of each of `count` shapes, like bpx_scene_overlap, concatenated in query
+ * order. `out_ends[i]` (count elements, always written) is the end of query i's hits
+ * in the concatenation. Copies at most `capacity` hits and returns the total. */
+uint32_t bpx_scene_overlap_batch(const BpxScene* scene, const BpxShapeOverlap* queries, uint32_t count,
+                                 const BpxQueryFilter* filter, BpxQueryHit* out, uint32_t capacity,
+                                 uint32_t* out_ends);
+
+/* Every solid shape (not a triangle mesh, height field or plane) that contains `point`,
+ * with the buffer contract of bpx_scene_overlap. */
+uint32_t bpx_scene_point_overlap(const BpxScene* scene, BpxVec3 point, const BpxQueryFilter* filter,
+                                 BpxQueryHit* out, uint32_t capacity);
+
+/* The point of `shape` closest to the world-space `point`, and their distance; a point
+ * inside the shape is its own closest point at distance 0. Height fields are not
+ * supported. The shape's actor must not be simulating. */
+BpxStatus bpx_shape_closest_point(const BpxShape* shape, BpxVec3 point, BpxVec3* out_point, float* out_distance);
+
+/* Whether `geometry` at `pose` penetrates `shape`; if so, the unit direction and depth
+ * that would move `geometry` out of it. Pairs of triangle meshes, height fields and
+ * planes are not supported. */
+bool bpx_shape_penetration(const BpxShape* shape, const BpxGeometry* geometry, BpxTransform pose,
+                           BpxVec3* out_direction, float* out_depth);
 
 /* ------------------------------------------------------------------------- */
 /* Meshes                                                                     */

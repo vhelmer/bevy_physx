@@ -6,7 +6,7 @@ use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
 use bevy::ecs::entity::{Entity, EntityHashMap, EntityHashSet};
-use bevy::math::{Isometry3d, Vec3};
+use bevy::math::{Isometry3d, Vec2, Vec3};
 
 use super::convert;
 use super::{BackendError, BroadPhase, Physics, Solver};
@@ -136,6 +136,8 @@ pub struct QueryFilterDesc<'a> {
     pub dynamic_bodies: bool,
     /// Entity bits of colliders or bodies to skip, sorted ascending.
     pub exclude: &'a [u64],
+    /// Raycasts and sweeps return any hit, not the closest.
+    pub any_hit: bool,
 }
 
 impl QueryFilterDesc<'_> {
@@ -146,6 +148,9 @@ impl QueryFilterDesc<'_> {
         }
         if self.dynamic_bodies {
             flags |= sys::BPX_QUERY_DYNAMIC;
+        }
+        if self.any_hit {
+            flags |= sys::BPX_QUERY_ANY_HIT;
         }
         debug_assert!(self.exclude.is_sorted(), "the bridge binary-searches it");
         sys::BpxQueryFilter {
@@ -185,6 +190,19 @@ pub struct QueryHit {
     pub distance: f32,
     /// The query started inside the shape; position and normal are not meaningful.
     pub initial_overlap: bool,
+    /// The triangle hit on a triangle mesh or height field.
+    pub face_index: Option<u32>,
+    /// Barycentric coordinates of a ray hit on that triangle.
+    pub barycentric: Option<Vec2>,
+}
+
+/// A shape for [`Scene::sweep_batch`]; `direction` has unit length.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeCastDesc {
+    pub geometry: Geometry,
+    pub pose: Isometry3d,
+    pub direction: Vec3,
+    pub max_distance: f32,
 }
 
 impl QueryHit {
@@ -199,6 +217,8 @@ impl QueryHit {
             normal: convert::to_vec3(hit.normal),
             distance: hit.distance,
             initial_overlap: hit.flags & sys::BPX_HIT_INITIAL_OVERLAP != 0,
+            face_index: (hit.face_index != sys::BPX_NO_FACE).then_some(hit.face_index),
+            barycentric: (hit.face_index != sys::BPX_NO_FACE).then_some(Vec2::new(hit.u, hit.v)),
         })
     }
 }
@@ -1269,6 +1289,152 @@ impl Scene {
                 )
             }
         });
+    }
+
+    /// The closest hit of each sweep, appended to `out` in order. A sweep of a plane or
+    /// an unknown mesh has no hit.
+    pub fn sweep_batch(
+        &self,
+        casts: &[ShapeCastDesc],
+        filter: &QueryFilterDesc,
+        out: &mut Vec<Option<QueryHit>>,
+    ) {
+        let invalid = sys::BpxGeometry {
+            kind: sys::BPX_GEOMETRY_PLANE,
+            ..Default::default()
+        };
+        let raw_casts: Vec<sys::BpxShapeCast> = casts
+            .iter()
+            .map(|c| sys::BpxShapeCast {
+                // Planes cannot be swept, so the bridge reports no hit.
+                geometry: self.raw_geometry(&c.geometry).unwrap_or(invalid),
+                pose: convert::pose(c.pose),
+                direction: convert::vec3(c.direction),
+                max_distance: c.max_distance,
+            })
+            .collect();
+        let mut hits = vec![sys::BpxQueryHit::default(); casts.len()];
+        let raw_filter = filter.raw();
+        // SAFETY: `self.raw` is live and queries only read it; `raw_casts` and `hits`
+        // have `casts.len()` elements; the filter's exclude list outlives the call.
+        unsafe {
+            sys::bpx_scene_sweep_batch(
+                self.raw.as_ptr(),
+                raw_casts.as_ptr(),
+                raw_casts.len() as u32,
+                &raw_filter,
+                hits.as_mut_ptr(),
+            )
+        };
+        out.extend(hits.iter().map(QueryHit::from_raw));
+    }
+
+    /// The overlaps of each shape: `out[i]` is replaced with the colliders that the
+    /// `i`th shape overlaps. Planes and unknown meshes overlap nothing.
+    pub fn overlap_batch(
+        &self,
+        shapes: &[(Geometry, Isometry3d)],
+        filter: &QueryFilterDesc,
+        out: &mut [Vec<Entity>],
+    ) {
+        let invalid = sys::BpxGeometry {
+            kind: sys::BPX_GEOMETRY_PLANE,
+            ..Default::default()
+        };
+        let queries: Vec<sys::BpxShapeOverlap> = shapes
+            .iter()
+            .map(|(geometry, pose)| sys::BpxShapeOverlap {
+                geometry: self.raw_geometry(geometry).unwrap_or(invalid),
+                pose: convert::pose(*pose),
+            })
+            .collect();
+        let raw_filter = filter.raw();
+        let mut ends = vec![0u32; queries.len()];
+        let mut hits = Vec::new();
+        collect_hits(&mut hits, |buffer, capacity| {
+            // SAFETY: `self.raw` is live and queries only read it; `queries` and `ends`
+            // have the same length; `buffer` has `capacity` elements.
+            unsafe {
+                sys::bpx_scene_overlap_batch(
+                    self.raw.as_ptr(),
+                    queries.as_ptr(),
+                    queries.len() as u32,
+                    &raw_filter,
+                    buffer,
+                    capacity,
+                    ends.as_mut_ptr(),
+                )
+            }
+        });
+        // Hits whose entities did not decode were dropped, so count by the raw ends.
+        let mut start = 0;
+        for (list, &end) in out.iter_mut().zip(&ends) {
+            list.clear();
+            let end = (end as usize).min(hits.len());
+            list.extend(hits[start.min(end)..end].iter().map(|h| h.collider));
+            start = end;
+        }
+    }
+
+    /// Every solid collider (not a triangle mesh, height field) containing `point`,
+    /// appended to `out`.
+    pub fn point_overlap(&self, point: Vec3, filter: &QueryFilterDesc, out: &mut Vec<QueryHit>) {
+        let raw_filter = filter.raw();
+        collect_hits(out, |buffer, capacity| {
+            // SAFETY: `self.raw` is live and queries only read it; `buffer` has
+            // `capacity` elements; the filter outlives the call.
+            unsafe {
+                sys::bpx_scene_point_overlap(
+                    self.raw.as_ptr(),
+                    convert::vec3(point),
+                    &raw_filter,
+                    buffer,
+                    capacity,
+                )
+            }
+        });
+    }
+
+    /// The point of `collider`'s shape closest to `point`, and their distance (0
+    /// inside). `None` without a shape or for a height field.
+    pub fn closest_point(&self, collider: Entity, point: Vec3) -> Option<(Vec3, f32)> {
+        let shape = self.shapes.get(&collider)?;
+        let (mut closest, mut distance) = (sys::BpxVec3::default(), 0.0);
+        // SAFETY: `shape.raw` is a live shape of this scene, which queries only read;
+        // the out-pointers are valid.
+        let status = unsafe {
+            sys::bpx_shape_closest_point(
+                shape.raw.as_ptr(),
+                convert::vec3(point),
+                &mut closest,
+                &mut distance,
+            )
+        };
+        (status == sys::BPX_OK).then(|| (convert::to_vec3(closest), distance))
+    }
+
+    /// The unit direction and depth that move `geometry` at `pose` out of `collider`'s
+    /// shape, if they overlap.
+    pub fn penetration(
+        &self,
+        collider: Entity,
+        geometry: &Geometry,
+        pose: Isometry3d,
+    ) -> Option<(Vec3, f32)> {
+        let shape = self.shapes.get(&collider)?;
+        let raw_geometry = self.raw_geometry(geometry).ok()?;
+        let (mut direction, mut depth) = (sys::BpxVec3::default(), 0.0);
+        // SAFETY: as in `closest_point`; `raw_geometry` is valid for the call.
+        let found = unsafe {
+            sys::bpx_shape_penetration(
+                shape.raw.as_ptr(),
+                &raw_geometry,
+                convert::pose(pose),
+                &mut direction,
+                &mut depth,
+            )
+        };
+        found.then(|| (convert::to_vec3(direction), depth))
     }
 
     /// Contact changes of the last step, with their points (see

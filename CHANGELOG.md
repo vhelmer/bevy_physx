@@ -13,12 +13,23 @@
  - `SolverIterations`, `MaxDepenetrationSpeed` and `MaxContactImpulse`
  - dynamic bodies spawned with `Sleeping` start asleep
  - `PhysicsPlugin::bounce_threshold` and `PhysicsPlugin::pcm`
+ - `SpatialQuery::cast_shapes` and `SpatialQuery::overlaps` for batches,
+   `colliders_containing_point`, `closest_point`, `penetration` and
+   `cast_ray_predicate`
+ - `face_index` in `RayHit` and `ShapeHit`, `barycentric` in `RayHit`, and
+   `QueryFilter::any_hit`
+ - `PhysicsPickingPlugin`, a `bevy_picking` backend for colliders, behind the new
+   `picking` feature; the `raycast` example uses it
 
 ### Changed
 
+ - `RayHit` and `ShapeHit` have new public fields
  - `PhysicsPlugin` has two new public fields; construct it with `..default()`
  - bridge ABI 15: shape offsets, solver properties, scene settings, convex-core
    geometry and `bpx_scene_set_actor_enabled`; joints may connect removed actors
+ - bridge ABI 16: triangle indices and barycentric coordinates in hits, any-hit
+   queries, batched sweeps and overlaps, point overlap, closest point and
+   penetration
 
 ## 0.10.0-alpha.1 - Bevy 0.20 - 2026-11-29
 

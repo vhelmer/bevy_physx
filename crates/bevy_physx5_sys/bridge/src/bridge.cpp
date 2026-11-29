@@ -2237,6 +2237,7 @@ struct QuerySetup {
         valid = f->mask != 0 && (flags.isSet(PxQueryFlag::eSTATIC) || flags.isSet(PxQueryFlag::eDYNAMIC));
         if (hasExclude) flags |= PxQueryFlag::ePREFILTER;
         if (touches) flags |= PxQueryFlag::eNO_BLOCK;
+        else if (f->flags & BPX_QUERY_ANY_HIT) flags |= PxQueryFlag::eANY_HIT;
         data = PxQueryFilterData(PxFilterData(f->mask, 0, 0, 0), flags);
     }
 
@@ -2248,7 +2249,13 @@ BpxQueryHit toHit(const PxActorShape& target) {
     out.collider = userData(target.shape->userData);
     out.body = userData(target.actor->userData);
     out.flags = BPX_HIT_FOUND;
+    out.face_index = BPX_NO_FACE;
     return out;
+}
+
+bool hasTriangles(const PxShape& shape) {
+    const PxGeometryType::Enum type = shape.getGeometry().getType();
+    return type == PxGeometryType::eTRIANGLEMESH || type == PxGeometryType::eHEIGHTFIELD;
 }
 
 BpxQueryHit toHit(const PxActorShape& target, const PxLocationHit& hit) {
@@ -2257,12 +2264,30 @@ BpxQueryHit toHit(const PxActorShape& target, const PxLocationHit& hit) {
     out.normal = BpxVec3{hit.normal.x, hit.normal.y, hit.normal.z};
     out.distance = hit.distance;
     if (hit.hadInitialOverlap()) out.flags |= BPX_HIT_INITIAL_OVERLAP;
+    // Convex meshes report polygon indices, which are not triangles.
+    if (hit.flags.isSet(PxHitFlag::eFACE_INDEX) && hasTriangles(*target.shape)) out.face_index = hit.faceIndex;
+    // Cooking reorders mesh triangles; report the index in the original order.
+    const PxGeometry& geometry = target.shape->getGeometry();
+    if (out.face_index != BPX_NO_FACE && geometry.getType() == PxGeometryType::eTRIANGLEMESH) {
+        const PxTriangleMesh* mesh = static_cast<const PxTriangleMeshGeometry&>(geometry).triangleMesh;
+        const PxU32* remap = mesh->getTrianglesRemap();
+        if (remap != nullptr && out.face_index < mesh->getNbTriangles()) out.face_index = remap[out.face_index];
+    }
     return out;
 }
 
 BpxQueryHit toHit(const PxOverlapHit& hit) { return toHit(static_cast<const PxActorShape&>(hit)); }
-BpxQueryHit toHit(const PxRaycastHit& hit) { return toHit(hit, hit); }
+BpxQueryHit toHit(const PxRaycastHit& hit) {
+    BpxQueryHit out = toHit(hit, hit);
+    if (out.face_index != BPX_NO_FACE && hit.flags.isSet(PxHitFlag::eUV)) {
+        out.u = hit.u;
+        out.v = hit.v;
+    }
+    return out;
+}
 BpxQueryHit toHit(const PxSweepHit& hit) { return toHit(hit, hit); }
+
+const PxHitFlags RAY_HIT_FLAGS = PxHitFlag::eDEFAULT | PxHitFlag::eUV;
 
 // Collects every touching hit, however many there are.
 template <typename Hit>
@@ -2277,12 +2302,17 @@ public:
         return true;
     }
 
-    // Copies the hits, including any PhysX left in the buffer, and returns the total.
-    uint32_t copy(BpxQueryHit* out, uint32_t capacity) {
+    // Moves hits PhysX left in the buffer into `hits`.
+    void flush() {
         if (this->nbTouches > 0) {
             processTouches(buffer, this->nbTouches);
             this->nbTouches = 0;
         }
+    }
+
+    // Copies the hits, including any PhysX left in the buffer, and returns the total.
+    uint32_t copy(BpxQueryHit* out, uint32_t capacity) {
+        flush();
         const uint32_t total = static_cast<uint32_t>(hits.size());
         if (out != nullptr) {
             const uint32_t n = total < capacity ? total : capacity;
@@ -2318,7 +2348,7 @@ extern "C" uint32_t bpx_scene_raycast(const BpxScene* scene, const BpxRay* rays,
         const BpxRay& ray = rays[i];
         if (!setup.valid || !validRay(ray)) continue;
         PxRaycastBuffer hit;
-        if (scene->scene->raycast(toPx(ray.origin), toPx(ray.direction), ray.max_distance, hit, PxHitFlag::eDEFAULT,
+        if (scene->scene->raycast(toPx(ray.origin), toPx(ray.direction), ray.max_distance, hit, RAY_HIT_FLAGS,
                                   setup.data, setup.callback()) &&
             hit.hasBlock) {
             out[i] = toHit(hit.block);
@@ -2334,31 +2364,52 @@ extern "C" uint32_t bpx_scene_raycast_all(const BpxScene* scene, const BpxRay* r
     QuerySetup setup(scene, filter, true);
     if (!setup.valid) return 0;
     CollectAll<PxRaycastHit> hits;
-    scene->scene->raycast(toPx(ray->origin), toPx(ray->direction), ray->max_distance, hits, PxHitFlag::eDEFAULT,
+    scene->scene->raycast(toPx(ray->origin), toPx(ray->direction), ray->max_distance, hits, RAY_HIT_FLAGS,
                           setup.data, setup.callback());
     return hits.copy(out, capacity);
 }
+
+namespace {
+
+bool sweepOne(const BpxScene& scene, QuerySetup& setup, const BpxGeometry* geometry, BpxTransform pose,
+              BpxVec3 direction, float max_distance, BpxQueryHit& out) {
+    out = BpxQueryHit{};
+    out.face_index = BPX_NO_FACE;
+    PxGeometryHolder holder;
+    if (!setup.valid || !queryGeometry(geometry, pose, holder) || !isFinite(direction) ||
+        !toPx(direction).isNormalized() || !isFinite(max_distance) || max_distance < 0.0f) {
+        return false;
+    }
+    PxSweepBuffer hit;
+    if (!scene.scene->sweep(holder.any(), toPx(pose), toPx(direction), max_distance, hit, PxHitFlag::eDEFAULT,
+                            setup.data, setup.callback()) ||
+        !hit.hasBlock) {
+        return false;
+    }
+    out = toHit(hit.block);
+    return true;
+}
+
+}  // namespace
 
 extern "C" bool bpx_scene_sweep(const BpxScene* scene, const BpxGeometry* geometry, BpxTransform pose,
                                 BpxVec3 direction, float max_distance, const BpxQueryFilter* filter,
                                 BpxQueryHit* out) {
     if (scene == nullptr || out == nullptr) return false;
-    *out = BpxQueryHit{};
-    PxGeometryHolder holder;
-    if (!queryGeometry(geometry, pose, holder) || !isFinite(direction) || !toPx(direction).isNormalized() ||
-        !isFinite(max_distance) || max_distance < 0.0f) {
-        return false;
-    }
     QuerySetup setup(scene, filter, false);
-    if (!setup.valid) return false;
-    PxSweepBuffer hit;
-    if (!scene->scene->sweep(holder.any(), toPx(pose), toPx(direction), max_distance, hit, PxHitFlag::eDEFAULT,
-                             setup.data, setup.callback()) ||
-        !hit.hasBlock) {
-        return false;
+    return sweepOne(*scene, setup, geometry, pose, direction, max_distance, *out);
+}
+
+extern "C" uint32_t bpx_scene_sweep_batch(const BpxScene* scene, const BpxShapeCast* casts, uint32_t count,
+                                          const BpxQueryFilter* filter, BpxQueryHit* out) {
+    if (scene == nullptr || (count > 0 && (casts == nullptr || out == nullptr))) return 0;
+    QuerySetup setup(scene, filter, false);
+    uint32_t found = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const BpxShapeCast& c = casts[i];
+        if (sweepOne(*scene, setup, &c.geometry, c.pose, c.direction, c.max_distance, out[i])) ++found;
     }
-    *out = toHit(hit.block);
-    return true;
+    return found;
 }
 
 extern "C" uint32_t bpx_scene_overlap(const BpxScene* scene, const BpxGeometry* geometry, BpxTransform pose,
@@ -2371,6 +2422,127 @@ extern "C" uint32_t bpx_scene_overlap(const BpxScene* scene, const BpxGeometry* 
     CollectAll<PxOverlapHit> hits;
     scene->scene->overlap(holder.any(), toPx(pose), hits, setup.data, setup.callback());
     return hits.copy(out, capacity);
+}
+
+extern "C" uint32_t bpx_scene_overlap_batch(const BpxScene* scene, const BpxShapeOverlap* queries, uint32_t count,
+                                            const BpxQueryFilter* filter, BpxQueryHit* out, uint32_t capacity,
+                                            uint32_t* out_ends) {
+    if (scene == nullptr || (count > 0 && (queries == nullptr || out_ends == nullptr))) return 0;
+    QuerySetup setup(scene, filter, true);
+    CollectAll<PxOverlapHit> hits;
+    for (uint32_t i = 0; i < count; ++i) {
+        PxGeometryHolder holder;
+        if (setup.valid && queryGeometry(&queries[i].geometry, queries[i].pose, holder)) {
+            scene->scene->overlap(holder.any(), toPx(queries[i].pose), hits, setup.data, setup.callback());
+            hits.flush();
+        }
+        out_ends[i] = static_cast<uint32_t>(hits.hits.size());
+    }
+    return hits.copy(out, capacity);
+}
+
+namespace {
+
+// Squared distance from `point` to the shape, 0 inside, or a negative value if the
+// geometry is not supported. Writes the closest point when the distance is positive.
+PxReal shapePointDistance(const PxShape& shape, const PxTransform& pose, const PxVec3& point, PxVec3* closest) {
+    const PxGeometry& geometry = shape.getGeometry();
+    switch (geometry.getType()) {
+        case PxGeometryType::ePLANE: {
+            // The solid side of a plane is x <= 0 in its frame.
+            const PxVec3 local = pose.transformInv(point);
+            if (local.x <= 0.0f) return 0.0f;
+            if (closest != nullptr) *closest = pose.transform(PxVec3(0.0f, local.y, local.z));
+            return local.x * local.x;
+        }
+        case PxGeometryType::eHEIGHTFIELD: return -1.0f;
+        default: return PxGeometryQuery::pointDistance(point, geometry, pose, closest);
+    }
+}
+
+// Every overlap hit, with its shape and actor.
+class CollectOverlaps final : public PxHitCallback<PxOverlapHit> {
+public:
+    std::vector<PxOverlapHit> hits;
+
+    CollectOverlaps() : PxHitCallback<PxOverlapHit>(buffer, 64) {}
+
+    PxAgain processTouches(const PxOverlapHit* touches, PxU32 count) override {
+        hits.insert(hits.end(), touches, touches + count);
+        return true;
+    }
+
+    void flush() {
+        if (this->nbTouches > 0) {
+            processTouches(buffer, this->nbTouches);
+            this->nbTouches = 0;
+        }
+    }
+
+private:
+    PxOverlapHit buffer[64];
+};
+
+}  // namespace
+
+extern "C" uint32_t bpx_scene_point_overlap(const BpxScene* scene, BpxVec3 point, const BpxQueryFilter* filter,
+                                            BpxQueryHit* out, uint32_t capacity) {
+    if (scene == nullptr || !isFinite(point)) return 0;
+    QuerySetup setup(scene, filter, true);
+    if (!setup.valid) return 0;
+    // Candidates from a tiny sphere, then an exact test against each shape.
+    const PxVec3 p = toPx(point);
+    CollectOverlaps candidates;
+    scene->scene->overlap(PxSphereGeometry(1e-4f * scene->owner->scale.length), PxTransform(p), candidates,
+                          setup.data, setup.callback());
+    candidates.flush();
+    uint32_t total = 0;
+    for (const PxOverlapHit& hit : candidates.hits) {
+        const PxGeometryType::Enum type = hit.shape->getGeometry().getType();
+        if (type == PxGeometryType::eTRIANGLEMESH || type == PxGeometryType::eHEIGHTFIELD) continue;
+        if (shapePointDistance(*hit.shape, PxShapeExt::getGlobalPose(*hit.shape, *hit.actor), p, nullptr) != 0.0f) {
+            continue;
+        }
+        if (out != nullptr && total < capacity) out[total] = toHit(hit);
+        ++total;
+    }
+    return total;
+}
+
+extern "C" BpxStatus bpx_shape_closest_point(const BpxShape* shape, BpxVec3 point, BpxVec3* out_point,
+                                            float* out_distance) {
+    if (shape == nullptr || out_point == nullptr || out_distance == nullptr || !isFinite(point)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    const PxShape& s = *reinterpret_cast<const PxShape*>(shape);
+    const PxRigidActor* actor = s.getActor();
+    if (actor == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    const PxVec3 p = toPx(point);
+    PxVec3 closest = p;
+    const PxReal squared = shapePointDistance(s, PxShapeExt::getGlobalPose(s, *actor), p, &closest);
+    if (!(squared >= 0.0f)) return BPX_ERR_INVALID_ARGUMENT;
+    if (squared == 0.0f) closest = p;
+    *out_point = BpxVec3{closest.x, closest.y, closest.z};
+    *out_distance = PxSqrt(squared);
+    return BPX_OK;
+}
+
+extern "C" bool bpx_shape_penetration(const BpxShape* shape, const BpxGeometry* geometry, BpxTransform pose,
+                                      BpxVec3* out_direction, float* out_depth) {
+    if (shape == nullptr || out_direction == nullptr || out_depth == nullptr) return false;
+    const PxShape& s = *reinterpret_cast<const PxShape*>(shape);
+    const PxRigidActor* actor = s.getActor();
+    PxGeometryHolder holder;
+    if (actor == nullptr || !queryGeometry(geometry, pose, holder)) return false;
+    PxVec3 direction;
+    PxReal depth = 0.0f;
+    if (!PxGeometryQuery::computePenetration(direction, depth, holder.any(), toPx(pose), s.getGeometry(),
+                                             PxShapeExt::getGlobalPose(s, *actor))) {
+        return false;
+    }
+    *out_direction = BpxVec3{direction.x, direction.y, direction.z};
+    *out_depth = depth;
+    return true;
 }
 
 // ---------------------------------------------------------------------------

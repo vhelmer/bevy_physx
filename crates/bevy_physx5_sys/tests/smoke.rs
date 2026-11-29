@@ -451,6 +451,17 @@ fn spawn(
     user_data: u64,
     shape: BpxShapeDesc,
 ) -> *mut BpxActor {
+    spawn_with_shape(scene, body_type, pose, user_data, shape).0
+}
+
+/// Creates an actor with one shape; returns the actor and the shape.
+fn spawn_with_shape(
+    scene: *mut BpxScene,
+    body_type: u32,
+    pose: BpxTransform,
+    user_data: u64,
+    shape: BpxShapeDesc,
+) -> (*mut BpxActor, *mut BpxShape) {
     let desc = BpxActorDesc {
         body_type,
         pose,
@@ -466,7 +477,7 @@ fn spawn(
             "shape",
         );
     }
-    actor
+    (actor, raw_shape)
 }
 
 fn contact_events(scene: *mut BpxScene) -> (Vec<BpxContactEvent>, Vec<BpxContactPoint>) {
@@ -645,7 +656,8 @@ fn check_queries(scene: *mut BpxScene, material: *mut BpxMaterial) {
     let ground = spawn(scene, BPX_BODY_STATIC, at(200.0, -0.5), 500, ground_shape);
     let mut crate_shape = shape([0.5, 0.5, 0.5], 2);
     crate_shape.user_data = 601;
-    let crate_ = spawn(scene, BPX_BODY_KINEMATIC, at(203.0, 0.5), 600, crate_shape);
+    let (crate_, crate_raw) =
+        spawn_with_shape(scene, BPX_BODY_KINEMATIC, at(203.0, 0.5), 600, crate_shape);
     // Queries see the scene after a step.
     // SAFETY: `scene` is live.
     unsafe { assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "query step") };
@@ -765,6 +777,124 @@ fn check_queries(scene: *mut BpxScene, material: *mut BpxMaterial) {
     let mut overlapping: Vec<_> = out[..n as usize].iter().map(|h| h.collider).collect();
     overlapping.sort_unstable();
     assert_eq!(overlapping, [501, 601]);
+    assert!(hits[..2].iter().all(|h| h.face_index == BPX_NO_FACE));
+
+    // Any-hit raycasts still find something, but not necessarily the closest.
+    let any = BpxQueryFilter {
+        flags: BPX_QUERY_STATIC | BPX_QUERY_DYNAMIC | BPX_QUERY_ANY_HIT,
+        ..all(!0)
+    };
+    assert_ne!(only(&any), 0);
+
+    // A batch of sweeps matches single sweeps; the invalid one has no hit.
+    let cast = |x: f32, geometry| BpxShapeCast {
+        geometry,
+        pose: at(x, 5.0),
+        direction: rays[1].direction,
+        max_distance: 10.0,
+    };
+    let casts = [cast(203.0, sphere), cast(200.0, sphere), cast(203.0, plane)];
+    let mut swept = [BpxQueryHit::default(); 3];
+    // SAFETY: `scene` is live; `casts` and `swept` have three elements.
+    let found =
+        unsafe { bpx_scene_sweep_batch(scene, casts.as_ptr(), 3, &all(!0), swept.as_mut_ptr()) };
+    assert_eq!(found, 2);
+    assert_eq!((swept[0].collider, swept[1].collider), (601, 501));
+    assert!((swept[0].distance - 3.0).abs() < 1e-3, "{:?}", swept[0]);
+    assert_eq!(swept[2].flags & BPX_HIT_FOUND, 0);
+
+    // A batch of overlaps: the crate and ground, nothing, then the ground only.
+    let queries = [
+        BpxShapeOverlap {
+            geometry: sphere,
+            pose: at(203.0, 0.5),
+        },
+        BpxShapeOverlap {
+            geometry: sphere,
+            pose: at(203.0, 20.0),
+        },
+        BpxShapeOverlap {
+            geometry: sphere,
+            pose: at(196.0, 0.0),
+        },
+    ];
+    let mut ends = [u32::MAX; 3];
+    // SAFETY: `scene` is live; count first with a null buffer, then copy.
+    let batch = unsafe {
+        let n = bpx_scene_overlap_batch(
+            scene,
+            queries.as_ptr(),
+            3,
+            &all(!0),
+            ptr::null_mut(),
+            0,
+            ends.as_mut_ptr(),
+        );
+        let mut out = vec![BpxQueryHit::default(); n as usize];
+        bpx_scene_overlap_batch(
+            scene,
+            queries.as_ptr(),
+            3,
+            &all(!0),
+            out.as_mut_ptr(),
+            n,
+            ends.as_mut_ptr(),
+        );
+        out
+    };
+    assert_eq!(ends, [2, 2, 3]);
+    assert_eq!(batch[2].collider, 501);
+
+    // Points inside the crate and inside the ground.
+    let contains = |p: BpxVec3| {
+        let mut out = [BpxQueryHit::default(); 4];
+        // SAFETY: `scene` is live; `out` has four elements.
+        let n = unsafe { bpx_scene_point_overlap(scene, p, &all(!0), out.as_mut_ptr(), 4) };
+        let mut found: Vec<_> = out[..n as usize].iter().map(|h| h.collider).collect();
+        found.sort_unstable();
+        found
+    };
+    let p = |x, y, z| BpxVec3 { x, y, z };
+    assert_eq!(contains(p(203.0, 0.5, 0.0)), [601]);
+    assert_eq!(contains(p(200.0, -0.5, 0.0)), [501]);
+    assert_eq!(contains(p(203.0, 0.5, 0.6)), Vec::<u64>::new());
+
+    // The closest point on the crate, and a point inside it.
+    let (mut closest, mut distance) = (p(0.0, 0.0, 0.0), -1.0);
+    // SAFETY: `crate_raw` is a live shape of a live actor; valid out-pointers.
+    unsafe {
+        assert_ok(
+            bpx_shape_closest_point(crate_raw, p(206.0, 0.5, 0.0), &mut closest, &mut distance),
+            "closest point",
+        );
+        assert!((closest.x - 203.5).abs() < 1e-4 && (distance - 2.5).abs() < 1e-4);
+        assert_ok(
+            bpx_shape_closest_point(crate_raw, p(203.1, 0.5, 0.0), &mut closest, &mut distance),
+            "closest point inside",
+        );
+        assert_eq!((closest.x, distance), (203.1, 0.0));
+    }
+
+    // A unit sphere centred 0.5 above the crate's top penetrates it by 0.5.
+    let (mut direction, mut depth) = (p(0.0, 0.0, 0.0), 0.0);
+    // SAFETY: as above.
+    unsafe {
+        assert!(bpx_shape_penetration(
+            crate_raw,
+            &sphere,
+            at(203.0, 1.5),
+            &mut direction,
+            &mut depth
+        ));
+        assert!((direction.y - 1.0).abs() < 1e-3 && (depth - 0.5).abs() < 1e-3);
+        assert!(!bpx_shape_penetration(
+            crate_raw,
+            &sphere,
+            at(203.0, 5.0),
+            &mut direction,
+            &mut depth
+        ));
+    }
 
     // SAFETY: each actor is released once.
     unsafe {
@@ -948,6 +1078,35 @@ fn check_meshes(
     // SAFETY: live actor.
     let y = unsafe { bpx_actor_get_pose(cube) }.translation.y;
     assert!((y - 1.0).abs() < 0.05, "the cube rests on the floor: {y}");
+
+    // Ray hits on triangles report the triangle and barycentric coordinates.
+    let down = |x: f32, z: f32| BpxRay {
+        origin: v(x, 5.0, z),
+        direction: v(0.0, -1.0, 0.0),
+        max_distance: 10.0,
+    };
+    let rays = [down(297.0, 5.0), down(303.0, -5.0), down(305.5, 0.5)];
+    let mut hits = [BpxQueryHit::default(); 3];
+    let filter = BpxQueryFilter {
+        mask: !0,
+        flags: BPX_QUERY_STATIC,
+        exclude: ptr::null(),
+        exclude_count: 0,
+    };
+    // SAFETY: `scene` is live; `rays` and `hits` have three elements.
+    let found = unsafe { bpx_scene_raycast(scene, rays.as_ptr(), 3, &filter, hits.as_mut_ptr()) };
+    assert_eq!(found, 3);
+    assert_eq!(hits[0].collider, 0);
+    let faces = [hits[0].face_index, hits[1].face_index];
+    assert!(faces == [1, 0] || faces == [0, 1], "{faces:?}");
+    for hit in hits {
+        assert_ne!(hit.face_index, BPX_NO_FACE, "{hit:?}");
+        assert!(
+            hit.u >= 0.0 && hit.v >= 0.0 && hit.u + hit.v <= 1.0,
+            "{hit:?}"
+        );
+    }
+    assert_eq!(hits[2].flags & BPX_HIT_FOUND, BPX_HIT_FOUND);
 
     // Shapes keep their meshes alive after the creator's references are released.
     // SAFETY: each reference and actor is released once.

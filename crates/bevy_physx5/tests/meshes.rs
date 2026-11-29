@@ -353,3 +353,67 @@ fn collider_constructors_build_colliders_from_render_meshes() {
     step(&mut app, 128);
     assert!((translation(&app, cube).y - 0.5).abs() < 0.02);
 }
+
+#[test]
+fn ray_hits_on_meshes_report_the_triangle() {
+    let mut app = app();
+    // A strip of four triangles along X, given in an order cooking may change.
+    let vertices: Vec<Vec3> = (0..=4)
+        .flat_map(|i| [Vec3::new(i as f32, 0.0, 0.0), Vec3::new(i as f32, 0.0, 1.0)])
+        .collect();
+    let triangles = vec![[2, 3, 5], [0, 1, 3], [6, 7, 9], [4, 5, 7]];
+    let mesh = add(
+        &mut app,
+        ColliderMesh::triangles(vertices.clone(), triangles.clone()),
+    );
+    let floor = spawn(&mut app, Collider::mesh(mesh));
+    let field = add(
+        &mut app,
+        ColliderMesh::height_field(3, 3, vec![0.0; 9], Vec2::splat(2.0)),
+    );
+    let terrain = spawn(
+        &mut app,
+        (Collider::mesh(field), Transform::from_xyz(10.0, 0.0, 0.0)),
+    );
+    wait_for(&mut app, &[floor, terrain]);
+    step(&mut app, 1);
+
+    let cast = |app: &mut App, x: f32, z: f32| {
+        app.world_mut()
+            .run_system_once(move |q: SpatialQuery| {
+                q.cast_ray(
+                    Vec3::new(x, 1.0, z),
+                    Dir3::NEG_Y,
+                    10.0,
+                    &QueryFilter::default(),
+                )
+            })
+            .expect("the query system runs")
+            .expect("a hit")
+    };
+    // Each triangle covers the half of its unit square where z > x - floor(x).
+    for (x, z) in [(0.2, 0.7), (0.4, 0.9), (1.3, 0.9), (3.6, 0.95), (2.5, 0.8)] {
+        let hit = cast(&mut app, x, z);
+        assert_eq!(hit.collider, floor);
+        let index = hit.face_index.expect("a triangle") as usize;
+        let [a, b, c] = triangles[index].map(|i| vertices[i as usize]);
+        let uv = hit.barycentric.expect("barycentric coordinates");
+        let point = (1.0 - uv.x - uv.y) * a + uv.x * b + uv.y * c;
+        assert!(point.distance(hit.point) < 1e-4, "{point} vs {hit:?}");
+    }
+    let hit = cast(&mut app, 10.3, 0.4);
+    assert_eq!(hit.collider, terrain);
+    assert!(hit.face_index.is_some() && hit.barycentric.is_some());
+    // Primitives have no triangles.
+    let ground = spawn(
+        &mut app,
+        (
+            Collider::cuboid(4.0, 1.0, 4.0),
+            Transform::from_xyz(-10.0, -0.5, 0.0),
+        ),
+    );
+    step(&mut app, 1);
+    let hit = cast(&mut app, -10.0, 0.0);
+    assert_eq!(hit.collider, ground);
+    assert_eq!((hit.face_index, hit.barycentric), (None, None));
+}
