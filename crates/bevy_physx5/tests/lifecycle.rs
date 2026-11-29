@@ -94,10 +94,10 @@ fn apps_release_their_physx_objects() {
         churn(&mut first, physics, &baseline);
         joint_churn(&mut second, physics, &baseline);
     }
-    {
+    for pre_cooked in [false, true] {
         // Dropped with meshes still alive.
         let mut app = mesh_app();
-        mesh_churn(&mut app, physics, &baseline);
+        mesh_churn(&mut app, physics, &baseline, pre_cooked);
     }
     {
         let mut app = weightless_app();
@@ -362,19 +362,36 @@ fn mesh_counts(physics: *mut sys::BpxPhysics, baseline: &sys::BpxObjectCounts) -
 }
 
 /// Meshes live while their asset or a shape uses them.
-fn mesh_churn(app: &mut App, physics: *mut sys::BpxPhysics, baseline: &sys::BpxObjectCounts) {
+fn mesh_churn(
+    app: &mut App,
+    physics: *mut sys::BpxPhysics,
+    baseline: &sys::BpxObjectCounts,
+    pre_cooked: bool,
+) {
+    let gpu = stats(app).gpu_active;
     let mut assets = app.world_mut().resource_mut::<Assets<ColliderMesh>>();
-    let hull = assets.add(ColliderMesh::convex_hull([
+    let mut add = |source: ColliderMesh| {
+        let mesh = if pre_cooked {
+            source
+                .cook(MeshCookingSettings { gpu, ..default() })
+                .unwrap()
+                .into()
+        } else {
+            source
+        };
+        assets.add(mesh)
+    };
+    let hull = add(ColliderMesh::convex_hull([
         Vec3::ZERO,
         Vec3::X,
         Vec3::Y,
         Vec3::Z,
     ]));
-    let floor = assets.add(ColliderMesh::triangles(
+    let floor = add(ColliderMesh::triangles(
         [Vec3::ZERO, Vec3::X, Vec3::Z],
         [[0, 2, 1]],
     ));
-    let field = assets.add(ColliderMesh::height_field(2, 2, [0.0; 4], Vec2::ONE));
+    let field = add(ColliderMesh::height_field(2, 2, [0.0; 4], Vec2::ONE));
 
     let mut colliders = Vec::new();
     for i in 0..10 {

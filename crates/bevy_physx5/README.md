@@ -62,6 +62,38 @@ to confirm recording. Use a native `debug`, `checked` or `profile` SDK build.
 Import the completed file in a compatible
 [NVIDIA OmniPVD viewer](https://nvidia-omniverse.github.io/PhysX/ovphysx/0.8.0/tutorials/omnipvd_recording.html#capture-format-and-compatibility).
 
+## Pre-cooked mesh colliders
+
+Cook convex hulls, triangle meshes and height fields during an asset build.
+Store the output in a file and add the decoded mesh to `Assets<ColliderMesh>`
+when the game starts. PhysX installs the prepared mesh in the physics schedule
+without starting a cooking task.
+
+```rust,no_run
+use bevy::prelude::*;
+use bevy_physx5::prelude::*;
+
+fn bake(source: &ColliderMesh, plugin: &PhysicsPlugin) -> Result<(), Box<dyn std::error::Error>> {
+    let cooked = source.cook(MeshCookingSettings::from(plugin))?;
+    std::fs::write("terrain.bpxmesh", cooked.to_bytes())?;
+    Ok(())
+}
+
+fn terrain(assets: &mut Assets<ColliderMesh>) -> Result<Collider, Box<dyn std::error::Error>> {
+    let bytes = std::fs::read("terrain.bpxmesh")?;
+    // SAFETY: This packaged asset was produced by our trusted build pipeline.
+    let mesh = unsafe { CookedColliderMesh::from_bytes(&bytes) }?;
+    Ok(Collider::Mesh(assets.add(mesh)))
+}
+```
+
+Rebuild these files when the PhysX SDK revision, target platform or cooking
+scales change. A scene using CUDA requires the extra GPU data in convex and
+triangle meshes. `MeshCookingSettings::from(&plugin)` requests that data when
+the plugin selects `GpuMode::Auto` or `GpuMode::Required`. Height fields use the
+same prepared samples for both backends. Import only files from a trusted
+pipeline. The checksum detects accidental corruption.
+
 ## Quick start
 
 ```rust,no_run

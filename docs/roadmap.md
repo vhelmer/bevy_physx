@@ -114,6 +114,8 @@ that milestone reaches its exit criteria. The target design is in
   swept CCD on CPU and standard CUDA, plus pair exclusions with Direct GPU.
   The optional `omni-pvd` feature records scenes to an `.ovd` file from startup.
   The `articulation` example can record a swinging chain for inspection.
+  `CookedColliderMesh` lets an asset build persist convex, triangle and height-field
+  data and install it in Bevy without runtime cooking.
 
 ## Later and research
 

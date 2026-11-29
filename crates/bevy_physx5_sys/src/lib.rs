@@ -22,6 +22,9 @@ pub use bindings::*;
 /// Version of the vendored PhysX SDK, as recorded in `physx/version.txt`.
 pub const PHYSX_SDK_VERSION: &str = "5.13.0";
 
+/// Build identifier of the vendored PhysX SDK, including its source revision.
+pub const PHYSX_SDK_BUILD_ID: &str = include_str!("../physx/version.txt");
+
 /// Returns `(major, minor, bugfix)` decoded from a `PX_PHYSICS_VERSION` value.
 pub const fn decode_physx_version(version: u32) -> (u32, u32, u32) {
     (version >> 24, (version >> 16) & 0xff, (version >> 8) & 0xff)

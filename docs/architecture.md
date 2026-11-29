@@ -312,8 +312,10 @@ holds `Res<PhysicsBackend>`, and systems using it run in parallel with each othe
 - **Cooking.** `ColliderMesh` assets are cooked on `AsyncComputeTaskPool`, and the
   PhysX meshes are created on the main thread in `Prepare` (ADR 0007). A collider
   waits without an error until its mesh exists. Triangle meshes and height fields are
-  for static and kinematic bodies only. Cooked data can later be serialized and
-  cached.
+  for static and kinematic bodies only. Assets from a compatible
+  `CookedColliderMesh` skip the cooking task and go through the same native mesh
+  ownership path. The file format and trust requirements are recorded in
+  [ADR 0015](adr/0015-persistent-cooked-meshes.md).
 
 ## Platform support
 

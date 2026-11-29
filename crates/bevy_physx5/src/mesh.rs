@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use bevy::asset::{AssetEvent, AssetId};
 use bevy::mesh::{Indices, Mesh, Mesh3d, PrimitiveTopology, VertexAttributeValues};
-use bevy::platform::collections::HashMap;
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on};
 
-use crate::backend::{CookedMesh, MeshInfo, MeshKind, Physics};
+use crate::backend::{CookedMesh, MeshInfo, MeshKind, Physics, Scene};
 use crate::sync::PendingChanges;
-use crate::{Collider, PhysicsBackend};
+use crate::{Collider, CookedColliderMesh, MeshCookingError, MeshCookingSettings, PhysicsBackend};
 
 /// Collision geometry made from vertices, used through [`Collider::Mesh`].
 ///
@@ -19,6 +19,9 @@ use crate::{Collider, PhysicsBackend};
 /// [`AsyncComputeTaskPool`]; colliders using it are built once cooking finishes, and
 /// rebuilt when the asset changes. A mesh that cannot be cooked gives its colliders a
 /// [`PhysicsError`](crate::PhysicsError).
+///
+/// Assets made from a [`CookedColliderMesh`] are installed in the next physics step
+/// that receives their asset event.
 ///
 /// Mesh colliders need Bevy's `AssetPlugin`, which `DefaultPlugins` include.
 #[derive(Asset, TypePath, Debug, Clone, PartialEq)]
@@ -41,6 +44,7 @@ enum MeshData {
         heights: Vec<f32>,
         size: Vec2,
     },
+    Cooked(CookedColliderMesh),
 }
 
 /// The kinds of [`ColliderMesh`].
@@ -120,11 +124,49 @@ impl ColliderMesh {
         }
     }
 
+    /// The collision geometry represented by this asset.
     pub fn kind(&self) -> ColliderMeshKind {
-        match self.data {
+        match &self.data {
             MeshData::ConvexHull { .. } => ColliderMeshKind::ConvexHull,
             MeshData::Triangles { .. } => ColliderMeshKind::Triangles,
             MeshData::HeightField { .. } => ColliderMeshKind::HeightField,
+            MeshData::Cooked(cooked) => cooked.kind(),
+        }
+    }
+
+    /// Cooks this collider for persistent storage with the given settings.
+    ///
+    /// This runs synchronously. Use it in an asset build or on a background worker.
+    /// If a PhysX app is already running in this process, its tolerances must match
+    /// the requested settings. Already cooked assets can be reused with compatible
+    /// settings.
+    pub fn cook(
+        &self,
+        settings: MeshCookingSettings,
+    ) -> Result<CookedColliderMesh, MeshCookingError> {
+        if !settings.is_valid() {
+            return Err(MeshCookingError::InvalidSettings);
+        }
+        let tolerances = settings.tolerances();
+        if let MeshData::Cooked(cooked) = &self.data {
+            cooked.data_for(tolerances, settings.gpu)?;
+            return Ok(cooked.clone());
+        }
+        let physics = Physics::acquire(tolerances).map_err(|error| {
+            MeshCookingError::CookingFailed(format!(
+                "cannot initialize PhysX for mesh cooking: {error}"
+            ))
+        })?;
+        cook(&physics, &self.data, settings.gpu)
+            .map(|cooked| CookedColliderMesh::new(cooked, settings))
+            .map_err(MeshCookingError::CookingFailed)
+    }
+}
+
+impl From<CookedColliderMesh> for ColliderMesh {
+    fn from(cooked: CookedColliderMesh) -> Self {
+        Self {
+            data: MeshData::Cooked(cooked),
         }
     }
 }
@@ -189,10 +231,12 @@ fn cook(physics: &Physics, data: &MeshData, gpu: bool) -> Result<CookedMesh, Str
                     "a height field needs at least 2 x 2 heights, got {rows} x {columns}"
                 ));
             }
-            if heights.len() as u64 != u64::from(*rows) * u64::from(*columns) {
+            let sample_count = rows
+                .checked_mul(*columns)
+                .ok_or("height field has too many samples")?;
+            if heights.len() != sample_count as usize {
                 return Err(format!(
-                    "a {rows} x {columns} height field needs {} heights, got {}",
-                    u64::from(*rows) * u64::from(*columns),
+                    "a {rows} x {columns} height field needs {sample_count} heights, got {}",
                     heights.len()
                 ));
             }
@@ -208,6 +252,10 @@ fn cook(physics: &Physics, data: &MeshData, gpu: bool) -> Result<CookedMesh, Str
             } else {
                 1.0
             };
+            let spacing = *size / Vec2::new((*rows - 1) as f32, (*columns - 1) as f32);
+            if height_scale == 0.0 || spacing.min_element() == 0.0 {
+                return Err("height field scale underflowed to zero".into());
+            }
             Ok(CookedMesh::HeightField {
                 rows: *rows,
                 columns: *columns,
@@ -217,15 +265,12 @@ fn cook(physics: &Physics, data: &MeshData, gpu: bool) -> Result<CookedMesh, Str
                     .collect(),
                 info: MeshInfo {
                     kind: MeshKind::HeightField,
-                    scale: Vec3::new(
-                        size.x / (*rows - 1) as f32,
-                        height_scale,
-                        size.y / (*columns - 1) as f32,
-                    ),
+                    scale: Vec3::new(spacing.x, height_scale, spacing.y),
                     offset: Vec3::new(-size.x / 2.0, 0.0, -size.y / 2.0),
                 },
             })
         }
+        MeshData::Cooked(_) => unreachable!("cooked meshes are installed directly"),
     }
 }
 
@@ -241,6 +286,34 @@ impl MeshCooking {
     pub(crate) fn failure(&self, id: AssetId<ColliderMesh>) -> Option<&str> {
         self.failures.get(&id).map(String::as_str)
     }
+
+    fn record_result(
+        &mut self,
+        scene: &mut Scene,
+        id: AssetId<ColliderMesh>,
+        result: Result<(), String>,
+    ) {
+        match result {
+            Ok(()) => {
+                self.failures.remove(&id);
+            }
+            Err(message) => {
+                scene.release_mesh(id);
+                warn!("collider mesh {id}: {message}");
+                self.failures.insert(id, message);
+            }
+        }
+    }
+}
+
+fn create_mesh(
+    scene: &mut Scene,
+    id: AssetId<ColliderMesh>,
+    data: &CookedMesh,
+) -> Result<(), String> {
+    scene
+        .create_mesh(id, data)
+        .map_err(|e| format!("PhysX cannot create the mesh: {e}"))
 }
 
 /// Starts cooking new and changed meshes, creates the PhysX meshes of finished tasks,
@@ -254,27 +327,40 @@ pub(crate) fn cook_meshes(
     colliders: Query<(Entity, &Collider)>,
 ) {
     let cooking = &mut *cooking;
-    let physics = Arc::clone(backend.scene.physics());
-    let gpu = backend.scene.uses_gpu();
-    for event in events.read() {
-        match *event {
-            AssetEvent::Added { id } | AssetEvent::Modified { id } => {
-                let Some(asset) = assets.get(id) else {
-                    continue;
-                };
-                let (physics, data) = (Arc::clone(&physics), asset.data.clone());
-                // Replacing a running task drops it, which cancels it.
-                cooking.tasks.insert(
-                    id,
-                    AsyncComputeTaskPool::get().spawn(async move { cook(&physics, &data, gpu) }),
-                );
+    let scene = &mut backend.scene;
+    let physics = Arc::clone(scene.physics());
+    let gpu = scene.uses_gpu();
+    let mut changed = HashSet::<AssetId<ColliderMesh>>::default();
+    let updated: HashSet<_> = events
+        .read()
+        .filter_map(|event| match *event {
+            AssetEvent::Added { id } | AssetEvent::Modified { id } | AssetEvent::Removed { id } => {
+                Some(id)
             }
-            AssetEvent::Removed { id } => {
-                cooking.tasks.remove(&id);
-                cooking.failures.remove(&id);
-                backend.scene.release_mesh(id);
-            }
-            AssetEvent::Unused { .. } | AssetEvent::LoadedWithDependencies { .. } => {}
+            AssetEvent::Unused { .. } | AssetEvent::LoadedWithDependencies { .. } => None,
+        })
+        .collect();
+    for id in updated {
+        // Dropping the old task cancels it. Only the latest asset can be installed.
+        cooking.tasks.remove(&id);
+        let Some(asset) = assets.get(id) else {
+            cooking.failures.remove(&id);
+            scene.release_mesh(id);
+            continue;
+        };
+        if let MeshData::Cooked(cooked) = &asset.data {
+            let result = cooked
+                .data_for(physics.tolerances, gpu)
+                .map_err(|e| e.to_string())
+                .and_then(|data| create_mesh(scene, id, data));
+            cooking.record_result(scene, id, result);
+            changed.insert(id);
+        } else {
+            let (physics, data) = (Arc::clone(&physics), asset.data.clone());
+            cooking.tasks.insert(
+                id,
+                AsyncComputeTaskPool::get().spawn(async move { cook(&physics, &data, gpu) }),
+            );
         }
     }
 
@@ -284,30 +370,18 @@ pub(crate) fn cook_meshes(
         .filter(|(_, task)| task.is_finished())
         .map(|(&id, _)| id)
         .collect();
-    if finished.is_empty() {
-        return;
-    }
-    for &id in &finished {
+    for id in finished {
         let task = cooking.tasks.remove(&id).expect("listed above");
-        let result = block_on(task).and_then(|cooked| {
-            backend
-                .scene
-                .create_mesh(id, &cooked)
-                .map_err(|e| format!("PhysX cannot create the mesh: {e}"))
-        });
-        match result {
-            Ok(()) => {
-                cooking.failures.remove(&id);
-            }
-            Err(message) => {
-                warn!("collider mesh {id}: {message}");
-                cooking.failures.insert(id, message);
-            }
-        }
+        let result = block_on(task).and_then(|data| create_mesh(scene, id, &data));
+        cooking.record_result(scene, id, result);
+        changed.insert(id);
+    }
+    if changed.is_empty() {
+        return;
     }
     for (entity, collider) in &colliders {
         if let Collider::Mesh(handle) = collider
-            && finished.contains(&handle.id())
+            && changed.contains(&handle.id())
         {
             pending.mark_collider(entity);
         }

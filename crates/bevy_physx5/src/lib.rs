@@ -59,7 +59,7 @@ pub use articulation::{
     Articulation, ArticulationChildren, ArticulationDrive, ArticulationJoint,
     ArticulationJointDrives, ArticulationJointKind, ArticulationJointState, ArticulationLink,
 };
-pub use backend::{BroadPhase, Solver};
+pub use backend::{BroadPhase, CookedColliderMesh, MeshCookingError, MeshCookingSettings, Solver};
 pub use body::{AngularVelocity, LinearVelocity, RigidBody};
 pub use collider::{Collider, ColliderDensity, ColliderOf, PhysicsError, Sensor};
 pub use contact_rules::{CollisionExclusions, ContactFriction, ContactModification, OneWayContact};
@@ -97,15 +97,16 @@ pub mod prelude {
         ColliderDensity, ColliderMesh, ColliderMeshKind, ColliderOf, CollidingEntities,
         CollisionEnded, CollisionEvents, CollisionExclusions, CollisionLayers, CollisionStarted,
         CombineMode, ConstantForce, ConstantTorque, ContactFriction, ContactModification,
-        ContactsReported, D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint,
-        FixedJoint, GpuMode, GpuReadback, Gravity, GravityScale, JointBroken, JointLimit,
-        JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
-        MaxLinearSpeed, OneWayContact, PhysicsDiagnosticsPlugin, PhysicsEntityCommands,
-        PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats,
-        PhysicsSystems, PrismaticJoint, QueryFilter, RayCast, RayHit, ReportContacts,
-        RevoluteDrive, RevoluteJoint, RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit,
-        SleepThreshold, Sleeping, Solver, SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone,
-        Vehicle, VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
+        ContactsReported, CookedColliderMesh, D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial,
+        DistanceJoint, FixedJoint, GpuMode, GpuReadback, Gravity, GravityScale, JointBroken,
+        JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass,
+        MaxAngularSpeed, MaxLinearSpeed, MeshCookingError, MeshCookingSettings, OneWayContact,
+        PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
+        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
+        PrismaticJoint, QueryFilter, RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint,
+        RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit, SleepThreshold, Sleeping, Solver,
+        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone, Vehicle, VehicleControls,
+        VehicleState, VehicleWheel, VehicleWheelState,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -417,6 +418,7 @@ impl Plugin for PhysicsPlugin {
         app.init_asset::<ColliderMesh>()
             .register_type::<ColliderConstructor>()
             .register_type::<ColliderMeshKind>()
+            .register_type::<MeshCookingSettings>()
             .init_resource::<mesh::MeshCooking>()
             .add_systems(PreUpdate, mesh::construct_colliders)
             .add_systems(

@@ -74,6 +74,8 @@ in `legacy/` as a porting reference. See `docs/roadmap.md`.
    `contact_rules` example
  - `omni-pvd` feature and `PhysicsPlugin::omni_pvd_capture` for offline PhysX
    inspection from a recorded `.ovd` file
+ - Offline cooking and serialization of convex, triangle and height-field
+   colliders through `CookedColliderMesh`, with compatibility checks on load
 
 ### Changed
 

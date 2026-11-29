@@ -18,8 +18,10 @@ use bevy_physx5_sys as sys;
 
 mod convert;
 mod joint;
+mod mesh_cache;
 mod scene;
 
+pub use mesh_cache::{CookedColliderMesh, MeshCookingError, MeshCookingSettings};
 pub(crate) use scene::{ArticulationNode, DesiredArticulation};
 
 #[cfg(feature = "debug-render")]
@@ -149,6 +151,7 @@ pub struct Tolerances {
 /// One reference to the process-wide PhysX foundation and physics object.
 pub struct Physics {
     pub(crate) raw: NonNull<sys::BpxPhysics>,
+    pub(crate) tolerances: Tolerances,
 }
 
 // SAFETY: the bridge documents all BpxPhysics functions as thread-safe; the handle is
@@ -212,7 +215,7 @@ impl Physics {
         let mut raw = ptr::null_mut();
         BackendError::check(acquire(&desc, &mut raw))?;
         let raw = NonNull::new(raw).ok_or(BackendError::CreationFailed)?;
-        Ok(Arc::new(Self { raw }))
+        Ok(Arc::new(Self { raw, tolerances }))
     }
 
     pub(crate) fn omni_pvd_active(&self) -> bool {

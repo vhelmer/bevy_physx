@@ -1314,8 +1314,8 @@ impl Scene {
                     CookedMesh::Convex(_) => (sys::BPX_MESH_CONVEX, MeshKind::Convex),
                     _ => (sys::BPX_MESH_TRIANGLES, MeshKind::Triangles),
                 };
-                // SAFETY: `physics` is live (kept alive by `self.physics`); `bytes` is
-                // valid for its length; `raw` is a valid out-pointer.
+                // SAFETY: `physics` is live and `raw` is a valid out-pointer. These
+                // bytes came from PhysX cooking or a compatible, trusted cache file.
                 let status = unsafe {
                     sys::bpx_mesh_create(physics, kind, bytes.as_ptr(), bytes.len(), &mut raw)
                 };
