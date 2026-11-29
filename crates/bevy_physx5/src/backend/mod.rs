@@ -29,7 +29,7 @@ pub use scene::DebugLine;
 pub use scene::{
     ActiveBody, BodyProperties, ContactEvent, ContactPoint, CookedMesh, ForceMode, Geometry,
     MassOverride, MeshInfo, MeshKind, QueryFilterDesc, QueryHit, Ray, Scene, SceneDesc, ShapeDesc,
-    ShapeFilter, TriggerEvent,
+    ShapeFilter, ShapeRole, TriggerEvent,
 };
 
 /// Why a backend operation failed.
@@ -364,6 +364,8 @@ mod tests {
             gpu_readback: crate::GpuReadback::Standard,
             enhanced_determinism: false,
             scratch_blocks: 0,
+            bounce_threshold: None,
+            pcm: true,
         }
     }
 

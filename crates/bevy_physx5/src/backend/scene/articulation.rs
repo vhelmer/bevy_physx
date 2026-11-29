@@ -244,6 +244,7 @@ impl Scene {
                 implicit: false,
                 colliders: Vec::new(),
                 articulation: Some(root),
+                disabled: false,
             },
         );
         changes.changed_actors.push(node.entity);

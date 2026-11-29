@@ -178,6 +178,8 @@ fn paint(
         Collider::Sphere(s) => s.mesh().ico(4).unwrap_or_else(|_| s.mesh().build()),
         Collider::Cuboid(c) => c.mesh().build(),
         Collider::Capsule(c) => c.mesh().build(),
+        Collider::Cylinder(c) => c.mesh().build(),
+        Collider::Cone(c) => c.mesh().build(),
         Collider::HalfSpace(h) => Plane3d::new(*h.normal, Vec2::splat(50.0)).mesh().build(),
         _ => return,
     };

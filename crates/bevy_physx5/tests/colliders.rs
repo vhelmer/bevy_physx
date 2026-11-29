@@ -294,3 +294,142 @@ fn removing_a_material_keeps_the_body_error() {
     step(&mut app, 1);
     assert!(has::<PhysicsError>(&app, body));
 }
+
+/// The mass of a weightless body with `collider`, measured by an impulse.
+fn mass_of(collider: Collider) -> f32 {
+    let mut app = weightless_app();
+    let body = app.world_mut().spawn((RigidBody::Dynamic, collider)).id();
+    step(&mut app, 1);
+    app.world_mut()
+        .commands()
+        .entity(body)
+        .apply_impulse(Vec3::X);
+    app.world_mut().flush();
+    step(&mut app, 1);
+    1.0 / get::<LinearVelocity>(&app, body).x
+}
+
+#[test]
+fn cylinders_and_cones_have_the_mass_of_their_volume() {
+    let pi = std::f32::consts::PI;
+    let cylinder = mass_of(Collider::cylinder(0.5, 2.0));
+    assert!((cylinder - pi * 0.25 * 2.0).abs() < 1e-3, "{cylinder}");
+    let cone = mass_of(Collider::cone(0.5, 2.0));
+    assert!((cone - pi * 0.25 * 2.0 / 3.0).abs() < 1e-3, "{cone}");
+}
+
+#[test]
+fn cylinders_and_cones_stand_along_y() {
+    let mut app = test_app();
+    ground(&mut app);
+    let spawn = |app: &mut App, collider, x| {
+        app.world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                collider,
+                Transform::from_xyz(x, 3.0, 0.0),
+            ))
+            .id()
+    };
+    let cylinder = spawn(&mut app, Collider::cylinder(0.5, 2.0), 0.0);
+    let cone = spawn(&mut app, Collider::cone(0.5, 2.0), 3.0);
+    // Scaled like other primitives.
+    let wide = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::cylinder(0.5, 1.0),
+            Transform::from_xyz(6.0, 3.0, 0.0).with_scale(Vec3::new(2.0, 2.0, 2.0)),
+        ))
+        .id();
+    step(&mut app, 256);
+    // Each stands on its base, centered halfway up its height.
+    assert_near(translation(&app, cylinder), Vec3::new(0.0, 1.0, 0.0), 0.02);
+    assert_near(translation(&app, cone), Vec3::new(3.0, 1.0, 0.0), 0.02);
+    assert_near(translation(&app, wide), Vec3::new(6.0, 1.0, 0.0), 0.02);
+    for body in [cylinder, cone, wide] {
+        let up = get::<Transform>(&app, body).rotation * Vec3::Y;
+        assert!(up.y > 0.999, "{up}");
+        assert!(!has::<PhysicsError>(&app, body));
+    }
+}
+
+#[test]
+fn invalid_cylinders_and_cones_report_an_error() {
+    let mut app = test_app();
+    let cylinder = app.world_mut().spawn(Collider::cylinder(0.0, 1.0)).id();
+    let cone = app.world_mut().spawn(Collider::cone(1.0, f32::NAN)).id();
+    step(&mut app, 1);
+    assert!(has::<PhysicsError>(&app, cylinder) && has::<PhysicsError>(&app, cone));
+}
+
+fn resting_height(offsets: ColliderOffsets) -> f32 {
+    let mut app = test_app();
+    ground(&mut app);
+    let cube = app
+        .world_mut()
+        .spawn((
+            RigidBody::Dynamic,
+            Collider::cuboid(1.0, 1.0, 1.0),
+            Transform::from_xyz(0.0, 1.0, 0.0),
+            offsets,
+        ))
+        .id();
+    step(&mut app, 256);
+    assert!(!has::<PhysicsError>(&app, cube));
+    translation(&app, cube).y
+}
+
+#[test]
+fn rest_offsets_change_the_resting_height() {
+    let default = resting_height(ColliderOffsets::default());
+    assert!((default - 0.5).abs() < 0.01, "{default}");
+    let floating = resting_height(ColliderOffsets {
+        contact: Some(0.2),
+        rest: Some(0.1),
+    });
+    assert!((floating - 0.6).abs() < 0.01, "{floating}");
+    let sunk = resting_height(ColliderOffsets {
+        contact: None,
+        rest: Some(-0.1),
+    });
+    assert!((sunk - 0.4).abs() < 0.01, "{sunk}");
+}
+
+#[test]
+fn invalid_offsets_report_an_error_until_fixed() {
+    let mut app = test_app();
+    let collider = app
+        .world_mut()
+        .spawn((
+            Collider::sphere(1.0),
+            ColliderOffsets {
+                contact: Some(0.1),
+                rest: Some(0.1),
+            },
+        ))
+        .id();
+    // The default contact offset (0.02) does not exceed this rest offset.
+    let implicit = app
+        .world_mut()
+        .spawn((
+            Collider::sphere(1.0),
+            Transform::from_xyz(5.0, 0.0, 0.0),
+            ColliderOffsets {
+                contact: None,
+                rest: Some(0.5),
+            },
+        ))
+        .id();
+    step(&mut app, 1);
+    assert!(has::<PhysicsError>(&app, collider) && has::<PhysicsError>(&app, implicit));
+    app.world_mut()
+        .entity_mut(collider)
+        .insert(ColliderOffsets::default());
+    app.world_mut()
+        .entity_mut(implicit)
+        .remove::<ColliderOffsets>();
+    step(&mut app, 1);
+    assert!(!has::<PhysicsError>(&app, collider) && !has::<PhysicsError>(&app, implicit));
+    assert_eq!(stats(&app).physx_reports, 0);
+}

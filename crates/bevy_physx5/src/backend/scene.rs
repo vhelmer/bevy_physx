@@ -35,6 +35,11 @@ pub struct SceneDesc {
     pub enhanced_determinism: bool,
     /// Simulation scratch memory in 16 KiB blocks.
     pub scratch_blocks: u32,
+    /// Relative normal speed below which contacts do not bounce; `None` keeps the
+    /// PhysX default.
+    pub bounce_threshold: Option<f32>,
+    /// Persistent contact manifolds; off uses the classic contact generation.
+    pub pcm: bool,
 }
 
 /// Shape geometry in PhysX conventions (capsules along X, planes `x = 0` with normal
@@ -50,6 +55,16 @@ pub enum Geometry {
     Capsule {
         radius: f32,
         half_height: f32,
+    },
+    /// Along X.
+    Cylinder {
+        radius: f32,
+        height: f32,
+    },
+    /// Along X with the apex at +X, centered halfway between apex and base.
+    Cone {
+        radius: f32,
+        height: f32,
     },
     Plane,
     /// A mesh created with [`Scene::create_mesh`]. `scale` is the PhysX scale: for a
@@ -215,10 +230,28 @@ pub struct ShapeDesc {
     pub local_pose: Isometry3d,
     pub material: PhysicsMaterial,
     pub density: f32,
-    /// A trigger shape: reports overlaps, takes no part in the simulation or in scene
-    /// queries, and adds no mass.
-    pub sensor: bool,
+    pub role: ShapeRole,
     pub filter: ShapeFilter,
+    /// Distance at which contacts are generated; `None` keeps the PhysX default.
+    pub contact_offset: Option<f32>,
+    /// Distance at which bodies come to rest (negative: inside); `None` keeps the
+    /// PhysX default of 0.
+    pub rest_offset: Option<f32>,
+}
+
+/// What a shape takes part in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShapeRole {
+    /// Simulation and scene queries.
+    #[default]
+    Solid,
+    /// A trigger: reports overlaps, takes no part in the simulation or in scene
+    /// queries, and adds no mass.
+    Sensor,
+    /// Scene queries only; adds no mass.
+    QueryOnly,
+    /// Simulation only.
+    SimulationOnly,
 }
 
 /// Collision filtering and event reporting of a shape.
@@ -323,6 +356,12 @@ pub struct BodyProperties {
     pub ccd: bool,
     pub speculative_ccd: bool,
     pub gravity: bool,
+    /// Solver position iterations, `1..=255`.
+    pub position_iterations: u8,
+    /// Solver velocity iterations.
+    pub velocity_iterations: u8,
+    pub max_depenetration_speed: f32,
+    pub max_contact_impulse: f32,
 }
 
 /// Mass properties that replace the computed ones.
@@ -369,6 +408,8 @@ struct Body {
     colliders: Vec<Entity>,
     /// The articulation owns this actor when set.
     articulation: Option<Entity>,
+    /// Removed from the PhysX scene by [`Scene::set_body_enabled`].
+    disabled: bool,
 }
 
 #[derive(Debug)]
@@ -494,6 +535,9 @@ impl Scene {
         if desc.gpu_readback == GpuReadback::Direct {
             flags |= sys::BPX_SCENE_FLAG_DIRECT_GPU;
         }
+        if !desc.pcm {
+            flags |= sys::BPX_SCENE_FLAG_DISABLE_PCM;
+        }
         let raw_desc = sys::BpxSceneDesc {
             gravity: convert::vec3(desc.gravity),
             worker_threads: desc.worker_threads,
@@ -513,6 +557,7 @@ impl Scene {
             },
             flags,
             scratch_blocks: desc.scratch_blocks,
+            bounce_threshold_velocity: desc.bounce_threshold.unwrap_or(0.0),
         };
         let mut raw = ptr::null_mut();
         // SAFETY: `physics.raw` is live (kept alive by the Arc); `raw_desc` and `raw`
@@ -771,6 +816,7 @@ impl Scene {
                 implicit,
                 colliders: Vec::new(),
                 articulation: None,
+                disabled: false,
             },
         );
         if kind == RigidBody::Kinematic {
@@ -889,7 +935,8 @@ impl Scene {
         let pose = convert::pose(pose);
         // SAFETY: `body.raw` is live and the scene is exclusively borrowed.
         BackendError::check(unsafe {
-            if body.kind == RigidBody::Kinematic {
+            // Kinematic targets need the actor in the scene; a disabled one teleports.
+            if body.kind == RigidBody::Kinematic && !body.disabled {
                 sys::bpx_actor_set_kinematic_target(body.raw.as_ptr(), pose)
             } else {
                 sys::bpx_actor_set_global_pose(body.raw.as_ptr(), pose, true)
@@ -973,6 +1020,39 @@ impl Scene {
         }
     }
 
+    /// Like [`Self::dynamic_raw`], but `None` for a disabled body, which PhysX does
+    /// not simulate: forces, wake-up and sleep do not apply to it.
+    fn simulated_raw(
+        &self,
+        entity: Entity,
+    ) -> Result<Option<NonNull<sys::BpxActor>>, BackendError> {
+        let raw = self.dynamic_raw(entity)?;
+        Ok((!self.bodies[&entity].disabled).then_some(raw))
+    }
+
+    /// Removes a body from the simulation, scene queries and events, or adds it back.
+    /// The body keeps its shapes, pose and velocities; its joints pause with it.
+    /// Articulation links cannot be disabled.
+    pub fn set_body_enabled(&mut self, entity: Entity, enabled: bool) -> Result<(), BackendError> {
+        let body = self
+            .bodies
+            .get_mut(&entity)
+            .ok_or(BackendError::InvalidArgument)?;
+        if body.articulation.is_some() {
+            return Err(BackendError::InvalidArgument);
+        }
+        if body.disabled != enabled {
+            return Ok(());
+        }
+        // SAFETY: `self.raw` and `body.raw`, a standalone actor of this scene, are live
+        // and the scene is exclusively borrowed.
+        BackendError::check(unsafe {
+            sys::bpx_scene_set_actor_enabled(self.raw.as_ptr(), body.raw.as_ptr(), enabled)
+        })?;
+        body.disabled = !enabled;
+        Ok(())
+    }
+
     pub fn set_properties(
         &mut self,
         entity: Entity,
@@ -997,6 +1077,10 @@ impl Scene {
             sleep_threshold: p.sleep_threshold,
             lock_flags: u32::from(p.locked_axes),
             flags,
+            position_iterations: u32::from(p.position_iterations),
+            velocity_iterations: u32::from(p.velocity_iterations),
+            max_depenetration_velocity: p.max_depenetration_speed,
+            max_contact_impulse: p.max_contact_impulse,
         };
         // SAFETY: `raw` is a live non-static actor of this exclusively borrowed scene.
         // The bridge applies the properties supported by that actor type.
@@ -1013,7 +1097,9 @@ impl Scene {
         mode: ForceMode,
         wake: bool,
     ) -> Result<(), BackendError> {
-        let raw = self.dynamic_raw(entity)?;
+        let Some(raw) = self.simulated_raw(entity)? else {
+            return Ok(());
+        };
         let mode = match mode {
             ForceMode::Force => sys::BPX_FORCE_MODE_FORCE,
             ForceMode::Impulse => sys::BPX_FORCE_MODE_IMPULSE,
@@ -1032,13 +1118,17 @@ impl Scene {
     }
 
     pub fn wake_up(&mut self, entity: Entity) -> Result<(), BackendError> {
-        let raw = self.dynamic_raw(entity)?;
+        let Some(raw) = self.simulated_raw(entity)? else {
+            return Ok(());
+        };
         // SAFETY: `raw` is a live actor of this exclusively borrowed scene.
         BackendError::check(unsafe { sys::bpx_actor_wake_up(raw.as_ptr()) })
     }
 
     pub fn put_to_sleep(&mut self, entity: Entity) -> Result<(), BackendError> {
-        let raw = self.dynamic_raw(entity)?;
+        let Some(raw) = self.simulated_raw(entity)? else {
+            return Ok(());
+        };
         // SAFETY: `raw` is a live actor of this exclusively borrowed scene.
         BackendError::check(unsafe { sys::bpx_actor_put_to_sleep(raw.as_ptr()) })
     }
@@ -1385,6 +1475,14 @@ impl Scene {
                 [radius, half_height, 0.0],
                 ptr::null(),
             ),
+            Geometry::Cylinder { radius, height } => (
+                sys::BPX_GEOMETRY_CYLINDER,
+                [radius, height, 0.0],
+                ptr::null(),
+            ),
+            Geometry::Cone { radius, height } => {
+                (sys::BPX_GEOMETRY_CONE, [radius, height, 0.0], ptr::null())
+            }
             Geometry::Plane => (sys::BPX_GEOMETRY_PLANE, [0.0; 3], ptr::null()),
             Geometry::Mesh { mesh, scale } => {
                 let mesh = self
@@ -1516,10 +1614,11 @@ impl Scene {
         let key = self.acquire_material(&desc.material)?;
         let material = self.materials[&key].raw;
 
-        let flags = if desc.sensor {
-            sys::BPX_SHAPE_FLAG_TRIGGER
-        } else {
-            sys::BPX_SHAPE_FLAG_SIMULATION | sys::BPX_SHAPE_FLAG_SCENE_QUERY
+        let flags = match desc.role {
+            ShapeRole::Solid => sys::BPX_SHAPE_FLAG_SIMULATION | sys::BPX_SHAPE_FLAG_SCENE_QUERY,
+            ShapeRole::Sensor => sys::BPX_SHAPE_FLAG_TRIGGER,
+            ShapeRole::QueryOnly => sys::BPX_SHAPE_FLAG_SCENE_QUERY,
+            ShapeRole::SimulationOnly => sys::BPX_SHAPE_FLAG_SIMULATION,
         };
         let raw_desc = sys::BpxShapeDesc {
             geometry,
@@ -1529,6 +1628,8 @@ impl Scene {
             filter: desc.filter.raw(self.uses_direct_gpu()),
             user_data: collider.to_bits(),
             filter_id: filter_id(collider),
+            contact_offset: desc.contact_offset.unwrap_or(f32::NAN),
+            rest_offset: desc.rest_offset.unwrap_or(f32::NAN),
         };
         let mut raw = ptr::null_mut();
         // SAFETY: `actor` and `material` are live objects of this exclusively borrowed
@@ -1695,6 +1796,8 @@ mod tests {
                 gpu_readback: GpuReadback::Standard,
                 enhanced_determinism: false,
                 scratch_blocks: 0,
+                bounce_threshold: None,
+                pcm: true,
             },
         )
         .unwrap()
@@ -1706,8 +1809,10 @@ mod tests {
             local_pose: Isometry3d::IDENTITY,
             material: PhysicsMaterial::default(),
             density,
-            sensor: false,
+            role: ShapeRole::Solid,
             filter: ShapeFilter::default(),
+            contact_offset: None,
+            rest_offset: None,
         }
     }
 

@@ -140,8 +140,8 @@ priorities.
   coordinates in hits, any-hit mode, closest point, point containment, penetration
   depth, a Rust predicate filter and a `bevy_picking` backend.
 - **6e.** Character controller: hit reports with entities, pushing dynamic bodies, a
-  box shape, an up direction, ground detection, minimum move distance and maximum
-  speed.
+  box shape, an up direction, ground detection, minimum move distance, maximum speed,
+  and collision with cylinder and cone colliders.
 - **6f.** Several materials per triangle mesh or height field, and height-field
   holes.
 - **6g.** Joints and articulations: collision between jointed bodies, joint force
@@ -152,7 +152,9 @@ priorities.
 - **Exit:** every gap marked for Phase 6 in the gap analysis is closed or moved to
   Later with a reason. Each increment has headless tests, and lifecycle changes have
   leak checks.
-- **Status (2026-11-29): in progress.** 6a and 6b are done.
+- **Status (2026-11-29): in progress.** 6a, 6b and 6c are done. The character
+  controller does not collide with cylinders and cones yet, a PhysX limitation that
+  6e addresses.
 
 ## Later and research
 

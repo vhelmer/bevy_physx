@@ -25,6 +25,10 @@ name = "getting_started"
 path = "getting_started.rs"
 
 [[example]]
+name = "primitives"
+path = "primitives.rs"
+
+[[example]]
 name = "cube_stacks"
 path = "cube_stacks.rs"
 

@@ -91,10 +91,10 @@ components fill in defaults.
 
 | Concept | Components |
 |---|---|
-| Body | `RigidBody::{Dynamic, Kinematic, Static}`. It requires `Transform`, `LinearVelocity`, `AngularVelocity` and internal handle components. |
-| Collider | `Collider` (from Bevy primitives, or a handle to a cooked `ColliderMesh` asset), `PhysicsMaterial` (friction, restitution, combine modes; deduplicated internally by value), `Sensor`, `CollisionLayers`, `ColliderDensity` |
+| Body | `RigidBody::{Dynamic, Kinematic, Static}`. It requires `Transform`, `LinearVelocity`, `AngularVelocity` and internal handle components. `RigidBodyDisabled` takes it out of the simulation without despawning it ([ADR 0017](adr/0017-disabled-bodies-and-collider-roles.md)). |
+| Collider | `Collider` (sphere, cuboid, capsule, cylinder, cone, half-space, or a handle to a cooked `ColliderMesh` asset), `PhysicsMaterial` (friction, restitution, combine modes; deduplicated internally by value), `Sensor`, `CollisionLayers`, `ColliderDensity`, `ColliderOffsets`, and the role markers `ColliderDisabled`, `QueryOnly` and `ExcludeFromQueries` |
 | Mass | `Mass`, `CenterOfMass`, `AngularInertia`. When absent, they are computed from colliders. |
-| Motion | `LinearDamping`, `AngularDamping`, `MaxLinearSpeed`, `MaxAngularSpeed`, `LockedAxes`, `Ccd`, `SpeculativeCcd`, `GravityScale` |
+| Motion | `LinearDamping`, `AngularDamping`, `MaxLinearSpeed`, `MaxAngularSpeed`, `LockedAxes`, `Ccd`, `SpeculativeCcd`, `GravityScale`, `SolverIterations`, `MaxDepenetrationSpeed`, `MaxContactImpulse` |
 | Events | `CollisionEvents` and `ReportContacts` (opt-in markers on colliders), `CollidingEntities` (maintained by physics) |
 | Forces | `ConstantForce` and `ConstantTorque` for persistent forces. Impulses are one-shot commands (`commands.entity(e).apply_impulse(..)`) and are never re-applied. |
 | Sleep | `Sleeping` (read-only marker maintained by physics), `SleepThreshold`, and the `WakeUp` / `PutToSleep` commands |
@@ -141,7 +141,18 @@ Rules:
   costs time for the bodies that carry it.
 - **Sleep.** The bridge buffers PhysX's sleep and wake notifications, and `ReadBackend`
   inserts or removes `Sleeping` from them. A body that falls asleep gets zero
-  velocities. Wake and sleep requests take effect in the next step.
+  velocities. Wake and sleep requests take effect in the next step. A dynamic body
+  spawned with `Sleeping` starts asleep.
+- **Cylinders and cones** use `PxConvexCoreGeometry`: exact shapes, not cooked hulls,
+  with exact mass and support in queries, contacts and GPU scenes. The PhysX character
+  controller does not collide with them yet (planned for 6e).
+- **Disabling.** `RigidBodyDisabled` removes the actor from the PhysX scene and keeps
+  its state; `ColliderDisabled` detaches the shape. `QueryOnly` and
+  `ExcludeFromQueries` set the shape flags when the shape is built, and only
+  simulation shapes add mass (ADR 0017).
+- **Scene settings.** `PhysicsPlugin::bounce_threshold` and `PhysicsPlugin::pcm` set
+  the bounce threshold velocity and persistent contact manifolds when the scene is
+  created.
 - Public components and resources use Bevy and Rust types. Native scene and actor
   access lives in the internal backend.
 
@@ -260,8 +271,8 @@ increment adds `closest_point` and an optional Rust predicate. A `QueryFilter` s
 layers (against `CollisionLayers` memberships), excludes colliders or bodies, and
 selects static or dynamic bodies. Exclusion runs in the bridge as a C++ pre-filter
 that binary-searches a sorted list of entity bits, so no Rust code runs inside PhysX.
-Results contain `Entity` values, never pointers. Sensors are not query shapes and are
-never hit. Convex meshes can be cast and overlapped; triangle meshes and height fields
+Results contain `Entity` values, never pointers. Sensors, disabled bodies and colliders
+with `ExcludeFromQueries` are never hit; `QueryOnly` colliders are. Convex meshes can be cast and overlapped; triangle meshes and height fields
 can only be hit.
 
 Queries see the state as of the last `fetchResults`. The bridge calls

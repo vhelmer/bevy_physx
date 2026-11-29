@@ -62,8 +62,11 @@ pub use articulation::{
     ArticulationJointDrives, ArticulationJointKind, ArticulationJointState, ArticulationLink,
 };
 pub use backend::{BroadPhase, CookedColliderMesh, MeshCookingError, MeshCookingSettings, Solver};
-pub use body::{AngularVelocity, LinearVelocity, RigidBody};
-pub use collider::{Collider, ColliderDensity, ColliderOf, PhysicsError, Sensor};
+pub use body::{AngularVelocity, LinearVelocity, RigidBody, RigidBodyDisabled};
+pub use collider::{
+    Collider, ColliderDensity, ColliderDisabled, ColliderOf, ColliderOffsets, ExcludeFromQueries,
+    PhysicsError, QueryOnly, Sensor,
+};
 pub use contact_rules::{CollisionExclusions, ContactFriction, ContactModification, OneWayContact};
 pub use controller::{CharacterController, CharacterControllerOutput};
 #[cfg(feature = "debug-render")]
@@ -71,8 +74,9 @@ pub use debug::{PhysicsDebugLine, PhysicsDebugLines, PhysicsDebugPlugin, Physics
 pub use diagnostics::PhysicsDiagnosticsPlugin;
 pub use dynamics::{
     AngularDamping, AngularInertia, Ccd, CenterOfMass, ConstantForce, ConstantTorque, GravityScale,
-    LinearDamping, LockedAxes, Mass, MaxAngularSpeed, MaxLinearSpeed, PhysicsEntityCommands,
-    SleepThreshold, Sleeping, SpeculativeCcd,
+    LinearDamping, LockedAxes, Mass, MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed,
+    MaxLinearSpeed, PhysicsEntityCommands, SleepThreshold, Sleeping, SolverIterations,
+    SpeculativeCcd,
 };
 pub use events::{
     CollidingEntities, CollisionEnded, CollisionEvents, CollisionStarted, ContactPoint,
@@ -97,18 +101,20 @@ pub mod prelude {
         ArticulationDrive, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
         ArticulationJointState, ArticulationLink, BroadPhase, Ccd, CenterOfMass,
         CharacterController, CharacterControllerOutput, Collider, ColliderConstructor,
-        ColliderDensity, ColliderMesh, ColliderMeshKind, ColliderOf, CollidingEntities,
-        CollisionEnded, CollisionEvents, CollisionExclusions, CollisionLayers, CollisionStarted,
-        CombineMode, ConstantForce, ConstantTorque, ContactFriction, ContactModification,
-        ContactsReported, CookedColliderMesh, D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial,
-        DistanceJoint, FixedJoint, GpuMode, GpuReadback, Gravity, GravityScale, JointBroken,
-        JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass,
-        MaxAngularSpeed, MaxLinearSpeed, MeshCookingError, MeshCookingSettings, OneWayContact,
-        PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
-        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
-        PrismaticJoint, QueryFilter, RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint,
-        RigidBody, Sensor, SensorEntered, SensorExited, ShapeHit, SleepThreshold, Sleeping, Solver,
-        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone, TransformInterpolation, Vehicle,
+        ColliderDensity, ColliderDisabled, ColliderMesh, ColliderMeshKind, ColliderOf,
+        ColliderOffsets, CollidingEntities, CollisionEnded, CollisionEvents, CollisionExclusions,
+        CollisionLayers, CollisionStarted, CombineMode, ConstantForce, ConstantTorque,
+        ContactFriction, ContactModification, ContactsReported, CookedColliderMesh, D6Axis,
+        D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries, FixedJoint,
+        GpuMode, GpuReadback, Gravity, GravityScale, JointBroken, JointLimit, JointSpring,
+        LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
+        MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed, MeshCookingError,
+        MeshCookingSettings, OneWayContact, PhysicsDiagnosticsPlugin, PhysicsEntityCommands,
+        PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats,
+        PhysicsSystems, PrismaticJoint, QueryFilter, QueryOnly, RayCast, RayHit, ReportContacts,
+        RevoluteDrive, RevoluteJoint, RigidBody, RigidBodyDisabled, Sensor, SensorEntered,
+        SensorExited, ShapeHit, SleepThreshold, Sleeping, Solver, SolverIterations, SpatialQuery,
+        SpeculativeCcd, SphericalJoint, SwingCone, TransformInterpolation, Vehicle,
         VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
     };
     #[cfg(feature = "debug-render")]
@@ -184,6 +190,13 @@ pub struct PhysicsPlugin {
     pub enhanced_determinism: bool,
     /// Simulation scratch memory, in 16 KiB blocks. Avoids allocations during steps.
     pub scratch_blocks: u32,
+    /// Relative normal speed below which contacts do not bounce, in units per second.
+    /// `None` keeps the PhysX default of `0.2 * speed_scale`.
+    pub bounce_threshold: Option<f32>,
+    /// Persistent contact manifolds (the default): stable and fast for most scenes.
+    /// Turning it off uses the older contact generation, which some scenes with thin
+    /// or large shapes prefer.
+    pub pcm: bool,
     /// Record this process's PhysX scenes to a new OmniPVD `.ovd` file.
     ///
     /// Set on the first physics plugin initialized in the process. The recording
@@ -209,6 +222,8 @@ impl Default for PhysicsPlugin {
             gpu_readback: GpuReadback::Standard,
             enhanced_determinism: false,
             scratch_blocks: 16,
+            bounce_threshold: None,
+            pcm: true,
             omni_pvd_capture: None,
         }
     }
@@ -249,6 +264,11 @@ impl Plugin for PhysicsPlugin {
             .copied()
             .unwrap_or_default();
 
+        if let Some(threshold) = self.bounce_threshold
+            && !(threshold.is_finite() && threshold > 0.0)
+        {
+            warn!("bevy_physx5: ignoring bounce threshold {threshold}; it must be positive");
+        }
         let scene = backend::Scene::new(
             Arc::clone(&physics),
             &backend::SceneDesc {
@@ -260,6 +280,8 @@ impl Plugin for PhysicsPlugin {
                 gpu_readback: self.gpu_readback,
                 enhanced_determinism: self.enhanced_determinism,
                 scratch_blocks: self.scratch_blocks,
+                bounce_threshold: self.bounce_threshold,
+                pcm: self.pcm,
             },
         );
         let scene = match scene {
@@ -293,6 +315,14 @@ impl Plugin for PhysicsPlugin {
             .register_type::<Collider>()
             .register_type::<ColliderDensity>()
             .register_type::<ColliderOf>()
+            .register_type::<ColliderDisabled>()
+            .register_type::<ColliderOffsets>()
+            .register_type::<QueryOnly>()
+            .register_type::<ExcludeFromQueries>()
+            .register_type::<RigidBodyDisabled>()
+            .register_type::<SolverIterations>()
+            .register_type::<MaxDepenetrationSpeed>()
+            .register_type::<MaxContactImpulse>()
             .register_type::<PhysicsMaterial>()
             .register_type::<PhysicsError>()
             .register_type::<CharacterController>()

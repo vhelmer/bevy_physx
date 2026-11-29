@@ -364,3 +364,117 @@ fn a_body_that_stops_being_dynamic_is_not_sleeping() {
     assert!(!has::<Sleeping>(&app, a));
     assert!(!has::<Sleeping>(&app, b));
 }
+
+#[test]
+fn solver_iterations_are_validated() {
+    let mut app = test_app();
+    let valid = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            SolverIterations {
+                position: 16,
+                velocity: 4,
+            },
+        ),
+    );
+    let invalid = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            Transform::from_xyz(5.0, 0.0, 0.0),
+            SolverIterations {
+                position: 0,
+                velocity: 1,
+            },
+        ),
+    );
+    step(&mut app, 2);
+    assert!(!has::<PhysicsError>(&app, valid));
+    assert!(
+        get::<PhysicsError>(&app, invalid)
+            .message
+            .contains("motion properties")
+    );
+}
+
+/// The upward speed of a unit cube spawned half inside the ground, after one step.
+fn push_out_speed(limit: impl Bundle) -> f32 {
+    let mut app = weightless_app();
+    spawn(&mut app, Collider::half_space(Dir3::Y));
+    let cube = spawn(
+        &mut app,
+        (RigidBody::Dynamic, Collider::cuboid(1.0, 1.0, 1.0), limit),
+    );
+    step(&mut app, 2);
+    velocity(&app, cube).y
+}
+
+#[test]
+fn max_depenetration_speed_limits_the_push_out() {
+    let free = push_out_speed(());
+    let limited = push_out_speed(MaxDepenetrationSpeed(0.5));
+    assert!(free > 2.0, "{free}");
+    assert!(limited > 0.0 && limited <= 0.51, "{limited}");
+}
+
+#[test]
+fn a_zero_contact_impulse_lets_bodies_pass_through() {
+    let mut app = test_app();
+    spawn(&mut app, Collider::half_space(Dir3::Y));
+    let held = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            Transform::from_xyz(0.0, 1.0, 0.0),
+            MaxContactImpulse(1e6),
+        ),
+    );
+    let sinking = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            Transform::from_xyz(3.0, 1.0, 0.0),
+            MaxContactImpulse(0.0),
+        ),
+    );
+    step(&mut app, 120);
+    assert!((translation(&app, held).y - 0.5).abs() < 0.02);
+    assert!(translation(&app, sinking).y < -1.0);
+}
+
+fn bounces(plugin: PhysicsPlugin) -> bool {
+    let mut app = test_app_with(plugin);
+    spawn(&mut app, Collider::half_space(Dir3::Y));
+    let ball = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            PhysicsMaterial::new(0.5, 1.0),
+            Transform::from_xyz(0.0, 2.0, 0.0),
+        ),
+    );
+    (0..120).any(|_| {
+        step(&mut app, 1);
+        velocity(&app, ball).y > 0.5
+    })
+}
+
+#[test]
+fn the_bounce_threshold_and_pcm_are_scene_settings() {
+    assert!(bounces(PhysicsPlugin::default()));
+    // The ball hits the ground at about 5 units per second.
+    assert!(!bounces(PhysicsPlugin {
+        bounce_threshold: Some(10.0),
+        ..default()
+    }));
+    assert!(bounces(PhysicsPlugin {
+        pcm: false,
+        ..default()
+    }));
+}

@@ -137,6 +137,44 @@ pub struct GravityScale(pub f32);
 #[reflect(Component, Debug, PartialEq)]
 pub struct SleepThreshold(pub f32);
 
+/// Solver iterations of a body (PhysX defaults: 4 position, 1 velocity). More
+/// iterations make stacks, joints and fast contacts stiffer at a higher cost; the
+/// solver uses the largest counts among the bodies of an island. `position` must be at
+/// least 1.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Default, Debug, PartialEq, Hash)]
+pub struct SolverIterations {
+    /// Position iterations, at least 1: resolve penetration and joint errors.
+    pub position: u8,
+    /// Velocity iterations: refine velocities after the position solve.
+    pub velocity: u8,
+}
+
+impl Default for SolverIterations {
+    fn default() -> Self {
+        Self {
+            position: 4,
+            velocity: 1,
+        }
+    }
+}
+
+/// Upper limit of the speed at which the solver pushes a body out of overlaps, in
+/// units per second (`> 0`). Without it the limit is effectively infinite; lower it to
+/// keep bodies that spawn inside each other from flying apart.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Debug, PartialEq)]
+pub struct MaxDepenetrationSpeed(pub f32);
+
+/// Upper limit of the impulse of each contact on a body (`>= 0`). Without it the limit
+/// is effectively infinite. Low values make the body push through what it touches.
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Deref, DerefMut)]
+#[component(on_discard = crate::sync::mark_properties)]
+#[reflect(Component, Debug, PartialEq)]
+pub struct MaxContactImpulse(pub f32);
+
 /// A force in world space, applied at the center of mass in every step. Changing it
 /// wakes the body.
 #[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Deref, DerefMut)]
@@ -152,6 +190,9 @@ pub struct ConstantTorque(pub Vec3);
 /// nothing until something wakes it. Maintained by physics; use
 /// [`PhysicsEntityCommands::wake_up`] and [`PhysicsEntityCommands::put_to_sleep`] to
 /// change the state.
+///
+/// A dynamic body spawned with `Sleeping` starts asleep, for example a stack that
+/// should stay still until something hits it.
 #[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[reflect(Component, Default, Debug, PartialEq)]
 pub struct Sleeping;

@@ -9,6 +9,7 @@ cargo run --release --example cube_stacks
 | Example | Shows |
 |---|---|
 | `getting_started` | The smallest scene: static ground and a bouncing ball |
+| `primitives` | Every primitive collider, including cylinders and cones, on a slope. Press `D` to disable or enable the front row. |
 | `cube_stacks` | Pyramids of boxes knocked over by balls shot with impulses |
 | `kinematic` | Kinematic bodies driven by velocity and by `Transform` |
 | `mass` | Mass overrides and density: one impulse, different masses |

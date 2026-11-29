@@ -166,6 +166,56 @@ fn apps_release_their_physx_objects() {
         assert_eq!(object_counts(physics).shapes, baseline.shapes);
         assert_eq!(object_counts(physics).materials, baseline.materials);
     }
+    {
+        // Disabled bodies and colliders are released whether or not they are enabled
+        // again, and an app may be dropped while they are disabled.
+        let mut app = weightless_app();
+        let mut bodies = Vec::new();
+        for i in 0..8 {
+            let body = app
+                .world_mut()
+                .spawn((
+                    RigidBody::Dynamic,
+                    Collider::cylinder(0.5, 1.0),
+                    Transform::from_xyz(2.0 * i as f32, 0.0, 0.0),
+                ))
+                .with_child((Collider::cone(0.5, 1.0), ColliderDisabled))
+                .id();
+            bodies.push(body);
+        }
+        let joint = app
+            .world_mut()
+            .spawn(FixedJoint::new(bodies[0], bodies[1]))
+            .id();
+        step(&mut app, 1);
+        assert_eq!(object_counts(physics).shapes, baseline.shapes + 8);
+        for &body in &bodies {
+            app.world_mut().entity_mut(body).insert(RigidBodyDisabled);
+        }
+        step(&mut app, 1);
+        assert_eq!(stats(&app).rigid_actors, 0);
+        for (i, &body) in bodies.iter().enumerate() {
+            match i % 4 {
+                0 => {
+                    app.world_mut().despawn(body);
+                }
+                1 => {
+                    app.world_mut()
+                        .entity_mut(body)
+                        .remove::<RigidBodyDisabled>();
+                }
+                2 => {
+                    app.world_mut().entity_mut(body).insert(RigidBody::Static);
+                }
+                _ => {}
+            }
+        }
+        app.world_mut().despawn(joint);
+        step(&mut app, 1);
+        assert_eq!(object_counts(physics).shapes, baseline.shapes + 6);
+        assert_eq!(object_counts(physics).constraints, baseline.constraints);
+        assert_eq!(stats(&app).physx_reports, 0);
+    }
 
     let after = object_counts(physics);
     assert_eq!(after.scenes, baseline.scenes);

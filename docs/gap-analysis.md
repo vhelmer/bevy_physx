@@ -40,12 +40,12 @@ or it is a notable difference from O3DE; **low** means it is useful but optional
 | Area | Gap | Reference | Priority | Increment |
 |---|---|---|---|---|
 | Rendering | Transform interpolation between fixed steps. `architecture.md` describes `TransformInterpolation`, but it is not implemented. | O3DE `m_interpolateMotion`, Avian | high | 6b (done) |
-| Colliders | Per-collider contact and rest offsets | O3DE `ColliderConfiguration` | high | 6c |
-| Colliders | Simulation-only and query-only colliders; disabling a collider without removing it | O3DE `m_isSimulated`, `m_isInSceneQueries`; Avian `ColliderDisabled` | high | 6c |
-| Bodies | Disabling a body without despawning it; starting asleep | O3DE `SetSimulationEnabled`, `m_startAsleep`; Avian `RigidBodyDisabled` | high | 6c |
-| Bodies | Solver iteration counts, max depenetration velocity, max contact impulse | O3DE `setSolverIterationCounts`; PhysX SDK | high | 6c |
-| Colliders | Cylinder and cone primitives (now only through `ColliderMesh`) | O3DE `ShapeType::Cylinder`; PhysX `PxConvexCoreGeometry` | high | 6c |
-| Scene | Bounce threshold velocity and the PCM switch | O3DE `SceneConfiguration` | medium | 6c |
+| Colliders | Per-collider contact and rest offsets | O3DE `ColliderConfiguration` | high | 6c (done) |
+| Colliders | Simulation-only and query-only colliders; disabling a collider without removing it | O3DE `m_isSimulated`, `m_isInSceneQueries`; Avian `ColliderDisabled` | high | 6c (done) |
+| Bodies | Disabling a body without despawning it; starting asleep | O3DE `SetSimulationEnabled`, `m_startAsleep`; Avian `RigidBodyDisabled` | high | 6c (done) |
+| Bodies | Solver iteration counts, max depenetration velocity, max contact impulse | O3DE `setSolverIterationCounts`; PhysX SDK | high | 6c (done) |
+| Colliders | Cylinder and cone primitives (now only through `ColliderMesh`) | O3DE `ShapeType::Cylinder`; PhysX `PxConvexCoreGeometry` | high | 6c (done) |
+| Scene | Bounce threshold velocity and the PCM switch | O3DE `SceneConfiguration` | medium | 6c (done) |
 | Queries | Batched shape casts and overlaps; asynchronous queries | O3DE `QuerySceneBatch`, `QuerySceneAsyncBatch` | medium | 6d |
 | Queries | Face index and barycentric coordinates in hits; any-hit mode | O3DE `HitFlags` | medium | 6d |
 | Queries | Closest point, point containment and penetration depth | PhysX `PxGeometryQuery`; Avian `project_point` | medium | 6d |
@@ -53,6 +53,7 @@ or it is a notable difference from O3DE; **low** means it is useful but optional
 | Queries | A `bevy_picking` backend | Avian | medium | 6d |
 | Characters | Hit reports with the entities touched; pushing dynamic bodies | O3DE `onShapeHit` | medium | 6e |
 | Characters | Box controller, up direction, minimum move distance, maximum speed, ground detection | O3DE `Character`, `CharacterGameplayComponent` | medium | 6e |
+| Characters | Collision with cylinder and cone colliders, which the PhysX controller ignores (`PxConvexCoreGeometry`) | PhysX CCT | high | 6e |
 | Meshes | Several materials per triangle mesh or height field; height-field holes | O3DE material slots, per-sample height-field materials | high | 6f |
 | Joints | Collision between jointed bodies; joint force read-back | PhysX `eCOLLISION_ENABLED`, `PxConstraint::getForce` | medium | 6g |
 | Articulations | Joint friction, armature and maximum joint velocity; incoming joint force (O3DE force sensors); mimic joints | O3DE `ArticulationLinkConfiguration`, sensors; PhysX `PxArticulationMimicJoint` | medium | 6g |

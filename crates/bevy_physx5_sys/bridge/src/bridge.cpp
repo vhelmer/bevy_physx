@@ -759,6 +759,10 @@ extern "C" BpxStatus bpx_scene_create(BpxPhysics* physics, const BpxSceneDesc* d
     sceneDesc.staticKineFilteringMode = PxPairFilteringMode::eKEEP;
     sceneDesc.flags |= PxSceneFlag::eENABLE_ACTIVE_ACTORS | PxSceneFlag::eENABLE_CCD;
     if (desc->flags & BPX_SCENE_FLAG_ENHANCED_DETERMINISM) sceneDesc.flags |= PxSceneFlag::eENABLE_ENHANCED_DETERMINISM;
+    if (desc->flags & BPX_SCENE_FLAG_DISABLE_PCM) sceneDesc.flags &= ~PxSceneFlags(PxSceneFlag::eENABLE_PCM);
+    if (isFinite(desc->bounce_threshold_velocity) && desc->bounce_threshold_velocity > 0.0f) {
+        sceneDesc.bounceThresholdVelocity = desc->bounce_threshold_velocity;
+    }
 
     switch (desc->solver) {
         case BPX_SOLVER_PGS: sceneDesc.solverType = PxSolverType::ePGS; break;
@@ -1482,7 +1486,10 @@ extern "C" BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProp
     const auto velocityLimit = [&](float v) { return nonNegative(v) && v <= 1e16f; };
     if (!nonNegative(p.linear_damping) || !nonNegative(p.angular_damping) ||
         !velocityLimit(p.max_linear_velocity) || !velocityLimit(p.max_angular_velocity) ||
-        (rigid != nullptr && (!nonNegative(p.sleep_threshold) || (p.lock_flags & ~0x3Fu) != 0))) {
+        (rigid != nullptr && (!nonNegative(p.sleep_threshold) || (p.lock_flags & ~0x3Fu) != 0 ||
+                              p.position_iterations < 1 || p.position_iterations > 255 ||
+                              p.velocity_iterations > 255 || !isPositive(p.max_depenetration_velocity) ||
+                              !(p.max_contact_impulse >= 0.0f)))) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
     const bool ccd = (p.flags & BPX_BODY_FLAG_CCD) != 0;
@@ -1498,6 +1505,9 @@ extern "C" BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProp
         rigid->setActorFlag(PxActorFlag::eDISABLE_GRAVITY, (p.flags & BPX_BODY_FLAG_DISABLE_GRAVITY) != 0);
         rigid->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_CCD, ccd && !unsupportedCcd && !isKinematic(*rigid));
         rigid->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD, (p.flags & BPX_BODY_FLAG_SPECULATIVE_CCD) != 0);
+        rigid->setSolverIterationCounts(p.position_iterations, p.velocity_iterations);
+        rigid->setMaxDepenetrationVelocity(p.max_depenetration_velocity);
+        rigid->setMaxContactImpulse(p.max_contact_impulse);
     }
     return unsupportedCcd ? BPX_ERR_DIRECT_GPU_UNSUPPORTED : BPX_OK;
 }
@@ -1551,6 +1561,23 @@ extern "C" BpxStatus bpx_actor_put_to_sleep(BpxActor* actor) {
     if (body == nullptr || isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
     if (usesDirectGpu(*body)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
     body->putToSleep();
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_scene_set_actor_enabled(BpxScene* scene, BpxActor* actor, bool enabled) {
+    if (scene == nullptr || actor == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    PxRigidActor& rigid = *px(actor);
+    if (rigid.is<PxArticulationLink>() != nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    if (bpx_scene_uses_direct_gpu(scene)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
+    PxScene* current = rigid.getScene();
+    if (current != nullptr && current != scene->scene) return BPX_ERR_INVALID_ARGUMENT;
+    if (enabled && current == nullptr) {
+        if (!scene->scene->addActor(rigid)) return BPX_ERR_CREATION_FAILED;
+    } else if (!enabled && current != nullptr) {
+        // Pairs of the removed shapes report their end in the next step.
+        recordRemovedShapes(rigid);
+        scene->scene->removeActor(rigid);
+    }
     return BPX_OK;
 }
 
@@ -1753,7 +1780,12 @@ extern "C" BpxStatus bpx_joint_create(BpxScene* scene, BpxActor* actor0, BpxActo
     PxRigidActor* b = px(actor1);
     const BpxFixedJointDesc& base = desc->base;
     if (bpx_scene_uses_direct_gpu(scene) && desc->kind != BPX_JOINT_D6) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
-    if (a->getScene() != scene->scene || b->getScene() != scene->scene ||
+    // A removed actor (bpx_scene_set_actor_enabled) has no scene; the joint joins the
+    // simulation once both actors are in it.
+    const auto inScene = [&](const PxRigidActor* actor) {
+        return actor->getScene() == scene->scene || actor->getScene() == nullptr;
+    };
+    if (!inScene(a) || !inScene(b) ||
         (!a->is<PxRigidBody>() && !b->is<PxRigidBody>()) ||
         !isValid(base.local_frame0) || !isValid(base.local_frame1) ||
         !nonnegative(base.break_force) || !nonnegative(base.break_torque)) {
@@ -2018,6 +2050,14 @@ bool makeGeometry(const BpxGeometry& g, PxGeometryHolder& out) {
             out.storeAny(PxCapsuleGeometry(p[0], p[1]));
             return true;
         case BPX_GEOMETRY_PLANE: out.storeAny(PxPlaneGeometry()); return true;
+        case BPX_GEOMETRY_CYLINDER:
+            if (!isPositive(p[0]) || !isPositive(p[1])) return false;
+            out.storeAny(PxConvexCoreGeometry(PxConvexCore::Cylinder(p[1], p[0])));
+            return true;
+        case BPX_GEOMETRY_CONE:
+            if (!isPositive(p[0]) || !isPositive(p[1])) return false;
+            out.storeAny(PxConvexCoreGeometry(PxConvexCore::Cone(p[1], p[0])));
+            return true;
         default: break;
     }
     if (g.mesh == nullptr) return false;
@@ -2084,6 +2124,22 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
     }
     PxShape* shape = PxRigidActorExt::createExclusiveShape(rigid, geometry.any(), material, flags);
     if (shape == nullptr) return BPX_ERR_CREATION_FAILED;
+
+    // NaN keeps the default; the pair must satisfy rest < contact, contact >= 0.
+    const PxReal contactOffset = std::isnan(desc->contact_offset) ? shape->getContactOffset() : desc->contact_offset;
+    const PxReal restOffset = std::isnan(desc->rest_offset) ? shape->getRestOffset() : desc->rest_offset;
+    if (!isFinite(contactOffset) || !isFinite(restOffset) || contactOffset < 0.0f || restOffset >= contactOffset) {
+        rigid.detachShape(*shape);
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    // Set in an order that keeps rest < contact at every point.
+    if (restOffset < shape->getContactOffset()) {
+        shape->setRestOffset(restOffset);
+        shape->setContactOffset(contactOffset);
+    } else {
+        shape->setContactOffset(contactOffset);
+        shape->setRestOffset(restOffset);
+    }
 
     shape->setLocalPose(localPose);
     shape->userData = reinterpret_cast<void*>(static_cast<uintptr_t>(desc->user_data));

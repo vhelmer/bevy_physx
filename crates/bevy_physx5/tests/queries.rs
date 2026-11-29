@@ -320,3 +320,63 @@ fn invalid_queries_find_nothing() {
     assert_eq!(results, (None, None, None));
     assert_eq!(stats(&app).physx_reports, 0);
 }
+
+#[test]
+fn cylinders_and_cones_work_in_queries() {
+    let mut app = weightless_app();
+    let wall = wall(&mut app, 5.0);
+    let cylinder = spawn(
+        &mut app,
+        (
+            Collider::cylinder(0.5, 2.0),
+            Transform::from_xyz(0.0, 0.0, 5.0),
+        ),
+    );
+    let cone = spawn(
+        &mut app,
+        (
+            Collider::cone(1.0, 2.0),
+            Transform::from_xyz(0.0, 0.0, -5.0),
+        ),
+    );
+    step(&mut app, 1);
+
+    // Rays hit the curved side of the cylinder and the slanted side of the cone.
+    let ray = |app: &mut App, from: Vec3, direction: Dir3| {
+        query(app, move |q| {
+            q.cast_ray(from, direction, 100.0, &QueryFilter::default())
+        })
+    };
+    let hit = ray(&mut app, Vec3::new(0.0, 0.5, 0.0), Dir3::Z).unwrap();
+    assert_eq!(hit.collider, cylinder);
+    assert!((hit.distance - 4.5).abs() < 1e-3, "{hit:?}");
+    // Halfway up, the cone's radius is 0.5.
+    let hit = ray(&mut app, Vec3::ZERO, Dir3::NEG_Z).unwrap();
+    assert_eq!(hit.collider, cone);
+    assert!((hit.distance - 4.5).abs() < 1e-3, "{hit:?}");
+
+    let cast = query(&mut app, |q| {
+        q.cast_shape(
+            &Collider::cylinder(0.25, 2.0),
+            Isometry3d::IDENTITY,
+            Dir3::X,
+            100.0,
+            &QueryFilter::default(),
+        )
+    })
+    .unwrap();
+    assert_eq!(cast.collider, wall);
+    assert!((cast.distance - 4.25).abs() < 1e-3, "{cast:?}");
+
+    let found = query(&mut app, |q| {
+        let mut out = Vec::new();
+        q.overlap(
+            &Collider::cone(0.5, 1.0),
+            Isometry3d::from_translation(Vec3::new(0.0, 0.0, 4.6)),
+            &QueryFilter::default(),
+            &mut out,
+        );
+        out
+    });
+    assert_eq!(found, vec![cylinder]);
+}

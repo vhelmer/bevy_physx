@@ -29,6 +29,21 @@ pub enum RigidBody {
     Static,
 }
 
+/// Takes a rigid body out of the simulation without despawning it.
+///
+/// The body keeps its colliders, pose and velocities, but does not move, collide,
+/// appear in scene queries or report events; pairs it touched report their end.
+/// Joints attached to it pause. Removing the component puts the body back where it
+/// was, with the velocities it had. Forces, impulses and sleep commands sent while it
+/// is disabled are dropped. Moving its [`Transform`] teleports it.
+///
+/// Also disables a standalone collider (the implicit static body). Articulation links
+/// cannot be disabled; they get a [`PhysicsError`](crate::PhysicsError).
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[component(on_discard = crate::sync::mark_enabled)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct RigidBodyDisabled;
+
 /// Linear velocity of a rigid body in world space, in units per second.
 ///
 /// Physics updates it for dynamic bodies after every step. Setting it on a dynamic

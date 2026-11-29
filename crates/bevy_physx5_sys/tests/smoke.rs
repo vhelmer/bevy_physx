@@ -100,6 +100,7 @@ fn bridge_end_to_end() {
         flags: 0,
         scratch_blocks: 4,
         gpu_mode: BPX_GPU_OFF,
+        bounce_threshold_velocity: 0.0,
     };
     let mut scene = ptr::null_mut();
     // SAFETY: valid physics handle, descriptor and out-pointer.
@@ -145,6 +146,8 @@ fn bridge_end_to_end() {
         filter: ALL,
         user_data: 7,
         filter_id: 0,
+        contact_offset: f32::NAN,
+        rest_offset: f32::NAN,
     };
     // SAFETY: valid scene, descriptors and out-pointers; `ball` is live after create.
     unsafe {
@@ -327,6 +330,10 @@ fn bridge_end_to_end() {
         sleep_threshold: 0.0,
         lock_flags: BPX_LOCK_LINEAR_Y,
         flags: BPX_BODY_FLAG_DISABLE_GRAVITY | BPX_BODY_FLAG_CCD,
+        position_iterations: 4,
+        velocity_iterations: 1,
+        max_depenetration_velocity: f32::MAX,
+        max_contact_impulse: f32::MAX,
     };
     let impulse = BpxVec3 {
         x: 8.0,
@@ -413,6 +420,7 @@ fn bridge_end_to_end() {
     check_queries(scene, material);
 
     check_meshes(physics, scene, material, &baseline);
+    check_convex_cores_offsets_and_enabling(scene, material);
 
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");
@@ -500,6 +508,8 @@ fn check_events(scene: *mut BpxScene, material: *mut BpxMaterial) {
         filter,
         user_data,
         filter_id: 0,
+        contact_offset: f32::NAN,
+        rest_offset: f32::NAN,
     };
     let solid = BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY;
     let reporting = BpxFilter {
@@ -627,6 +637,8 @@ fn check_queries(scene: *mut BpxScene, material: *mut BpxMaterial) {
         filter: BpxFilter { memberships, ..ALL },
         user_data: 0,
         filter_id: 0,
+        contact_offset: f32::NAN,
+        rest_offset: f32::NAN,
     };
     let mut ground_shape = shape([10.0, 0.5, 10.0], 1);
     ground_shape.user_data = 501;
@@ -872,6 +884,8 @@ fn check_meshes(
         filter: ALL,
         user_data: 0,
         filter_id: 0,
+        contact_offset: f32::NAN,
+        rest_offset: f32::NAN,
     };
     let ground = spawn(
         scene,
@@ -952,4 +966,114 @@ fn check_meshes(
     assert_eq!(counts.convex_meshes, baseline.convex_meshes);
     assert_eq!(counts.triangle_meshes, baseline.triangle_meshes);
     assert_eq!(counts.height_fields, baseline.height_fields);
+}
+
+/// Cylinders and cones, shape offsets, solver properties, and removing an actor from
+/// the scene and adding it back.
+fn check_convex_cores_offsets_and_enabling(scene: *mut BpxScene, material: *mut BpxMaterial) {
+    let shape = |kind, params: [f32; 3], contact_offset, rest_offset| BpxShapeDesc {
+        geometry: BpxGeometry {
+            kind,
+            params,
+            mesh: ptr::null(),
+        },
+        local_pose: IDENTITY,
+        material,
+        flags: BPX_SHAPE_FLAG_SIMULATION | BPX_SHAPE_FLAG_SCENE_QUERY,
+        filter: ALL,
+        user_data: 0,
+        filter_id: 0,
+        contact_offset,
+        rest_offset,
+    };
+    let mass_of = |actor: *mut BpxActor| {
+        let mut mass = 0.0;
+        // SAFETY: live actor; null shapes with count 0 use density 1; valid out-pointer.
+        unsafe {
+            assert_ok(
+                bpx_actor_update_mass(actor, ptr::null(), ptr::null(), 0, ptr::null()),
+                "mass",
+            );
+            assert_ok(bpx_actor_get_mass(actor, &mut mass), "get mass");
+        }
+        mass
+    };
+    let pi = std::f32::consts::PI;
+    let cylinder = spawn(
+        scene,
+        BPX_BODY_DYNAMIC,
+        at(500.0, 5.0),
+        900,
+        shape(BPX_GEOMETRY_CYLINDER, [0.5, 2.0, 0.0], f32::NAN, f32::NAN),
+    );
+    let expected = pi * 0.25 * 2.0;
+    assert!((mass_of(cylinder) - expected).abs() < 1e-3 * expected);
+    let cone = spawn(
+        scene,
+        BPX_BODY_DYNAMIC,
+        at(510.0, 5.0),
+        901,
+        shape(BPX_GEOMETRY_CONE, [0.5, 2.0, 0.0], 0.1, 0.05),
+    );
+    let expected = pi * 0.25 * 2.0 / 3.0;
+    assert!((mass_of(cone) - expected).abs() < 1e-3 * expected);
+
+    let mut raw_shape = ptr::null_mut();
+    let invalid = [
+        shape(BPX_GEOMETRY_CYLINDER, [0.0, 1.0, 0.0], f32::NAN, f32::NAN),
+        shape(BPX_GEOMETRY_SPHERE, [0.5, 0.0, 0.0], 0.1, 0.1),
+        shape(BPX_GEOMETRY_SPHERE, [0.5, 0.0, 0.0], -0.1, f32::NAN),
+    ];
+    for desc in invalid {
+        // SAFETY: live actor; valid descriptor and out-pointer.
+        let status = unsafe { bpx_actor_attach_shape(cone, &desc, &mut raw_shape) };
+        assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
+    }
+
+    let mut properties = BpxBodyProperties {
+        linear_damping: 0.0,
+        angular_damping: 0.05,
+        max_linear_velocity: 1e16,
+        max_angular_velocity: 100.0,
+        sleep_threshold: 0.0,
+        lock_flags: 0,
+        flags: 0,
+        position_iterations: 8,
+        velocity_iterations: 2,
+        max_depenetration_velocity: 1.0,
+        max_contact_impulse: 100.0,
+    };
+    // SAFETY: live actor and valid properties.
+    unsafe {
+        assert_ok(
+            bpx_actor_set_properties(cylinder, &properties),
+            "solver properties",
+        );
+        properties.position_iterations = 0;
+        assert_eq!(
+            bpx_actor_set_properties(cylinder, &properties),
+            BPX_ERR_INVALID_ARGUMENT
+        );
+
+        let actors = bpx_scene_rigid_actor_count(scene);
+        assert_ok(
+            bpx_scene_set_actor_enabled(scene, cylinder, false),
+            "disable",
+        );
+        assert_ok(
+            bpx_scene_set_actor_enabled(scene, cylinder, false),
+            "disable twice",
+        );
+        assert_eq!(bpx_scene_rigid_actor_count(scene), actors - 1);
+        assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "step without it");
+        assert_ok(bpx_scene_set_actor_enabled(scene, cylinder, true), "enable");
+        assert_eq!(bpx_scene_rigid_actor_count(scene), actors);
+        assert_ok(bpx_scene_step(scene, 1.0 / 60.0), "step with it");
+
+        // A disabled actor can still be released.
+        assert_ok(bpx_scene_set_actor_enabled(scene, cone, false), "disable");
+        bpx_actor_release(cylinder);
+        bpx_actor_release(cone);
+        assert_eq!(bpx_scene_rigid_actor_count(scene), actors - 2);
+    }
 }

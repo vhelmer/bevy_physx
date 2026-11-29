@@ -4,6 +4,21 @@
 
  - `TransformInterpolation`: smooths the rendered motion of a body between fixed
    physics steps; the examples enable it for dynamic bodies
+ - `Collider::cylinder` and `Collider::cone`, exact PhysX convex-core shapes; the
+   character controller does not collide with them yet
+ - `RigidBodyDisabled` takes a body out of the simulation, queries and events
+   without despawning it, and `ColliderDisabled` does the same for a collider
+ - `QueryOnly` and `ExcludeFromQueries` colliders
+ - `ColliderOffsets` for per-collider contact and rest offsets
+ - `SolverIterations`, `MaxDepenetrationSpeed` and `MaxContactImpulse`
+ - dynamic bodies spawned with `Sleeping` start asleep
+ - `PhysicsPlugin::bounce_threshold` and `PhysicsPlugin::pcm`
+
+### Changed
+
+ - `PhysicsPlugin` has two new public fields; construct it with `..default()`
+ - bridge ABI 15: shape offsets, solver properties, scene settings, convex-core
+   geometry and `bpx_scene_set_actor_enabled`; joints may connect removed actors
 
 ## 0.10.0-alpha.1 - Bevy 0.20 - 2026-11-29
 

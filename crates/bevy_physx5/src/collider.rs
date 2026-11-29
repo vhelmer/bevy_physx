@@ -7,7 +7,7 @@ use bevy::prelude::*;
 
 use bevy::asset::AssetId;
 
-use crate::backend::{Geometry, MeshInfo, MeshKind, ShapeDesc, ShapeFilter};
+use crate::backend::{Geometry, MeshInfo, MeshKind, ShapeDesc, ShapeFilter, ShapeRole};
 use crate::{ColliderMesh, RigidBody};
 
 /// The collision shape of an entity.
@@ -32,6 +32,11 @@ pub enum Collider {
     Cuboid(Cuboid),
     /// A capsule along the local Y axis.
     Capsule(Capsule3d),
+    /// A cylinder along the local Y axis, centered on the collider's origin.
+    Cylinder(Cylinder),
+    /// A cone along the local Y axis with its apex at +Y, centered halfway between
+    /// apex and base.
+    Cone(Cone),
     /// Everything below an infinite plane through the entity's origin, whose normal
     /// points out of the solid side. Only for static bodies.
     HalfSpace(InfinitePlane3d),
@@ -54,6 +59,16 @@ impl Collider {
     /// A capsule along Y with the given radius and length of its cylindrical part.
     pub fn capsule(radius: f32, length: f32) -> Self {
         Self::Capsule(Capsule3d::new(radius, length))
+    }
+
+    /// A cylinder along Y with the given radius and full height.
+    pub fn cylinder(radius: f32, height: f32) -> Self {
+        Self::Cylinder(Cylinder::new(radius, height))
+    }
+
+    /// A cone along Y with the given base radius and full height, apex at +Y.
+    pub fn cone(radius: f32, height: f32) -> Self {
+        Self::Cone(Cone { radius, height })
     }
 
     /// A half-space whose surface passes through the entity's origin.
@@ -82,6 +97,18 @@ impl From<Cuboid> for Collider {
 impl From<Capsule3d> for Collider {
     fn from(shape: Capsule3d) -> Self {
         Self::Capsule(shape)
+    }
+}
+
+impl From<Cylinder> for Collider {
+    fn from(shape: Cylinder) -> Self {
+        Self::Cylinder(shape)
+    }
+}
+
+impl From<Cone> for Collider {
+    fn from(shape: Cone) -> Self {
+        Self::Cone(shape)
     }
 }
 
@@ -114,6 +141,45 @@ impl Default for ColliderDensity {
 #[component(on_discard = crate::sync::mark_collider)]
 #[reflect(Component, Default, Debug, PartialEq)]
 pub struct Sensor;
+
+/// Takes a collider out of physics without removing it: it does not collide, is not
+/// seen by scene queries, reports no events and adds no mass. Removing the component
+/// restores it.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[component(on_discard = crate::sync::mark_collider)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct ColliderDisabled;
+
+/// Makes a collider visible to scene queries only: nothing collides with it and it
+/// adds no mass to its body. Cannot be combined with [`Sensor`] or
+/// [`ExcludeFromQueries`].
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[component(on_discard = crate::sync::mark_collider)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct QueryOnly;
+
+/// Hides a collider from scene queries; it still collides, and characters still
+/// collide with it.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[component(on_discard = crate::sync::mark_collider)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct ExcludeFromQueries;
+
+/// Distances that control when contacts start and where bodies come to rest. The
+/// resulting contact offset must exceed the rest offset, otherwise the collider gets a
+/// [`PhysicsError`]. Offsets are not scaled with the entity.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq)]
+#[component(on_discard = crate::sync::mark_collider)]
+#[reflect(Component, Default, Debug, PartialEq)]
+pub struct ColliderOffsets {
+    /// Contacts are generated once shapes are closer than this (`>= 0`). Larger values
+    /// catch fast motion earlier but create more contacts. `None` keeps the PhysX
+    /// default of `0.02 * length_scale`.
+    pub contact: Option<f32>,
+    /// Shapes come to rest at this distance from each other; negative values let them
+    /// sink in. `None` keeps 0.
+    pub rest: Option<f32>,
+}
 
 /// The rigid body a collider is attached to. Maintained by physics; do not insert it.
 #[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,8 +280,10 @@ pub(crate) fn shape_desc(
             local_pose,
             material,
             density,
-            sensor: false,
+            role: ShapeRole::Solid,
             filter: ShapeFilter::default(),
+            contact_offset: None,
+            rest_offset: None,
         },
         shape.warning,
     ))
@@ -269,6 +337,34 @@ pub(crate) fn geometry(
                     rotated(Quat::from_rotation_z(FRAC_PI_2)),
                 )
             }
+        }
+        Collider::Cylinder(c) => {
+            if !uniform(scale.x, scale.z) {
+                warning = Some("non-uniform X/Z scale on a cylinder; using the larger one");
+            }
+            let radius = c.radius * scale.x.max(scale.z);
+            let height = 2.0 * c.half_height * scale.y;
+            positive("cylinder radius", radius)?;
+            positive("cylinder height", height)?;
+            // PhysX cylinders lie along X; rotate X onto Y.
+            (
+                Geometry::Cylinder { radius, height },
+                rotated(Quat::from_rotation_z(FRAC_PI_2)),
+            )
+        }
+        Collider::Cone(c) => {
+            if !uniform(scale.x, scale.z) {
+                warning = Some("non-uniform X/Z scale on a cone; using the larger one");
+            }
+            let radius = c.radius * scale.x.max(scale.z);
+            let height = c.height * scale.y;
+            positive("cone radius", radius)?;
+            positive("cone height", height)?;
+            // PhysX cones point along +X; rotate X onto Y.
+            (
+                Geometry::Cone { radius, height },
+                rotated(Quat::from_rotation_z(FRAC_PI_2)),
+            )
         }
         Collider::HalfSpace(plane) => {
             // PhysX planes are `x = 0` with normal +X; rotate X onto the normal.

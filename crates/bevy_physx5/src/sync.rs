@@ -18,8 +18,11 @@ use bevy::ecs::world::DeferredWorld;
 use bevy::math::{Isometry3d, Vec3A};
 use bevy::prelude::*;
 
-use crate::backend::{ActiveBody, BodyProperties, ForceMode, MassOverride, ShapeFilter};
-use crate::collider::{ColliderOf, GeometryError, PhysicsError, Sensor, shape_desc};
+use crate::backend::{ActiveBody, BodyProperties, ForceMode, MassOverride, ShapeFilter, ShapeRole};
+use crate::collider::{
+    ColliderDisabled, ColliderOf, ColliderOffsets, ExcludeFromQueries, GeometryError, PhysicsError,
+    QueryOnly, Sensor, shape_desc,
+};
 use crate::contact_rules::{CollisionExclusions, ContactModification};
 use crate::dynamics::SpeculativeCcd;
 use crate::dynamics::{BodyCommand, BodyCommands};
@@ -31,8 +34,8 @@ use crate::{
     AngularDamping, AngularInertia, AngularVelocity, Articulation, ArticulationLink, Ccd,
     CenterOfMass, Collider, ColliderDensity, ConstantForce, ConstantTorque, DefaultMaterial,
     Gravity, GravityScale, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
-    MaxLinearSpeed, PhysicsBackend, PhysicsMaterial, PhysicsStats, RigidBody, SleepThreshold,
-    Sleeping,
+    MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed, PhysicsBackend, PhysicsMaterial,
+    PhysicsStats, RigidBody, RigidBodyDisabled, SleepThreshold, Sleeping, SolverIterations,
 };
 
 /// Entities whose physics objects must be reconciled in the next `Prepare`.
@@ -50,6 +53,11 @@ pub(crate) struct PendingChanges {
     properties: EntityHashSet,
     /// Colliders whose filtering or event reporting changed.
     filters: EntityHashSet,
+    /// Bodies whose [`RigidBodyDisabled`] state must be applied.
+    enabled: EntityHashSet,
+    /// New dynamic bodies spawned with [`Sleeping`], put to sleep after the user
+    /// changes of their first step are written.
+    start_asleep: EntityHashSet,
 }
 
 impl PendingChanges {
@@ -108,6 +116,10 @@ pub(crate) fn mark_mass(world: DeferredWorld, ctx: HookContext) {
 
 pub(crate) fn mark_properties(world: DeferredWorld, ctx: HookContext) {
     mark(world, ctx.entity, |p| &mut p.properties);
+}
+
+pub(crate) fn mark_enabled(world: DeferredWorld, ctx: HookContext) {
+    mark(world, ctx.entity, |p| &mut p.enabled);
 }
 
 pub(crate) fn mark_filter(world: DeferredWorld, ctx: HookContext) {
@@ -169,6 +181,10 @@ pub(crate) struct ChangeFilters<'w, 's> {
                 Changed<ColliderDensity>,
                 Changed<PhysicsMaterial>,
                 Changed<Sensor>,
+                Changed<ColliderDisabled>,
+                Changed<QueryOnly>,
+                Changed<ExcludeFromQueries>,
+                Changed<ColliderOffsets>,
             )>,
         ),
     >,
@@ -197,6 +213,7 @@ pub(crate) struct ChangeFilters<'w, 's> {
         ),
     >,
     failed_bodies: Query<'w, 's, Entity, (With<RigidBody>, With<PhysicsError>, Changed<Transform>)>,
+    disabled_bodies: Query<'w, 's, Entity, Changed<RigidBodyDisabled>>,
     collider_transforms:
         Query<'w, 's, (Entity, Ref<'static, Transform>), (With<Collider>, Changed<Transform>)>,
     default_material: Res<'w, DefaultMaterial>,
@@ -224,6 +241,18 @@ pub(crate) struct EcsState<'w, 's> {
         ),
     >,
     collider_entities: Query<'w, 's, Entity, With<Collider>>,
+    roles: Query<
+        'w,
+        's,
+        (
+            Has<ColliderDisabled>,
+            Has<QueryOnly>,
+            Has<ExcludeFromQueries>,
+            Option<&'static ColliderOffsets>,
+        ),
+    >,
+    disabled_bodies: Query<'w, 's, (), With<RigidBodyDisabled>>,
+    asleep: Query<'w, 's, (), With<Sleeping>>,
     materials: Query<'w, 's, &'static PhysicsMaterial>,
     errors: Query<'w, 's, (), With<PhysicsError>>,
     tree: TransformTree<'w, 's>,
@@ -271,6 +300,28 @@ impl EcsState<'_, '_> {
             modify_contacts: modification.is_some_and(|rule| !rule.is_empty()),
         };
         (sensor, filter)
+    }
+
+    /// What `collider` takes part in, given whether it is a sensor, and its offsets.
+    fn role(&self, collider: Entity, sensor: bool) -> Result<(ShapeRole, ColliderOffsets), String> {
+        let (_, query_only, no_queries, offsets) = self.roles.get(collider).unwrap_or_default();
+        let role = match (sensor, query_only, no_queries) {
+            (true, true, _) => return Err("a sensor cannot be QueryOnly".into()),
+            (_, true, true) => {
+                return Err("QueryOnly and ExcludeFromQueries exclude each other".into());
+            }
+            (true, false, _) => ShapeRole::Sensor,
+            (false, true, false) => ShapeRole::QueryOnly,
+            (false, false, true) => ShapeRole::SimulationOnly,
+            (false, false, false) => ShapeRole::Solid,
+        };
+        Ok((role, offsets.copied().unwrap_or_default()))
+    }
+
+    fn is_collider_disabled(&self, collider: Entity) -> bool {
+        self.roles
+            .get(collider)
+            .is_ok_and(|(disabled, ..)| disabled)
     }
 
     /// `entity` and its descendants.
@@ -359,6 +410,7 @@ pub(crate) fn apply_pending_changes(
     // Collect dirty entities.
     pending.bodies.extend(&changes.bodies);
     pending.bodies.extend(&changes.failed_bodies);
+    pending.enabled.extend(&changes.disabled_bodies);
     pending.colliders.extend(&changes.colliders);
     for entity in pending
         .materials
@@ -446,6 +498,8 @@ pub(crate) fn apply_pending_changes(
                     }
                     mass_dirty.insert(entity);
                     properties_dirty.insert(entity);
+                    // A body made static or no longer static is a new actor.
+                    pending.enabled.insert(entity);
                     if kind == RigidBody::Static {
                         outcomes.0.push((entity, Outcome::Stopped));
                     }
@@ -481,6 +535,10 @@ pub(crate) fn apply_pending_changes(
                         outcomes.ok(entity);
                         mass_dirty.insert(entity);
                         properties_dirty.insert(entity);
+                        pending.enabled.insert(entity);
+                        if kind == RigidBody::Dynamic && ecs.asleep.contains(entity) {
+                            pending.start_asleep.insert(entity);
+                        }
                         // Colliders below may now belong to this body.
                         pending
                             .colliders
@@ -521,8 +579,13 @@ pub(crate) fn apply_pending_changes(
             mass_dirty.insert(old);
             reshaped.insert(old);
         }
-        let Ok((shape, density)) = ecs.colliders.get(collider) else {
-            // The collider is gone.
+        let Some((shape, density)) = ecs
+            .colliders
+            .get(collider)
+            .ok()
+            .filter(|_| !ecs.is_collider_disabled(collider))
+        else {
+            // The collider is gone or disabled.
             if scene.is_implicit(collider) {
                 scene.release_body(collider);
             }
@@ -569,6 +632,7 @@ pub(crate) fn apply_pending_changes(
                         outcomes.error(collider, format!("cannot create a static body: {e}"));
                         continue;
                     }
+                    pending.enabled.insert(collider);
                 } else if let Err(e) = scene.set_pose(collider, pose(&collider_world)) {
                     outcomes.error(collider, format!("cannot move the static body: {e}"));
                 }
@@ -592,9 +656,14 @@ pub(crate) fn apply_pending_changes(
             |id| scene.mesh_info(id),
         )
         .and_then(|(mut desc, warning)| {
-            (desc.sensor, desc.filter) = ecs.filter(collider);
+            let sensor;
+            (sensor, desc.filter) = ecs.filter(collider);
+            let offsets;
+            (desc.role, offsets) = ecs.role(collider, sensor)?;
+            desc.contact_offset = offsets.contact;
+            desc.rest_offset = offsets.rest;
             if scene.uses_direct_gpu()
-                && (desc.sensor || desc.filter.events || desc.filter.contact_points)
+                && (sensor || desc.filter.events || desc.filter.contact_points)
             {
                 warn_once!(
                     "bevy_physx5: use standard GPU readback for collider events and contact reports"
@@ -637,6 +706,23 @@ pub(crate) fn apply_pending_changes(
         }
     }
 
+    for entity in std::mem::take(&mut pending.enabled) {
+        if scene.body_kind(entity).is_none() {
+            continue;
+        }
+        let disabled = ecs.disabled_bodies.contains(entity);
+        if scene.articulation_owner(entity).is_some() {
+            if disabled {
+                outcomes.error(entity, "articulation links cannot be disabled".into());
+            }
+            continue;
+        }
+        if let Err(e) = scene.set_body_enabled(entity, !disabled) {
+            let action = if disabled { "disable" } else { "enable" };
+            outcomes.error(entity, format!("cannot {action} the body: {e}"));
+        }
+    }
+
     for body in reshaped {
         if scene.body_kind(body) == Some(RigidBody::Dynamic)
             && let Err(e) = scene.wake_up(body)
@@ -649,6 +735,7 @@ pub(crate) fn apply_pending_changes(
     // Mass and properties are applied by `apply_body_properties`, which runs next.
     pending_changes.mass = mass_dirty;
     pending_changes.properties = properties_dirty;
+    pending_changes.start_asleep = pending.start_asleep;
 }
 
 type MassQuery = (
@@ -667,6 +754,9 @@ type PropertiesQuery = (
     Has<SpeculativeCcd>,
     Option<&'static GravityScale>,
     Option<&'static SleepThreshold>,
+    Option<&'static SolverIterations>,
+    Option<&'static MaxDepenetrationSpeed>,
+    Option<&'static MaxContactImpulse>,
 );
 
 /// Pushes mass overrides and motion properties of new and changed bodies.
@@ -700,6 +790,9 @@ pub(crate) fn apply_body_properties(
                     Changed<SpeculativeCcd>,
                     Changed<GravityScale>,
                     Changed<SleepThreshold>,
+                    Changed<SolverIterations>,
+                    Changed<MaxDepenetrationSpeed>,
+                    Changed<MaxContactImpulse>,
                 )>,
             ),
             (
@@ -761,6 +854,9 @@ pub(crate) fn apply_body_properties(
             speculative_ccd,
             gravity,
             sleep,
+            iterations,
+            max_depenetration,
+            max_impulse,
         )) = properties.get(body)
         else {
             continue;
@@ -777,6 +873,10 @@ pub(crate) fn apply_body_properties(
             // Scaled gravity is applied as an acceleration in `write_forces`.
             // Direct GPU still supports switching the scene's gravity off per body.
             gravity: gravity.is_none_or(|g| scene.uses_direct_gpu() && g.0 != 0.0),
+            position_iterations: iterations.copied().unwrap_or_default().position,
+            velocity_iterations: iterations.copied().unwrap_or_default().velocity,
+            max_depenetration_speed: max_depenetration.map_or(f32::MAX, |m| m.0),
+            max_contact_impulse: max_impulse.map_or(f32::MAX, |m| m.0),
         };
         match scene.set_properties(body, &p) {
             // PhysX does not wake sleeping bodies when, for example, gravity is
@@ -797,6 +897,7 @@ pub(crate) fn apply_body_properties(
 /// Pushes poses and velocities that users changed since the last read-back.
 pub(crate) fn write_user_changes(
     mut backend: ResMut<PhysicsBackend>,
+    mut pending: ResMut<PendingChanges>,
     last_readback: Res<LastReadback>,
     ticks: SystemChangeTick,
     mut poses: Query<
@@ -854,6 +955,15 @@ pub(crate) fn write_user_changes(
         }
         if let Err(e) = scene.set_velocities(entity, linear.0, angular.0) {
             warn!("{entity}: ignoring invalid velocity: {e}");
+        }
+    }
+
+    // After the initial velocities, which wake the body.
+    for entity in std::mem::take(&mut pending.start_asleep) {
+        if scene.body_kind(entity) == Some(RigidBody::Dynamic)
+            && let Err(e) = scene.put_to_sleep(entity)
+        {
+            warn!("{entity}: cannot start asleep: {e}");
         }
     }
 }

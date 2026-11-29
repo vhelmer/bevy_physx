@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 14u
+#define BPX_BRIDGE_ABI_VERSION 15u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -215,6 +215,8 @@ typedef struct BpxScene BpxScene;
 
 #define BPX_SCENE_FLAG_ENHANCED_DETERMINISM (1u << 0)
 #define BPX_SCENE_FLAG_DIRECT_GPU (1u << 1)
+/* Use the classic contact generation instead of persistent contact manifolds. */
+#define BPX_SCENE_FLAG_DISABLE_PCM (1u << 2)
 
 #define BPX_GPU_OFF 0u
 #define BPX_GPU_AUTO 1u
@@ -231,6 +233,9 @@ typedef struct BpxSceneDesc {
     /* Size of the simulation scratch block in 16 KiB units; 0 disables it. */
     uint32_t scratch_blocks;
     uint32_t gpu_mode;    /* BPX_GPU_* */
+    /* Relative normal speed below which contacts do not bounce; <= 0 keeps the
+     * PhysX default (0.2 times the speed scale). */
+    float bounce_threshold_velocity;
 } BpxSceneDesc;
 
 /* Active-actor reporting, sleep notifications, and swept CCD are enabled for standard
@@ -547,11 +552,18 @@ typedef struct BpxBodyProperties {
     float sleep_threshold;
     uint32_t lock_flags; /* BPX_LOCK_* */
     uint32_t flags;      /* BPX_BODY_FLAG_* */
+    uint32_t position_iterations; /* [1, 255] */
+    uint32_t velocity_iterations; /* [0, 255] */
+    /* Maximum speed at which the solver pushes overlapping bodies apart; > 0. */
+    float max_depenetration_velocity;
+    /* Maximum impulse of any contact on the body; >= 0. */
+    float max_contact_impulse;
 } BpxBodyProperties;
 
 /* Applies damping and speed limits to dynamic and kinematic bodies and articulation
- * links. Sleep threshold, lock flags and actor flags apply only to standalone
- * bodies. The applicable values are validated before any are applied. */
+ * links. Sleep threshold, lock flags, actor flags, solver iterations and contact
+ * limits apply only to standalone bodies. The applicable values are validated before
+ * any are applied. */
 BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProperties* properties);
 
 #define BPX_FORCE_MODE_FORCE 0u
@@ -568,6 +580,15 @@ BpxStatus bpx_actor_wake_up(BpxActor* actor);
 BpxStatus bpx_actor_put_to_sleep(BpxActor* actor);
 BpxStatus bpx_actor_is_sleeping(const BpxActor* actor, bool* out_sleeping);
 
+/*
+ * Removes a standalone actor from `scene`, or adds it back. A removed actor keeps its
+ * shapes, pose and velocities, but takes no part in the simulation, scene queries or
+ * events, and touching pairs report their end in the next step. While removed, forces,
+ * wake-up, sleep and kinematic targets are rejected. Articulation links and Direct GPU
+ * scenes are rejected.
+ */
+BpxStatus bpx_scene_set_actor_enabled(BpxScene* scene, BpxActor* actor, bool enabled);
+
 /* ------------------------------------------------------------------------- */
 /* Joints                                                                    */
 /* ------------------------------------------------------------------------- */
@@ -582,8 +603,10 @@ typedef struct BpxFixedJointDesc {
     uint64_t user_data;
 } BpxFixedJointDesc;
 
-/* Both actors must be distinct and in this scene, with at least one rigid dynamic
- * actor (which may be kinematic). Frames are relative to the corresponding actor. */
+/* Both actors must be distinct and in this scene, or removed from it with
+ * bpx_scene_set_actor_enabled, with at least one rigid dynamic actor (which may be
+ * kinematic). Frames are relative to the corresponding actor. The joint is simulated
+ * while both actors are in the scene. */
 BpxStatus bpx_fixed_joint_create(BpxScene* scene, BpxActor* actor0, BpxActor* actor1,
                                  const BpxFixedJointDesc* desc, BpxJoint** out_joint);
 
@@ -735,6 +758,11 @@ uint32_t bpx_articulation_joint_states(const BpxArticulation* articulation,
 /* `mesh` is a height field; params[0..3] = row (X), height (Y) and column (Z) scale;
  * static and kinematic actors only */
 #define BPX_GEOMETRY_HEIGHT_FIELD 6u
+/* params[0] = radius, params[1] = height (along X); a convex core geometry */
+#define BPX_GEOMETRY_CYLINDER 7u
+/* params[0] = base radius, params[1] = height (along X, apex at +X); centered halfway
+ * between apex and base; a convex core geometry */
+#define BPX_GEOMETRY_CONE 8u
 
 typedef struct BpxGeometry {
     uint32_t kind; /* BPX_GEOMETRY_* */
@@ -800,6 +828,11 @@ typedef struct BpxShapeDesc {
     BpxFilter filter;
     uint64_t user_data;
     uint32_t filter_id; /* Per-scene identity for pair filtering. Zero opts out. */
+    /* Distance at which contacts are generated (>= 0), and at which bodies come to
+     * rest (negative: inside). NaN keeps the PhysX default; the resulting contact
+     * offset must exceed the rest offset. */
+    float contact_offset;
+    float rest_offset;
 } BpxShapeDesc;
 
 /* Creates a shape owned exclusively by `actor`. The returned pointer stays valid until
