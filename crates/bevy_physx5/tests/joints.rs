@@ -487,7 +487,17 @@ fn joint_force_reports_the_load_on_the_first_body() {
         .world_mut()
         .spawn((suspension(anchor, body), JointForce::default()))
         .id();
-    let silent = app.world_mut().spawn(suspension(anchor, body)).id();
+    // A second body: two joints on one body would share its weight in an order that
+    // differs between the CPU and GPU solvers.
+    let other_anchor = app
+        .world_mut()
+        .spawn((RigidBody::Static, Transform::from_xyz(5.0, 0.0, 0.0)))
+        .id();
+    let other = suspended_body(&mut app);
+    app.world_mut()
+        .entity_mut(other)
+        .insert(Transform::from_xyz(5.0, -2.0, 0.0));
+    let silent = app.world_mut().spawn(suspension(other_anchor, other)).id();
     step(&mut app, 30);
     let JointForce { force, torque } = get::<JointForce>(&app, joint);
     // The body hangs from the anchor, which the joint pulls down by its weight.
