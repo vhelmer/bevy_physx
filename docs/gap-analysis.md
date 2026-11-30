@@ -72,7 +72,7 @@ that Bevy users expect from Avian.
 | Dynamics | Forces and impulses at a world point | Avian `apply_impulse_at_point`; PhysX `PxRigidBodyExt::addForceAtPos` | high | 7b (done) |
 | Dynamics | Reading the mass, centre of mass and inertia that PhysX computed from density | Avian `ComputedMass`, `ComputedCenterOfMass` | medium | 7b (done) |
 | Colliders | Colliders from Bevy primitives (`Collider::from(Cuboid)`) | Avian | low | already present; the review missed the `From` impls |
-| Joints | Soft limits (stiffness, damping, restitution) on revolute, prismatic, spherical and D6 joints | O3DE joint limits; PhysX `PxJointLimitParameters` | medium | 7c |
+| Joints | Soft limits (stiffness, damping, restitution) on revolute, prismatic, spherical and D6 joints | O3DE joint limits; PhysX `PxJointLimitParameters` | medium | 7c (done for revolute, prismatic and D6 springs; see below) |
 
 Deliberately not planned. Each would cost time or add confusion without enough
 benefit:
@@ -91,6 +91,18 @@ benefit:
 - **Disabling sleep per body.** `SleepThreshold(0.0)` already does it.
 - **Dominance groups.** Rarely needed; one-way contacts and contact modification
   (ADR 0013) cover the common cases.
+
+Found while implementing 7c, and left out on purpose:
+
+- **Soft spherical-joint cones.** With a spring, PhysX pulls a `PxSphericalJoint`
+  cone toward its surface even when the joint is inside it, so a resting joint jumps
+  to the edge. Soft swing limits work correctly on D6 joints, which `SwingCone`'s
+  documentation points to.
+- **Limit restitution.** PhysX bounces a limit only when it is already violated
+  (`computeBounceVelocity` in `DyCpuGpu1dConstraint.h`). Limits stop joints exactly at
+  the limit, so in practice they never bounce.
+- **A damping-only limit spring.** It would turn the limit into a damper that the
+  joint passes through, so the bridge requires a positive stiffness.
 
 Kept in Later: material assets shared between colliders, force fields that follow a
 spline, and cloth and destruction (separate gems in O3DE, deformables here).

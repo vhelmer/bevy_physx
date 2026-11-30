@@ -499,3 +499,119 @@ fn joint_force_reports_the_load_on_the_first_body() {
     step(&mut app, 2);
     assert_eq!(get::<JointForce>(&app, joint), JointForce::default());
 }
+
+/// Spawns a ball joined to a static anchor at the origin by the joint `make` builds,
+/// pushes it with `push` in a weightless world, and returns its final transform.
+fn settle<J: Component>(make: impl FnOnce(Entity, Entity) -> J, push: impl Bundle) -> Transform {
+    let mut app = weightless_app();
+    let (anchor, body) = anchor_and_ball(&mut app);
+    let joint = app.world_mut().spawn(make(anchor, body)).id();
+    app.world_mut().entity_mut(body).insert(push);
+    step(&mut app, 192);
+    assert!(!has::<PhysicsError>(&app, joint));
+    assert_eq!(stats(&app).physx_reports, 0);
+    get::<Transform>(&app, body)
+}
+
+#[test]
+fn soft_limits_give_way_like_springs() {
+    // The ball (radius 0.25, density 1) has inertia 2/5 m r² ≈ 1.64e-3. A torque of
+    // 0.01 against a soft limit of stiffness 0.05 settles 0.2 rad past it.
+    let revolute = |limit: JointLimit| {
+        let make = |a, b| {
+            let mut joint = RevoluteJoint::new(a, b);
+            joint.limit = Some(limit);
+            joint
+        };
+        settle(make, ConstantTorque(Vec3::X * 0.01))
+            .rotation
+            .to_scaled_axis()
+            .x
+    };
+    let hard = revolute(JointLimit::new(-0.5, 0.5));
+    assert!((hard - 0.5).abs() < 0.02, "{hard}");
+    let soft = revolute(JointLimit::new(-0.5, 0.5).with_spring(0.05, 0.02));
+    assert!((soft - 0.7).abs() < 0.04, "{soft}");
+
+    // A force of 1 against a linear soft limit of stiffness 10 settles 0.1 past it.
+    let frame = Isometry3d::from_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2));
+    let slide = settle(
+        |a, b| {
+            let mut joint = PrismaticJoint::new(a, b).with_local_frames(frame, frame);
+            joint.limit = Some(JointLimit::new(-0.5, 0.75).with_spring(10.0, 1.6));
+            joint
+        },
+        ConstantForce(Vec3::Y),
+    );
+    assert!(
+        (slide.translation.y - 0.85).abs() < 0.02,
+        "{}",
+        slide.translation
+    );
+
+    // Soft D6 swing limits, as a cone with the other swing free and as a pyramid:
+    // 0.05 / 0.5 = 0.1 past 0.35.
+    let swing = JointLimit::new(-0.35, 0.35).with_spring(0.5, 0.06);
+    for other in [D6Motion::Free, D6Motion::Limited(swing)] {
+        let make = |a, b| {
+            D6Joint::new(a, b)
+                .with_motion(D6Axis::SwingY, D6Motion::Limited(swing))
+                .with_motion(D6Axis::SwingZ, other)
+        };
+        let angle = settle(make, ConstantTorque(Vec3::Y * 0.05))
+            .rotation
+            .to_scaled_axis();
+        assert_near(angle, Vec3::Y * 0.45, 0.02);
+    }
+
+    // Inside its range, a soft limit leaves the joint alone.
+    let make = |a, b| {
+        D6Joint::new(a, b).with_motion(
+            D6Axis::Twist,
+            D6Motion::Limited(JointLimit::new(-1.0, 1.0).with_spring(0.5, 0.06)),
+        )
+    };
+    let angle = settle(make, ConstantTorque(Vec3::ZERO))
+        .rotation
+        .to_scaled_axis();
+    assert!(angle.length() < 1e-4, "{angle}");
+}
+
+#[test]
+fn invalid_limit_springs_report_errors() {
+    let mut app = weightless_app();
+    // Damping alone would let the joint pass through its limit.
+    let (anchor, body) = anchor_and_ball(&mut app);
+    let mut revolute = RevoluteJoint::new(anchor, body);
+    revolute.limit = Some(JointLimit::new(-0.5, 0.5).with_spring(0.0, 1.0));
+    let revolute = app.world_mut().spawn(revolute).id();
+
+    // Different springs on the two swing axes of a D6 joint cannot be represented.
+    let (anchor, body) = anchor_and_ball(&mut app);
+    let hard = JointLimit::new(-0.3, 0.3);
+    let d6 = D6Joint::new(anchor, body)
+        .with_motion(
+            D6Axis::SwingY,
+            D6Motion::Limited(hard.with_spring(1.0, 0.1)),
+        )
+        .with_motion(D6Axis::SwingZ, D6Motion::Limited(hard));
+    let d6 = app.world_mut().spawn(d6).id();
+
+    // Articulation limits are always hard.
+    let base = Articulation {
+        fixed_base: true,
+        self_collision: false,
+    };
+    let root = app.world_mut().spawn((base, Collider::sphere(0.25))).id();
+    let mut joint = ArticulationJoint::revolute()
+        .with_frames(Isometry3d::from_translation(Vec3::Y), Isometry3d::IDENTITY);
+    joint.motion[D6Axis::Twist as usize] = D6Motion::Limited(hard.with_spring(1.0, 0.1));
+    let link = app
+        .world_mut()
+        .spawn((ArticulationLink(root), joint, Collider::sphere(0.25)))
+        .id();
+    step(&mut app, 1);
+    for entity in [revolute, d6, link] {
+        assert!(has::<PhysicsError>(&app, entity), "{entity}");
+    }
+}

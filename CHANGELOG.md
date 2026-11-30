@@ -25,6 +25,8 @@
    `RayHit` and `ShapeHit`
  - `apply_impulse_at_point`, `apply_force` and `apply_force_at_point` commands; the
    forces act for the next physics step only
+ - soft joint limits: `JointLimit::with_spring` on revolute, prismatic and D6 joints;
+   the `ragdoll` example uses soft swing limits
  - `ComputedMass`, maintained by physics on bodies and articulation links: the mass,
    center of mass and principal inertia that PhysX simulates with
  - `ColliderConstructorHierarchy` builds colliders for every render mesh in a
@@ -63,6 +65,8 @@
    incoming joint forces, mimic joints and their object count
  - bridge ABI 20: aggregates with growing capacity, and their object count
  - bridge ABI 21: mass property read-back and forces at a point
+ - bridge ABI 22: springs on joint limits
+ - `JointLimit` has a new public field, `spring`; construct it with `JointLimit::new`
  - `ArticulationJoint` and `ArticulationJointState` have new public fields; construct
    them with `..default()`
  - an articulation wakes up when it returns to the scene after a topology change

@@ -169,9 +169,10 @@ deliberately not planned, and why.
 - **7b.** Forces and impulses at a world point and read-back of the computed mass
   properties. Both need the bridge, which did not report the center of mass.
   Colliders from Bevy primitives already existed (`impl From<Cuboid> for Collider`).
-- **7c.** Soft joint limits on revolute, prismatic, spherical and D6 joints.
+- **7c.** Soft joint limits on revolute, prismatic and D6 joints. Spherical-joint
+  cones stay hard, and limit restitution is not offered; the gap analysis says why.
 - **Exit:** each increment has headless tests; the ragdoll example uses soft limits.
-- **Status (2026-11-30): in progress.** 7a and 7b are done.
+- **Status (2026-11-30): done.** 7a to 7c are done.
 
 ## Later and research
 

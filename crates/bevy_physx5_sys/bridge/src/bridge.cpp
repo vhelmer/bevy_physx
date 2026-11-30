@@ -2044,6 +2044,26 @@ bool validAngles(float min, float max, float bound) {
 
 bool nonnegative(float v) { return isFinite(v) && v >= 0.0f; }
 
+bool hard(const BpxLimitSpring& s) { return s.stiffness == 0.0f && s.damping == 0.0f; }
+
+/* Hard, or a spring whose stiffness keeps the joint near the limit: damping alone
+ * would let the joint pass through it. */
+bool validSpring(const BpxLimitSpring& s) {
+    return hard(s) || (isFinite(s.stiffness) && s.stiffness > 0.0f && nonnegative(s.damping));
+}
+
+bool sameSpring(const BpxLimitSpring& a, const BpxLimitSpring& b) {
+    return a.stiffness == b.stiffness && a.damping == b.damping;
+}
+
+/* Applies `s` to any PhysX joint limit. */
+template <typename Limit>
+Limit soften(Limit limit, const BpxLimitSpring& s) {
+    limit.stiffness = s.stiffness;
+    limit.damping = s.damping;
+    return limit;
+}
+
 constexpr PxD6Axis::Enum kD6Axes[] = {
     PxD6Axis::eX, PxD6Axis::eY, PxD6Axis::eZ, PxD6Axis::eTWIST, PxD6Axis::eSWING1, PxD6Axis::eSWING2,
 };
@@ -2078,9 +2098,16 @@ bool validD6(const BpxD6JointOptions& d) {
             (d.slerp_drive.enabled && i >= kD6Twist && (motion.mode == BPX_D6_LOCKED || drive.enabled))) {
             return false;
         }
-        if (motion.mode == BPX_D6_LIMITED && i < kD6Twist && !validBounds(motion.min, motion.max)) {
+        if (motion.mode == BPX_D6_LIMITED &&
+            (!validSpring(motion.spring) || (i < kD6Twist && !validBounds(motion.min, motion.max)))) {
             return false;
         }
+    }
+    const BpxD6AxisMotion& swingY = d.motion[kD6SwingY];
+    const BpxD6AxisMotion& swingZ = d.motion[kD6SwingZ];
+    if (swingY.mode == BPX_D6_LIMITED && swingZ.mode == BPX_D6_LIMITED &&
+        !sameSpring(swingY.spring, swingZ.spring)) {
+        return false;
     }
     const BpxD6AxisMotion& twist = d.motion[kD6Twist];
     return (twist.mode != BPX_D6_LIMITED || validAngles(twist.min, twist.max, PxTwoPi)) &&
@@ -2099,22 +2126,29 @@ void configureD6(PxD6Joint& joint, const BpxD6JointOptions& d, const PxTolerance
         const BpxD6AxisMotion& motion = d.motion[i];
         joint.setMotion(kD6Axes[i], kD6Motions[motion.mode]);
         if (motion.mode == BPX_D6_LIMITED && i < kD6Twist) {
-            joint.setLinearLimit(kD6Axes[i], PxJointLinearLimitPair(scale, motion.min, motion.max));
+            joint.setLinearLimit(kD6Axes[i],
+                                 soften(PxJointLinearLimitPair(scale, motion.min, motion.max), motion.spring));
         }
         if (d.drives[i].enabled) joint.setDrive(kD6Drives[i], toPxDrive(d.drives[i]));
     }
     const BpxD6AxisMotion& twist = d.motion[kD6Twist];
-    if (twist.mode == BPX_D6_LIMITED) joint.setTwistLimit(PxJointAngularLimitPair(twist.min, twist.max));
+    if (twist.mode == BPX_D6_LIMITED) {
+        joint.setTwistLimit(soften(PxJointAngularLimitPair(twist.min, twist.max), twist.spring));
+    }
 
     const BpxD6AxisMotion& y = d.motion[kD6SwingY];
     const BpxD6AxisMotion& z = d.motion[kD6SwingZ];
     const bool limitY = y.mode == BPX_D6_LIMITED;
     const bool limitZ = z.mode == BPX_D6_LIMITED;
+    // Equal when both are limited (validD6), so either serves.
+    const BpxLimitSpring& swingSpring = limitY ? y.spring : z.spring;
     if ((limitY && z.mode == BPX_D6_FREE) || (limitZ && y.mode == BPX_D6_FREE)) {
-        joint.setSwingLimit(PxJointLimitCone(limitY ? y.max : PxPiDivTwo, limitZ ? z.max : PxPiDivTwo));
+        joint.setSwingLimit(
+            soften(PxJointLimitCone(limitY ? y.max : PxPiDivTwo, limitZ ? z.max : PxPiDivTwo), swingSpring));
     } else if (limitY || limitZ) {
-        joint.setPyramidSwingLimit(PxJointLimitPyramid(limitY ? y.min : 0.0f, limitY ? y.max : 0.0f,
-                                                        limitZ ? z.min : 0.0f, limitZ ? z.max : 0.0f));
+        joint.setPyramidSwingLimit(soften(PxJointLimitPyramid(limitY ? y.min : 0.0f, limitY ? y.max : 0.0f,
+                                                              limitZ ? z.min : 0.0f, limitZ ? z.max : 0.0f),
+                                          swingSpring));
     }
     if (d.slerp_drive.enabled) joint.setDrive(PxD6Drive::eSLERP, toPxDrive(d.slerp_drive));
     joint.setDrivePosition(toPx(d.drive_pose), false);
@@ -2131,7 +2165,8 @@ BpxStatus createJoint(PxPhysics& physics, PxRigidActor* a, PxRigidActor* b, cons
             break;
         case BPX_JOINT_REVOLUTE: {
             const BpxRevoluteJointOptions& r = desc.options.revolute;
-            if ((r.limit.enabled && !validAngles(r.limit.min, r.limit.max, PxTwoPi)) ||
+            if ((r.limit.enabled &&
+                 (!validAngles(r.limit.min, r.limit.max, PxTwoPi) || !validSpring(r.limit.spring))) ||
                 (r.drive_enabled && (!isFinite(r.target_velocity) || !nonnegative(r.torque_limit)))) {
                 return BPX_ERR_INVALID_ARGUMENT;
             }
@@ -2139,7 +2174,7 @@ BpxStatus createJoint(PxPhysics& physics, PxRigidActor* a, PxRigidActor* b, cons
             joint = revolute;
             if (revolute == nullptr) break;
             if (r.limit.enabled) {
-                revolute->setLimit(PxJointAngularLimitPair(r.limit.min, r.limit.max));
+                revolute->setLimit(soften(PxJointAngularLimitPair(r.limit.min, r.limit.max), r.limit.spring));
                 revolute->setRevoluteJointFlag(PxRevoluteJointFlag::eLIMIT_ENABLED, true);
             }
             if (r.drive_enabled) {
@@ -2152,11 +2187,14 @@ BpxStatus createJoint(PxPhysics& physics, PxRigidActor* a, PxRigidActor* b, cons
         }
         case BPX_JOINT_PRISMATIC: {
             const BpxJointRange& limit = desc.options.prismatic;
-            if (limit.enabled && !validBounds(limit.min, limit.max)) return BPX_ERR_INVALID_ARGUMENT;
+            if (limit.enabled && (!validBounds(limit.min, limit.max) || !validSpring(limit.spring))) {
+                return BPX_ERR_INVALID_ARGUMENT;
+            }
             PxPrismaticJoint* prismatic = PxPrismaticJointCreate(physics, a, f0, b, f1);
             joint = prismatic;
             if (prismatic != nullptr && limit.enabled) {
-                prismatic->setLimit(PxJointLinearLimitPair(physics.getTolerancesScale(), limit.min, limit.max));
+                prismatic->setLimit(
+                    soften(PxJointLinearLimitPair(physics.getTolerancesScale(), limit.min, limit.max), limit.spring));
                 prismatic->setPrismaticJointFlag(PxPrismaticJointFlag::eLIMIT_ENABLED, true);
             }
             break;
@@ -2320,7 +2358,9 @@ bool validArticulationJoint(const BpxArticulationJointDesc& desc) {
             return false;
         }
         if (motion.mode == BPX_D6_LIMITED) {
-            if (!validBounds(motion.min, motion.max) || motion.min == motion.max) return false;
+            if (!validBounds(motion.min, motion.max) || motion.min == motion.max || !hard(motion.spring)) {
+                return false;
+            }
             const float bound = desc.kind == BPX_ARTICULATION_SPHERICAL ? PxPi : PxTwoPi;
             if (i >= kD6Twist && (motion.min < -bound || motion.max > bound)) return false;
         }

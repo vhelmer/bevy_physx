@@ -5,12 +5,20 @@ use bevy_physx5_sys as sys;
 
 use super::convert;
 use crate::joint::{JointDescription, JointKind};
-use crate::{D6Drive, D6Motion, JointLimit};
+use crate::{D6Drive, D6Motion, JointLimit, JointSpring};
+
+fn limit_spring(spring: Option<JointSpring>) -> sys::BpxLimitSpring {
+    spring.map_or_else(sys::BpxLimitSpring::default, |s| sys::BpxLimitSpring {
+        stiffness: s.stiffness,
+        damping: s.damping,
+    })
+}
 
 fn range(limit: Option<JointLimit>) -> sys::BpxJointRange {
     limit.map_or_else(sys::BpxJointRange::default, |limit| sys::BpxJointRange {
         min: limit.min,
         max: limit.max,
+        spring: limit_spring(limit.spring),
         enabled: true,
     })
 }
@@ -25,6 +33,7 @@ pub(super) fn axis_motion(motion: D6Motion) -> sys::BpxD6AxisMotion {
             mode: sys::BPX_D6_LIMITED,
             min: limit.min,
             max: limit.max,
+            spring: limit_spring(limit.spring),
         },
         D6Motion::Free => sys::BpxD6AxisMotion {
             mode: sys::BPX_D6_FREE,

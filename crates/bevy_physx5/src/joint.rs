@@ -90,6 +90,11 @@ pub struct JointForce {
 }
 
 /// An inclusive range of joint motion. Angular limits are in radians.
+///
+/// A limit is hard by default: the joint stops at it. With a `spring` it is soft, and
+/// the joint may move past it while the spring pulls it back. Bouncing limits are not
+/// offered, because PhysX bounces only limits that are already violated, and a joint
+/// that its limit stops exactly never bounces.
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
 pub struct JointLimit {
@@ -97,12 +102,25 @@ pub struct JointLimit {
     pub min: f32,
     /// Upper bound.
     pub max: f32,
+    /// Makes the limit soft. The stiffness must be positive and the damping
+    /// non-negative. Articulation limits cannot be soft.
+    pub spring: Option<JointSpring>,
 }
 
 impl JointLimit {
-    /// Creates a limit with the given lower and upper bounds.
+    /// Creates a hard limit with the given lower and upper bounds.
     pub const fn new(min: f32, max: f32) -> Self {
-        Self { min, max }
+        Self {
+            min,
+            max,
+            spring: None,
+        }
+    }
+
+    /// Makes the limit soft, with the given spring stiffness and damping.
+    pub const fn with_spring(mut self, stiffness: f32, damping: f32) -> Self {
+        self.spring = Some(JointSpring { stiffness, damping });
+        self
     }
 }
 
@@ -118,7 +136,9 @@ pub struct RevoluteDrive {
     pub free_spin: bool,
 }
 
-/// Maximum swing angles for a spherical joint, in radians.
+/// Maximum swing angles for a spherical joint, in radians. The cone is always hard:
+/// PhysX pulls a soft spherical-joint cone toward its surface even from inside. For a
+/// soft swing limit, use a [`D6Joint`] with limited swing axes.
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
 pub struct SwingCone {
@@ -128,7 +148,8 @@ pub struct SwingCone {
     pub z_angle: f32,
 }
 
-/// A spring applied when a distance joint exceeds its allowed range.
+/// A spring that acts when a joint passes a soft limit or a distance joint leaves its
+/// allowed range.
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
 pub struct JointSpring {
@@ -289,7 +310,8 @@ joint_component! {
     ///
     /// Swing limits are strictly within ±π. With one swing axis free, a limit
     /// on the other must be symmetric around zero and strictly within ±π/2.
-    /// Twist limits are strictly within ±2π.
+    /// Twist limits are strictly within ±2π. The two swing axes share one PhysX
+    /// limit, so when both are limited their springs must match.
     D6Joint {
         /// Motion settings in X, Y, Z, twist, swing Y and swing Z order.
         motion: [D6Motion; 6] = [D6Motion::Locked; 6],

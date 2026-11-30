@@ -112,7 +112,8 @@ pub struct ArticulationJoint {
     pub parent_frame: Isometry3d,
     /// Joint frame in this link's coordinates, without scale.
     pub child_frame: Isometry3d,
-    /// Motion for X, Y, Z, twist, swing Y and swing Z.
+    /// Motion for X, Y, Z, twist, swing Y and swing Z. Articulation limits are always
+    /// hard: a limit with a spring is an error.
     pub motion: [D6Motion; 6],
     /// Extra inertia of each axis, which stabilizes light links driven by strong
     /// drives. Zero by default.

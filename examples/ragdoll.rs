@@ -1,5 +1,6 @@
-//! Ragdolls of capsules held together by limited D6 joints. The parts of each ragdoll
-//! share an aggregate without self-collision, so overlapping limbs never fight.
+//! Ragdolls of capsules held together by limited D6 joints. The swing limits are soft,
+//! so limbs ease into them instead of stopping dead. The parts of each ragdoll share an
+//! aggregate without self-collision, so overlapping limbs never fight.
 
 use bevy::math::Isometry3d;
 use bevy::prelude::*;
@@ -194,13 +195,16 @@ fn spawn_ragdoll(commands: &mut Commands, origin: Vec3, rotation: Quat) {
         )
     };
     let limited = |limit: f32| D6Motion::Limited(JointLimit::new(-limit, limit));
+    // Past a swing limit, a spring pulls the limb back.
+    let soft =
+        |limit: f32| D6Motion::Limited(JointLimit::new(-limit, limit).with_spring(1.0, 0.05));
     for (parent, child, anchor, twist, swing, twist_limit) in JOINTS {
         commands.spawn((
             D6Joint::new(bodies[parent].0, bodies[child].0)
                 .with_local_frames(frame(parent, anchor, twist), frame(child, anchor, twist))
                 .with_motion(D6Axis::Twist, limited(twist_limit))
-                .with_motion(D6Axis::SwingY, limited(swing))
-                .with_motion(D6Axis::SwingZ, limited(swing)),
+                .with_motion(D6Axis::SwingY, soft(swing))
+                .with_motion(D6Axis::SwingZ, soft(swing)),
             ChildOf(root),
         ));
     }

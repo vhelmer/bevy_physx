@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 21u
+#define BPX_BRIDGE_ABI_VERSION 22u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -708,9 +708,20 @@ BpxStatus bpx_fixed_joint_create(BpxScene* scene, BpxActor* actor0, BpxActor* ac
 #define BPX_JOINT_DISTANCE 4u
 #define BPX_JOINT_D6 5u
 
+/* A spring that makes a joint limit soft: past the limit, it pulls the joint back
+ * instead of stopping it. Both zero is a hard limit; otherwise the stiffness is
+ * positive and the damping non-negative. Limit restitution is not exposed: PhysX
+ * bounces only limits that are already violated, so a joint that its limit stops
+ * exactly never bounces. */
+typedef struct BpxLimitSpring {
+    float stiffness;
+    float damping;
+} BpxLimitSpring;
+
 typedef struct BpxJointRange {
     float min;
     float max;
+    BpxLimitSpring spring;
     bool enabled;
 } BpxJointRange;
 
@@ -744,10 +755,13 @@ typedef struct BpxDistanceJointOptions {
 #define BPX_D6_FREE 2u
 #define BPX_D6_AXIS_COUNT 6u
 
+/* The two swing axes share one PhysX limit: when both are limited, their springs must
+ * be equal. Articulation limits are always hard, with a zero spring. */
 typedef struct BpxD6AxisMotion {
     uint32_t mode; /* BPX_D6_LOCKED, BPX_D6_LIMITED or BPX_D6_FREE */
     float min;
     float max;
+    BpxLimitSpring spring;
 } BpxD6AxisMotion;
 
 typedef struct BpxD6Drive {
