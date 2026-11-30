@@ -73,6 +73,10 @@ name = "cloth"
 path = "cloth.rs"
 
 [[example]]
+name = "particles"
+path = "particles.rs"
+
+[[example]]
 name = "articulation"
 path = "articulation.rs"
 

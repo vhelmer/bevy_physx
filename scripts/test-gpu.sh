@@ -35,3 +35,4 @@ cargo test "${gpu_flags[@]}" --test gpu --test lifecycle --test contact_rules \
     -- direct_gpu_ --ignored --test-threads=1
 # Cloth exists only in GPU scenes; its tests also check process-wide object counts.
 cargo test "${gpu_flags[@]}" --test cloth -- --ignored --test-threads=1
+cargo test "${gpu_flags[@]}" --test particles -- --ignored --test-threads=1

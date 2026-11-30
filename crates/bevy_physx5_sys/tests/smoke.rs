@@ -442,6 +442,7 @@ fn bridge_end_to_end() {
     check_convex_cores_offsets_and_enabling(scene, material);
     check_controllers(physics, scene, material);
     check_cloth_needs_gpu(physics, scene);
+    check_particles_need_gpu(physics, scene);
 
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");
@@ -1372,6 +1373,40 @@ fn check_cloth_needs_gpu(physics: *mut BpxPhysics, scene: *mut BpxScene) {
     assert!(cloth.is_null());
     assert_eq!(format!("{before:?}"), format!("{after:?}"));
     assert_eq!(after.cloths, 0);
+}
+
+/// Particles need a CUDA scene; this one simulates on the CPU.
+fn check_particles_need_gpu(physics: *mut BpxPhysics, scene: *mut BpxScene) {
+    let desc = BpxParticlesDesc {
+        capacity: 64,
+        spacing: 0.1,
+        particle_mass: 0.001,
+        fluid: true,
+        friction: 0.05,
+        damping: 0.0,
+        adhesion: 0.0,
+        viscosity: 0.001,
+        vorticity_confinement: 0.0,
+        surface_tension: 0.0,
+        cohesion: 0.0,
+        solver_iterations: 4,
+        filter: ALL,
+    };
+    let mut particles = ptr::null_mut();
+    let mut before = BpxObjectCounts::default();
+    let mut after = BpxObjectCounts::default();
+    // SAFETY: the handles are live; `desc` and `particles` are valid.
+    unsafe {
+        bpx_physics_object_counts(physics, &mut before);
+        assert_eq!(
+            bpx_particles_create(scene, &desc, &mut particles),
+            BPX_ERR_GPU_UNAVAILABLE
+        );
+        bpx_physics_object_counts(physics, &mut after);
+    }
+    assert!(particles.is_null());
+    assert_eq!(format!("{before:?}"), format!("{after:?}"));
+    assert_eq!(after.particle_systems, 0);
 }
 
 /// Cylinders and cones, shape offsets, solver properties, and removing an actor from

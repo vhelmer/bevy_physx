@@ -20,13 +20,21 @@
   scene; elsewhere the entity gets a `PhysicsError`
   ([ADR 0023](docs/adr/0023-gpu-only-features.md)). The `cloth` example shows a
   tablecloth, a hammock and a curtain on a moving rail.
+- `Particles`: fluid and granular PBD particles on the GPU, which push and carry
+  bodies. `ParticleSpawner` adds or clears particles, `ParticleState` holds their
+  positions and velocities after each step, and `ParticleBounds` removes the ones
+  that leave a box. `ParticleMaterial::WATER` and `SAND` are the defaults of
+  `Particles::fluid` and `Particles::granular`
+  ([ADR 0024](docs/adr/0024-pbd-particles.md)). The `particles` example fills a tank
+  with floating crates and pours a pile of sand.
 
 ### Changed
 
 - `ColliderConstructor` is `#[non_exhaustive]` and no longer implements `Eq`.
-- The bridge ABI is 24 (was 22): `bpx_cook_triangle_mesh` takes an SDF spacing;
-  `bpx_mesh_has_sdf` and the `bpx_cloth_*` functions are new, and `BpxObjectCounts`
-  counts cloths, their pins and their materials.
+- The bridge ABI is 25 (was 22): `bpx_cook_triangle_mesh` takes an SDF spacing;
+  `bpx_mesh_has_sdf`, the `bpx_cloth_*` and the `bpx_particles_*` functions are new,
+  and `BpxObjectCounts` counts cloths, their pins and materials, particle systems and
+  their materials.
 
 ## 0.10.0-alpha.2 - Bevy 0.20 - 2026-11-30
 

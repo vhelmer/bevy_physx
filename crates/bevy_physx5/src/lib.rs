@@ -57,6 +57,7 @@ mod joint;
 mod layers;
 mod material;
 mod mesh;
+mod particles;
 #[cfg(feature = "picking")]
 mod picking;
 mod query;
@@ -108,6 +109,9 @@ pub use joint::{
 pub use layers::{CollisionLayers, LayerMask, PhysicsLayer};
 pub use material::{ColliderMaterials, CombineMode, DefaultMaterial, PhysicsMaterial};
 pub use mesh::{ColliderConstructor, ColliderConstructorHierarchy, ColliderMesh, ColliderMeshKind};
+pub use particles::{
+    ParticleBounds, ParticleKind, ParticleMaterial, ParticleSpawner, ParticleState, Particles,
+};
 #[cfg(feature = "picking")]
 pub use picking::{PhysicsPickingCamera, PhysicsPickingPlugin, PhysicsPickingSettings};
 pub use query::{
@@ -135,7 +139,8 @@ pub mod prelude {
         JointBroken, JointCollision, JointForce, JointFriction, JointLimit, JointSpring, LayerMask,
         LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxContactImpulse,
         MaxDepenetrationSpeed, MaxLinearSpeed, MeshCookingError, MeshCookingSettings,
-        OneWayContact, Penetration, PhysicsAggregate, PhysicsDiagnosticsPlugin,
+        OneWayContact, ParticleBounds, ParticleKind, ParticleMaterial, ParticleSpawner,
+        ParticleState, Particles, Penetration, PhysicsAggregate, PhysicsDiagnosticsPlugin,
         PhysicsEntityCommands, PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin,
         PhysicsSchedule, PhysicsStats, PhysicsSystems, PrismaticJoint, QueryFilter, QueryOnly,
         RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint, RigidBody,
@@ -412,6 +417,13 @@ impl Plugin for PhysicsPlugin {
             .register_type::<JointCollision>()
             .register_type::<JointForce>()
             .add_message::<JointBroken>()
+            .register_type::<Particles>()
+            .register_type::<ParticleKind>()
+            .register_type::<ParticleMaterial>()
+            .register_type::<ParticleSpawner>()
+            .register_type::<ParticleState>()
+            .register_type::<ParticleBounds>()
+            .init_resource::<particles::ParticleSystems>()
             .register_type::<GravityScale>()
             .register_type::<SleepThreshold>()
             .register_type::<ConstantForce>()
@@ -467,6 +479,8 @@ impl Plugin for PhysicsPlugin {
                     sync::apply_body_properties,
                     aggregate::reconcile_aggregates,
                     joint::reconcile_joints,
+                    particles::reconcile_particles,
+                    particles::write_particle_spawns,
                 )
                     .chain()
                     .in_set(PhysicsSystems::Prepare),
@@ -489,6 +503,7 @@ impl Plugin for PhysicsPlugin {
                     vehicle::read_state,
                     articulation::read_articulation_states,
                     joint::read_joint_forces,
+                    particles::read_particles,
                 )
                     .chain()
                     .in_set(PhysicsSystems::ReadBackend),

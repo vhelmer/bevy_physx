@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 24u
+#define BPX_BRIDGE_ABI_VERSION 25u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -143,6 +143,9 @@ typedef struct BpxObjectCounts {
     uint32_t cloths;
     uint32_t cloth_pins;
     uint32_t cloth_materials;
+    /* Particle systems and their materials. */
+    uint32_t particle_systems;
+    uint32_t particle_materials;
 } BpxObjectCounts;
 
 void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCounts* out_counts);
@@ -1233,6 +1236,46 @@ BpxStatus bpx_cloth_read_positions(BpxCloth* cloth, BpxVec3* out_positions, uint
 
 /* Releases the cloth and any pins it still has. */
 void bpx_cloth_release(BpxCloth* cloth);
+
+/*
+ * Particles: a PBD particle system with one buffer of fluid or granular particles,
+ * simulated on the GPU. Like cloth, they exist only in CUDA scenes of builds with GPU
+ * support; elsewhere bpx_particles_create returns BPX_ERR_GPU_UNAVAILABLE.
+ */
+typedef struct BpxParticles BpxParticles;
+
+typedef struct BpxParticlesDesc {
+    /* Maximum number of particles. */
+    uint32_t capacity;
+    /* Distance between neighboring particles at rest. */
+    float spacing;
+    float particle_mass;
+    /* Fluid particles keep a density; granular ones only collide. */
+    bool fluid;
+    float friction;
+    float damping;
+    float adhesion;
+    float viscosity;
+    float vorticity_confinement;
+    float surface_tension;
+    float cohesion;
+    uint32_t solver_iterations;
+    BpxFilter filter;
+} BpxParticlesDesc;
+
+BpxStatus bpx_particles_create(BpxScene* scene, const BpxParticlesDesc* desc, BpxParticles** out_particles);
+
+/* Replaces the particles with `count` (at most the capacity) new ones. `velocities`
+ * may be null for particles at rest. */
+BpxStatus bpx_particles_set(BpxParticles* particles, const BpxVec3* positions, const BpxVec3* velocities,
+                            uint32_t count);
+
+/* Copies the positions and velocities of the particles after the last step into
+ * arrays of `capacity` elements; `velocities` may be null. */
+BpxStatus bpx_particles_read(BpxParticles* particles, BpxVec3* positions, BpxVec3* velocities, uint32_t capacity,
+                             uint32_t* out_count);
+
+void bpx_particles_release(BpxParticles* particles);
 
 #ifdef __cplusplus
 } /* extern "C" */

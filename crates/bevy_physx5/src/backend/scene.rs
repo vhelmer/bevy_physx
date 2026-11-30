@@ -22,9 +22,11 @@ mod aggregate;
 mod articulation;
 mod cloth;
 mod controller;
+mod particles;
 mod vehicle;
 pub(crate) use articulation::{ArticulationNode, DesiredArticulation, MimicError};
 pub(crate) use cloth::{ClothParams, ClothPinDesc};
+pub(crate) use particles::ParticleParams;
 
 /// Parameters for [`Scene::new`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -552,6 +554,7 @@ pub struct Scene {
     cloths: EntityHashMap<cloth::NativeCloth>,
     /// Set when cloth pins may be created.
     cloth_pins_dirty: bool,
+    particles: EntityHashMap<particles::NativeParticles>,
     /// Mimic joints to create, or to report as waiting.
     dirty_mimics: EntityHashSet,
     joints: EntityHashMap<Joint>,
@@ -649,6 +652,7 @@ impl Scene {
             aggregates_dirty: false,
             cloths: EntityHashMap::default(),
             cloth_pins_dirty: false,
+            particles: EntityHashMap::default(),
             dirty_mimics: EntityHashSet::default(),
             joints: EntityHashMap::default(),
             joints_by_body: EntityHashMap::default(),
@@ -2086,13 +2090,15 @@ fn drain<T: Default + Clone>(buffer: &mut Vec<T>, mut copy: impl FnMut(*mut T, u
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        // Release joints, cloths, articulations and actors (with their shapes), then
-        // the remaining materials and meshes, the scene, and finally physics.
+        // Release joints, cloths, particles, articulations and actors (with their
+        // shapes), then the remaining materials and meshes, the scene, and finally
+        // physics.
         for (_, mut joint) in self.joints.drain() {
             joint.release();
         }
         self.joints_by_body.clear();
         self.release_all_cloths();
+        self.release_all_particles();
         self.release_all_articulations();
         self.release_all_controllers();
         let bodies: Vec<Entity> = self.bodies.keys().copied().collect();

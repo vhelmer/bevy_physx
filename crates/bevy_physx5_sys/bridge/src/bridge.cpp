@@ -32,6 +32,9 @@
 #include "direct_gpu.h"
 #include "extensions/PxCudaHelpersExt.h"
 #include "extensions/PxDeformableSurfaceExt.h"
+#include "PxParticleBuffer.h"
+#include "PxPBDMaterial.h"
+#include "PxPBDParticleSystem.h"
 #endif
 
 using namespace physx;
@@ -411,6 +414,8 @@ std::atomic<uint32_t> gMimicJoints{0};
 // Live cloths and cloth pins, which PxPhysics does not count.
 std::atomic<uint32_t> gCloths{0};
 std::atomic<uint32_t> gClothPins{0};
+// Live particle systems, which PxPhysics does not count.
+std::atomic<uint32_t> gParticleSystems{0};
 BpxPhysics* gPhysics = nullptr;
 char gControllerProxy;
 
@@ -761,6 +766,8 @@ extern "C" void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCo
     out_counts->cloths = gCloths.load(std::memory_order_relaxed);
     out_counts->cloth_pins = gClothPins.load(std::memory_order_relaxed);
     out_counts->cloth_materials = p.getNbDeformableSurfaceMaterials();
+    out_counts->particle_systems = gParticleSystems.load(std::memory_order_relaxed);
+    out_counts->particle_materials = p.getNbPBDMaterials();
 }
 
 extern "C" bool bpx_physics_pop_error(BpxPhysics* physics, BpxErrorReport* out_report) {
@@ -3593,4 +3600,189 @@ extern "C" void bpx_cloth_pin_release(BpxClothPin*) {}
 extern "C" BpxStatus bpx_cloth_read_positions(BpxCloth*, BpxVec3*, uint32_t) { return BPX_ERR_INVALID_ARGUMENT; }
 
 extern "C" void bpx_cloth_release(BpxCloth*) {}
+#endif
+
+// ---------------------------------------------------------------------------
+// Particles
+// ---------------------------------------------------------------------------
+
+#if PX_SUPPORT_GPU_PHYSX
+struct BpxParticles {
+    BpxScene* scene = nullptr;
+    PxPBDParticleSystem* system = nullptr;
+    PxPBDMaterial* material = nullptr;
+    PxParticleBuffer* buffer = nullptr;
+    PxU32 capacity = 0;
+    PxU32 phase = 0;
+    float invMass = 0.0f;
+    // Pinned staging buffers of `capacity` elements.
+    PxVec4* positions = nullptr;
+    PxVec4* velocities = nullptr;
+    PxU32* phases = nullptr;
+};
+
+namespace {
+bool validParticlesDesc(const BpxParticlesDesc& d) {
+    const auto nonNegative = [](float v) { return std::isfinite(v) && v >= 0.0f; };
+    return d.capacity > 0 && d.capacity <= (1u << 24) && isPositive(d.spacing) && isPositive(d.particle_mass) &&
+           nonNegative(d.friction) && nonNegative(d.damping) && nonNegative(d.adhesion) && nonNegative(d.viscosity) &&
+           nonNegative(d.vorticity_confinement) && nonNegative(d.surface_tension) && nonNegative(d.cohesion) &&
+           d.solver_iterations >= 1 && d.solver_iterations <= 255;
+}
+
+void destroyParticles(BpxParticles* particles) {
+    if (particles->system != nullptr) {
+        if (particles->buffer != nullptr) particles->system->removeParticleBuffer(particles->buffer);
+        particles->system->release();
+    }
+    if (particles->buffer != nullptr) particles->buffer->release();
+    if (particles->material != nullptr) particles->material->release();
+    PxCudaContextManager& cuda = *particles->scene->cuda;
+    if (particles->positions != nullptr) PX_EXT_PINNED_MEMORY_FREE(cuda, particles->positions);
+    if (particles->velocities != nullptr) PX_EXT_PINNED_MEMORY_FREE(cuda, particles->velocities);
+    if (particles->phases != nullptr) PX_EXT_PINNED_MEMORY_FREE(cuda, particles->phases);
+    delete particles;
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_particles_create(BpxScene* scene, const BpxParticlesDesc* desc,
+                                          BpxParticles** out_particles) {
+    if (scene == nullptr || desc == nullptr || out_particles == nullptr || !validParticlesDesc(*desc)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (scene->cuda == nullptr || !bpx_scene_uses_gpu(scene)) return BPX_ERR_GPU_UNAVAILABLE;
+    PxPhysics& physics = *scene->owner->physics;
+    PxCudaContextManager& cuda = *scene->cuda;
+
+    BpxParticles* particles = new (std::nothrow) BpxParticles();
+    if (particles == nullptr) return BPX_ERR_CREATION_FAILED;
+    particles->scene = scene;
+    particles->capacity = desc->capacity;
+    particles->invMass = 1.0f / desc->particle_mass;
+
+    particles->positions = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, cuda, desc->capacity);
+    particles->velocities = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, cuda, desc->capacity);
+    particles->phases = PX_EXT_PINNED_MEMORY_ALLOC(PxU32, cuda, desc->capacity);
+    particles->system = physics.createPBDParticleSystem(cuda);
+    particles->material = physics.createPBDMaterial(desc->friction, desc->damping, desc->adhesion, desc->viscosity,
+                                                    desc->vorticity_confinement, desc->surface_tension,
+                                                    desc->cohesion, 0.0f, 0.0f);
+    particles->buffer = physics.createParticleBuffer(desc->capacity, &cuda);
+    if (particles->positions == nullptr || particles->velocities == nullptr || particles->phases == nullptr ||
+        particles->system == nullptr || particles->material == nullptr || particles->buffer == nullptr) {
+        destroyParticles(particles);
+        return BPX_ERR_CREATION_FAILED;
+    }
+
+    // Offsets as in the PhysX fluid snippet: fluid particles overlap at rest, so
+    // their density constraints see their neighbors.
+    PxPBDParticleSystem& system = *particles->system;
+    const float rest = desc->fluid ? 0.5f * desc->spacing / 0.6f : 0.5f * desc->spacing;
+    const float fluidRest = rest * 0.6f;
+    system.setRestOffset(rest);
+    system.setContactOffset(rest + 0.1f * desc->spacing);
+    system.setParticleContactOffset(PxMax(rest, fluidRest / 0.6f));
+    system.setSolidRestOffset(rest);
+    system.setFluidRestOffset(fluidRest);
+    system.setSolverIterationCounts(desc->solver_iterations);
+    system.setSimulationFilterData(toFilterData(desc->filter, 0));
+    PxParticlePhaseFlags flags = PxParticlePhaseFlag::eParticlePhaseSelfCollide;
+    if (desc->fluid) flags |= PxParticlePhaseFlag::eParticlePhaseFluid;
+    particles->phase = system.createPhase(particles->material, flags);
+    particles->buffer->setNbActiveParticles(0);
+    // The buffer can only join a system that is in a scene.
+    if (!scene->scene->addActor(system)) {
+        destroyParticles(particles);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    system.addParticleBuffer(particles->buffer);
+    gParticleSystems.fetch_add(1, std::memory_order_relaxed);
+    *out_particles = particles;
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_particles_set(BpxParticles* particles, const BpxVec3* positions,
+                                       const BpxVec3* velocities, uint32_t count) {
+    if (particles == nullptr || count > particles->capacity ||
+        (count > 0 && (!validPoints(positions, count) ||
+                       (velocities != nullptr && !validPoints(velocities, count))))) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        particles->positions[i] = PxVec4(toPx(positions[i]), particles->invMass);
+        particles->velocities[i] = PxVec4(velocities != nullptr ? toPx(velocities[i]) : PxVec3(0.0f), 0.0f);
+        particles->phases[i] = particles->phase;
+    }
+    PxCudaContextManager& manager = *particles->scene->cuda;
+    {
+        PxScopedCudaLock lock(manager);
+        PxCudaContext& context = *manager.getCudaContext();
+        PxParticleBuffer& buffer = *particles->buffer;
+        if (count > 0) {
+            const bool copied =
+                context.memcpyHtoDAsync(CUdeviceptr(buffer.getPositionInvMasses()), particles->positions,
+                                        count * sizeof(PxVec4), 0) == 0 &&
+                context.memcpyHtoDAsync(CUdeviceptr(buffer.getVelocities()), particles->velocities,
+                                        count * sizeof(PxVec4), 0) == 0 &&
+                context.memcpyHtoDAsync(CUdeviceptr(buffer.getPhases()), particles->phases, count * sizeof(PxU32),
+                                        0) == 0;
+            if (context.streamSynchronize(0) != 0 || !copied) return BPX_ERR_GPU_TRANSFER;
+        }
+        buffer.setNbActiveParticles(count);
+        buffer.raiseFlags(PxParticleBufferFlag::eUPDATE_POSITION);
+        buffer.raiseFlags(PxParticleBufferFlag::eUPDATE_VELOCITY);
+        buffer.raiseFlags(PxParticleBufferFlag::eUPDATE_PHASE);
+    }
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_particles_read(BpxParticles* particles, BpxVec3* positions, BpxVec3* velocities,
+                                        uint32_t capacity, uint32_t* out_count) {
+    if (particles == nullptr || positions == nullptr || out_count == nullptr || capacity < particles->capacity) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    PxParticleBuffer& buffer = *particles->buffer;
+    const PxU32 count = buffer.getNbActiveParticles();
+    PxCudaContextManager& manager = *particles->scene->cuda;
+    if (count > 0) {
+        PxScopedCudaLock lock(manager);
+        PxCudaContext& context = *manager.getCudaContext();
+        if (context.memcpyDtoH(particles->positions, CUdeviceptr(buffer.getPositionInvMasses()),
+                               count * sizeof(PxVec4)) != 0) {
+            return BPX_ERR_GPU_TRANSFER;
+        }
+        if (velocities != nullptr && context.memcpyDtoH(particles->velocities, CUdeviceptr(buffer.getVelocities()),
+                                                        count * sizeof(PxVec4)) != 0) {
+            return BPX_ERR_GPU_TRANSFER;
+        }
+    }
+    for (PxU32 i = 0; i < count; ++i) {
+        positions[i] = fromPx(particles->positions[i].getXYZ());
+        if (velocities != nullptr) velocities[i] = fromPx(particles->velocities[i].getXYZ());
+    }
+    *out_count = count;
+    return BPX_OK;
+}
+
+extern "C" void bpx_particles_release(BpxParticles* particles) {
+    if (particles == nullptr) return;
+    destroyParticles(particles);
+    gParticleSystems.fetch_sub(1, std::memory_order_relaxed);
+}
+#else
+extern "C" BpxStatus bpx_particles_create(BpxScene* scene, const BpxParticlesDesc* desc,
+                                          BpxParticles** out_particles) {
+    if (scene == nullptr || desc == nullptr || out_particles == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    return BPX_ERR_GPU_UNAVAILABLE;
+}
+
+extern "C" BpxStatus bpx_particles_set(BpxParticles*, const BpxVec3*, const BpxVec3*, uint32_t) {
+    return BPX_ERR_INVALID_ARGUMENT;
+}
+
+extern "C" BpxStatus bpx_particles_read(BpxParticles*, BpxVec3*, BpxVec3*, uint32_t, uint32_t*) {
+    return BPX_ERR_INVALID_ARGUMENT;
+}
+
+extern "C" void bpx_particles_release(BpxParticles*) {}
 #endif

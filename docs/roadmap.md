@@ -196,12 +196,14 @@ of CPU scenes.
   and cloth (`PxDeformableSurface`) from a render mesh, with pins to bodies or the
   world and read-back into the mesh after every step. It also works in Direct GPU
   scenes.
-- **8d.** PBD particles (fluid and granular) with read-back of positions.
+- **8d.** PBD particles (fluid and granular) with read-back of positions
+  ([ADR 0024](adr/0024-pbd-particles.md)): one system per entity, a spawn queue,
+  bounds that remove particles, and two-way coupling with bodies.
 - **8e.** Soft bodies (`PxDeformableVolume`) from a render mesh, with an embedded
   render mesh. It may be cut if it proves out of proportion.
 - **Exit:** each increment has CPU error-path tests in CI, ignored GPU tests with leak
   checks, and an example.
-- **Status (2026-11-30): in progress.** 8a, 8b and 8c are done.
+- **Status (2026-11-30): in progress.** 8a to 8d are done.
 
 ## Later and research
 

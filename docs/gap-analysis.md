@@ -127,6 +127,13 @@ Left out, with the reason:
 - **CUDA–wgpu interop** for rendering GPU particles without a copy. wgpu has no stable
   API to import CUDA memory; a copy through the host is fast enough for the particle
   counts games use.
+- **Diffuse particles and fluid surfaces.** PhysX can add foam and spray particles to a
+  fluid, and applications draw fluids as surfaces. Both are rendering concerns that a
+  game tunes to its look; the plugin gives particle positions
+  ([ADR 0024](adr/0024-pbd-particles.md)).
+- **Particles of different systems interacting.** Each `Particles` entity is its own
+  PhysX system. Mixing water and sand in one system needs several phases per system,
+  which can be added later without changing the API.
 - **A live PVD connection.** NVIDIA replaced PVD with OmniPVD, which we already record
   to files.
 - **Origin shifting** (`PxScene::shiftOrigin`). Bevy has no floating origin, so the
