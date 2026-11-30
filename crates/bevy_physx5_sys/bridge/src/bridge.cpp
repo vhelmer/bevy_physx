@@ -20,6 +20,8 @@
 
 #include "PxPhysicsAPI.h"
 #include "vehicle/PxVehicleAPI.h"
+#include "extensions/PxRemeshingExt.h"
+#include "extensions/PxTetMakerExt.h"
 
 #if PX_SUPPORT_OMNI_PVD
 #include "omni_pvd.h"
@@ -35,6 +37,10 @@
 #include "PxParticleBuffer.h"
 #include "PxPBDMaterial.h"
 #include "PxPBDParticleSystem.h"
+#include "PxDeformableVolume.h"
+#include "PxDeformableVolumeMaterial.h"
+#include "extensions/PxDeformableVolumeExt.h"
+#include "extensions/PxTetrahedronMeshExt.h"
 #endif
 
 using namespace physx;
@@ -416,6 +422,9 @@ std::atomic<uint32_t> gCloths{0};
 std::atomic<uint32_t> gClothPins{0};
 // Live particle systems, which PxPhysics does not count.
 std::atomic<uint32_t> gParticleSystems{0};
+// Live soft bodies and their pins.
+std::atomic<uint32_t> gSoftBodies{0};
+std::atomic<uint32_t> gSoftBodyPins{0};
 BpxPhysics* gPhysics = nullptr;
 char gControllerProxy;
 
@@ -768,6 +777,9 @@ extern "C" void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCo
     out_counts->cloth_materials = p.getNbDeformableSurfaceMaterials();
     out_counts->particle_systems = gParticleSystems.load(std::memory_order_relaxed);
     out_counts->particle_materials = p.getNbPBDMaterials();
+    out_counts->soft_bodies = gSoftBodies.load(std::memory_order_relaxed);
+    out_counts->soft_body_pins = gSoftBodyPins.load(std::memory_order_relaxed);
+    out_counts->soft_body_materials = p.getNbDeformableVolumeMaterials();
 }
 
 extern "C" bool bpx_physics_pop_error(BpxPhysics* physics, BpxErrorReport* out_report) {
@@ -3785,4 +3797,305 @@ extern "C" BpxStatus bpx_particles_read(BpxParticles*, BpxVec3*, BpxVec3*, uint3
 }
 
 extern "C" void bpx_particles_release(BpxParticles*) {}
+#endif
+
+// ---------------------------------------------------------------------------
+// Soft bodies
+// ---------------------------------------------------------------------------
+
+extern "C" BpxStatus bpx_cook_soft_body(const BpxPhysics* physics, const BpxVec3* vertices, uint32_t vertex_count,
+                                        const uint32_t* indices, uint32_t triangle_count, uint32_t resolution,
+                                        BpxBytes* out) {
+    if (physics == nullptr || out == nullptr || vertex_count < 4 || triangle_count < 4 || indices == nullptr ||
+        !validPoints(vertices, vertex_count) || resolution < 1 || resolution > 64) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    for (uint64_t i = 0; i < uint64_t{triangle_count} * 3; ++i) {
+        if (indices[i] >= vertex_count) return BPX_ERR_INVALID_ARGUMENT;
+    }
+    *out = BpxBytes{nullptr, 0};
+    // Large triangles make slivers in the collision mesh, so the surface is first
+    // subdivided to edges no longer than a simulation voxel, as PhysX does for boxes.
+    PxArray<PxVec3> points;
+    points.reserve(vertex_count);
+    PxBounds3 bounds = PxBounds3::empty();
+    for (uint32_t i = 0; i < vertex_count; ++i) {
+        points.pushBack(toPx(vertices[i]));
+        bounds.include(points[i]);
+    }
+    PxArray<PxU32> triangles(triangle_count * 3);
+    for (uint32_t i = 0; i < triangle_count * 3; ++i) triangles[i] = indices[i];
+    const PxReal maxEdge = bounds.getDimensions().maxElement() / PxReal(resolution);
+    if (!(maxEdge > 0.0f)) return BPX_ERR_INVALID_ARGUMENT;
+    PxRemeshingExt::limitMaxEdgeLength(triangles, points, maxEdge, 3);
+
+    PxSimpleTriangleMesh surface;
+    surface.points.count = points.size();
+    surface.points.stride = sizeof(PxVec3);
+    surface.points.data = points.begin();
+    surface.triangles.count = triangles.size() / 3;
+    surface.triangles.stride = 3 * sizeof(PxU32);
+    surface.triangles.data = triangles.begin();
+
+    // The steps of PxDeformableVolumeExt::createDeformableVolumeMesh, cooked to bytes.
+    PxArray<PxVec3> collisionVertices;
+    PxArray<PxU32> collisionIndices;
+    if (!PxTetMaker::createConformingTetrahedronMesh(surface, collisionVertices, collisionIndices, true)) {
+        return BPX_ERR_CREATION_FAILED;
+    }
+    PxTetrahedronMeshDesc collisionDesc(collisionVertices, collisionIndices);
+    PxArray<PxI32> vertexToTet(collisionDesc.points.count);
+    PxArray<PxVec3> simulationVertices;
+    PxArray<PxU32> simulationIndices;
+    if (!PxTetMaker::createVoxelTetrahedronMesh(collisionDesc, resolution, simulationVertices, simulationIndices,
+                                                vertexToTet.begin())) {
+        return BPX_ERR_CREATION_FAILED;
+    }
+    PxTetrahedronMeshDesc simulationDesc(simulationVertices, simulationIndices,
+                                         PxTetrahedronMeshDesc::PxMeshFormat::eHEX_MESH);
+    PxDeformableVolumeSimulationDataDesc dataDesc(vertexToTet);
+    PxDefaultMemoryOutputStream stream;
+    if (!PxCookDeformableVolumeMesh(cookingParams(*physics, true), simulationDesc, collisionDesc, dataDesc, stream)) {
+        return BPX_ERR_CREATION_FAILED;
+    }
+    return takeBytes(stream, out);
+}
+
+#if PX_SUPPORT_GPU_PHYSX
+struct BpxSoftBodyPin {
+    BpxSoftBody* body = nullptr;
+    PxDeformableAttachment* attachment = nullptr;
+};
+
+struct BpxSoftBody {
+    BpxScene* scene = nullptr;
+    PxDeformableVolume* volume = nullptr;
+    PxDeformableVolumeMaterial* material = nullptr;
+    PxDeformableVolumeMesh* mesh = nullptr;
+    // Each surface vertex lies in a tetrahedron of the collision mesh.
+    std::vector<PxU32> surfaceTets;
+    std::vector<PxVec4> surfaceBary;
+    std::vector<PxU32> collisionTets;  // four vertex indices per tetrahedron
+    PxU32 collisionVertexCount = 0;
+    // Pinned host mirrors. `collPositions` holds the positions last read from the GPU.
+    PxVec4* simPositions = nullptr;
+    PxVec4* simVelocities = nullptr;
+    PxVec4* collPositions = nullptr;
+    PxVec4* restPositions = nullptr;
+    std::vector<BpxSoftBodyPin*> pins;
+
+    PxVec3 surfacePosition(PxU32 vertex) const {
+        const PxU32* tet = &collisionTets[4 * surfaceTets[vertex]];
+        const PxVec4& b = surfaceBary[vertex];
+        return collPositions[tet[0]].getXYZ() * b.x + collPositions[tet[1]].getXYZ() * b.y +
+               collPositions[tet[2]].getXYZ() * b.z + collPositions[tet[3]].getXYZ() * b.w;
+    }
+};
+
+namespace {
+bool validSoftBodyDesc(const BpxSoftBodyDesc& d) {
+    const auto nonNegative = [](float v) { return std::isfinite(v) && v >= 0.0f; };
+    return d.cooked != nullptr && d.cooked_len > 0 && d.cooked_len <= UINT32_MAX && d.vertex_count > 0 &&
+           validPoints(d.vertices, d.vertex_count) && isPositive(d.density) && isPositive(d.stiffness) &&
+           nonNegative(d.poissons_ratio) && d.poissons_ratio < 0.5f && nonNegative(d.friction) &&
+           nonNegative(d.damping) && nonNegative(d.linear_damping) && d.solver_iterations >= 1 &&
+           d.solver_iterations <= 255;
+}
+
+void destroySoftBody(BpxSoftBody* body) {
+    for (BpxSoftBodyPin* pin : body->pins) {
+        pin->attachment->release();
+        delete pin;
+        gSoftBodyPins.fetch_sub(1, std::memory_order_relaxed);
+    }
+    // The actor releases its exclusive shape and its references to the meshes.
+    if (body->volume != nullptr) body->volume->release();
+    if (body->material != nullptr) body->material->release();
+    if (body->mesh != nullptr) body->mesh->release();
+    PxCudaContextManager& cuda = *body->scene->cuda;
+    if (body->simPositions != nullptr) PX_EXT_PINNED_MEMORY_FREE(cuda, body->simPositions);
+    if (body->simVelocities != nullptr) PX_EXT_PINNED_MEMORY_FREE(cuda, body->simVelocities);
+    if (body->collPositions != nullptr) PX_EXT_PINNED_MEMORY_FREE(cuda, body->collPositions);
+    if (body->restPositions != nullptr) PX_EXT_PINNED_MEMORY_FREE(cuda, body->restPositions);
+    delete body;
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_soft_body_create(BpxScene* scene, const BpxSoftBodyDesc* desc, BpxSoftBody** out_body) {
+    if (scene == nullptr || desc == nullptr || out_body == nullptr || !validSoftBodyDesc(*desc)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (scene->cuda == nullptr || !bpx_scene_uses_gpu(scene)) return BPX_ERR_GPU_UNAVAILABLE;
+    PxPhysics& physics = *scene->owner->physics;
+
+    BpxSoftBody* body = new (std::nothrow) BpxSoftBody();
+    if (body == nullptr) return BPX_ERR_CREATION_FAILED;
+    body->scene = scene;
+
+    PxDefaultMemoryInputData input(const_cast<PxU8*>(desc->cooked), static_cast<PxU32>(desc->cooked_len));
+    body->mesh = physics.createDeformableVolumeMesh(input);
+    if (body->mesh == nullptr) {
+        destroySoftBody(body);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    PxTetrahedronMesh& collision = *body->mesh->getCollisionMesh();
+
+    body->material = physics.createDeformableVolumeMaterial(desc->stiffness, desc->poissons_ratio, desc->friction,
+                                                            desc->damping);
+    body->volume = physics.createDeformableVolume(*scene->cuda);
+    if (body->material == nullptr || body->volume == nullptr) {
+        destroySoftBody(body);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    PxShape* shape = physics.createShape(PxTetrahedronMeshGeometry(&collision), *body->material, true,
+                                         PxShapeFlag::eSIMULATION_SHAPE | PxShapeFlag::eVISUALIZATION);
+    if (shape == nullptr) {
+        destroySoftBody(body);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    shape->setSimulationFilterData(toFilterData(desc->filter, 0));
+    const bool attached = body->volume->attachShape(*shape);
+    shape->release();
+    if (!attached || !body->volume->attachSimulationMesh(*body->mesh->getSimulationMesh(),
+                                                         *body->mesh->getDeformableVolumeAuxData())) {
+        destroySoftBody(body);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    body->volume->setDeformableBodyFlag(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION, !desc->self_collision);
+    body->volume->setSolverIterationCounts(desc->solver_iterations);
+    body->volume->setLinearDamping(desc->linear_damping);
+    if (!scene->scene->addActor(*body->volume)) {
+        destroySoftBody(body);
+        return BPX_ERR_CREATION_FAILED;
+    }
+
+    PxDeformableVolumeExt::allocateAndInitializeHostMirror(*body->volume, scene->cuda, body->simPositions,
+                                                           body->simVelocities, body->collPositions,
+                                                           body->restPositions);
+    if (body->simPositions == nullptr) {
+        destroySoftBody(body);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    // The surface is already in world space, so no transform is applied.
+    PxDeformableVolumeExt::updateMass(*body->volume, desc->density, 50.0f, body->simPositions);
+    PxDeformableVolumeExt::copyToDevice(*body->volume, PxDeformableVolumeDataFlag::eALL, body->simPositions,
+                                        body->simVelocities, body->collPositions, body->restPositions);
+
+    // Embed the surface vertices in the collision mesh.
+    body->collisionVertexCount = collision.getNbVertices();
+    const PxU32 tetCount = collision.getNbTetrahedrons();
+    body->collisionTets.resize(size_t{tetCount} * 4);
+    const bool small = collision.getTetrahedronMeshFlags() & PxTetrahedronMeshFlag::e16_BIT_INDICES;
+    for (PxU32 i = 0; i < tetCount * 4; ++i) {
+        body->collisionTets[i] = small ? static_cast<const PxU16*>(collision.getTetrahedrons())[i]
+                                       : static_cast<const PxU32*>(collision.getTetrahedrons())[i];
+    }
+    body->surfaceTets.resize(desc->vertex_count);
+    body->surfaceBary.resize(desc->vertex_count);
+    for (uint32_t i = 0; i < desc->vertex_count; ++i) {
+        PxVec4 bary;
+        const PxI32 tet = PxTetrahedronMeshExt::findTetrahedronClosestToPoint(&collision, toPx(desc->vertices[i]), bary);
+        if (tet < 0) {
+            destroySoftBody(body);
+            return BPX_ERR_CREATION_FAILED;
+        }
+        body->surfaceTets[i] = PxU32(tet);
+        body->surfaceBary[i] = bary;
+    }
+
+    gSoftBodies.fetch_add(1, std::memory_order_relaxed);
+    *out_body = body;
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_soft_body_pin(BpxSoftBody* soft_body, const uint32_t* vertices, uint32_t count,
+                                       BpxActor* body, BpxSoftBodyPin** out_pin) {
+    if (soft_body == nullptr || vertices == nullptr || count == 0 || out_pin == nullptr) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    const PxTransform frame = body != nullptr ? px(body)->getGlobalPose() : PxTransform(PxIdentity);
+    std::vector<PxU32> tets(count);
+    std::vector<PxVec4> bary(count);
+    std::vector<PxVec4> points(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (vertices[i] >= soft_body->surfaceTets.size()) return BPX_ERR_INVALID_ARGUMENT;
+        PxDeformableVolumeExt::convertCollisionToSimulationTet(*soft_body->volume, soft_body->surfaceTets[vertices[i]],
+                                                              soft_body->surfaceBary[vertices[i]], tets[i], bary[i]);
+        points[i] = PxVec4(frame.transformInv(soft_body->surfacePosition(vertices[i])), 0.0f);
+    }
+
+    PxDeformableAttachmentData data;
+    data.actor[0] = soft_body->volume;
+    data.type[0] = PxDeformableAttachmentTargetType::eTETRAHEDRON;
+    data.indices[0].data = tets.data();
+    data.indices[0].count = count;
+    data.indices[0].stride = sizeof(PxU32);
+    data.coords[0].data = bary.data();
+    data.coords[0].count = count;
+    data.coords[0].stride = sizeof(PxVec4);
+    data.actor[1] = body != nullptr ? px(body) : nullptr;
+    data.type[1] = body != nullptr ? PxDeformableAttachmentTargetType::eRIGID : PxDeformableAttachmentTargetType::eWORLD;
+    data.coords[1].data = points.data();
+    data.coords[1].count = count;
+    data.coords[1].stride = sizeof(PxVec4);
+
+    BpxSoftBodyPin* pin = new (std::nothrow) BpxSoftBodyPin();
+    if (pin == nullptr) return BPX_ERR_CREATION_FAILED;
+    pin->body = soft_body;
+    pin->attachment = soft_body->scene->owner->physics->createDeformableAttachment(data);
+    if (pin->attachment == nullptr) {
+        delete pin;
+        return BPX_ERR_CREATION_FAILED;
+    }
+    soft_body->pins.push_back(pin);
+    gSoftBodyPins.fetch_add(1, std::memory_order_relaxed);
+    *out_pin = pin;
+    return BPX_OK;
+}
+
+extern "C" void bpx_soft_body_pin_release(BpxSoftBodyPin* pin) {
+    if (pin == nullptr) return;
+    auto& pins = pin->body->pins;
+    pins.erase(std::remove(pins.begin(), pins.end(), pin), pins.end());
+    pin->attachment->release();
+    delete pin;
+    gSoftBodyPins.fetch_sub(1, std::memory_order_relaxed);
+}
+
+extern "C" BpxStatus bpx_soft_body_read(BpxSoftBody* soft_body, BpxVec3* out_positions, uint32_t count) {
+    if (soft_body == nullptr || out_positions == nullptr || count != soft_body->surfaceTets.size()) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    PxCudaContextManager& manager = *soft_body->scene->cuda;
+    {
+        PxScopedCudaLock lock(manager);
+        const PxCUresult result = manager.getCudaContext()->memcpyDtoH(
+            soft_body->collPositions, reinterpret_cast<CUdeviceptr>(soft_body->volume->getPositionInvMassBufferD()),
+            sizeof(PxVec4) * soft_body->collisionVertexCount);
+        if (result != 0) return BPX_ERR_GPU_TRANSFER;
+    }
+    for (uint32_t i = 0; i < count; ++i) out_positions[i] = fromPx(soft_body->surfacePosition(i));
+    return BPX_OK;
+}
+
+extern "C" void bpx_soft_body_release(BpxSoftBody* soft_body) {
+    if (soft_body == nullptr) return;
+    destroySoftBody(soft_body);
+    gSoftBodies.fetch_sub(1, std::memory_order_relaxed);
+}
+#else
+extern "C" BpxStatus bpx_soft_body_create(BpxScene* scene, const BpxSoftBodyDesc* desc, BpxSoftBody** out_body) {
+    if (scene == nullptr || desc == nullptr || out_body == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    return BPX_ERR_GPU_UNAVAILABLE;
+}
+
+extern "C" BpxStatus bpx_soft_body_pin(BpxSoftBody*, const uint32_t*, uint32_t, BpxActor*, BpxSoftBodyPin**) {
+    return BPX_ERR_INVALID_ARGUMENT;
+}
+
+extern "C" void bpx_soft_body_pin_release(BpxSoftBodyPin*) {}
+
+extern "C" BpxStatus bpx_soft_body_read(BpxSoftBody*, BpxVec3*, uint32_t) { return BPX_ERR_INVALID_ARGUMENT; }
+
+extern "C" void bpx_soft_body_release(BpxSoftBody*) {}
 #endif

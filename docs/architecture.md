@@ -328,8 +328,11 @@ holds `Res<PhysicsBackend>`, and systems using it run in parallel with each othe
   PBD particle system with one buffer per entity, in world space. `Prepare` creates
   the system and writes what `ParticleSpawner` queued; `ReadBackend` copies positions
   and velocities into `ParticleState` and removes particles outside `ParticleBounds`
-  ([ADR 0024](adr/0024-pbd-particles.md)). Soft bodies follow the same pattern
-  (Phase 8).
+  ([ADR 0024](adr/0024-pbd-particles.md)). **Soft bodies** (`SoftBody`) work like
+  cloth, through the same generic systems and pins, but cook their tetrahedron meshes
+  on the `AsyncComputeTaskPool` first; the render vertices are embedded in the
+  collision mesh and interpolated after each step
+  ([ADR 0025](adr/0025-soft-bodies.md)).
 
 ## Cross-cutting concerns
 

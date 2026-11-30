@@ -1,15 +1,9 @@
 //! Cloth: deformable surfaces simulated by PhysX on the GPU.
 
-use bevy::asset::{AssetId, RenderAssetUsages};
-use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
-use bevy::mesh::{Mesh, Mesh3d};
 use bevy::prelude::*;
 
-use crate::backend::{BackendError, ClothParams, ClothPinDesc, ShapeFilter};
-use crate::layers::CollisionLayers;
-use crate::mesh::{mesh_triangles, weld};
-use crate::sync::{TransformTree, world_transform};
-use crate::{PhysicsBackend, PhysicsError};
+use crate::backend::{BackendError, ClothParams, Physics, Scene};
+use crate::deformable::{Deformable, DeformablePin, Surface};
 
 /// Simulates the entity's [`Mesh3d`] as cloth: a surface that stretches, bends and
 /// collides with bodies and other cloth.
@@ -30,6 +24,11 @@ use crate::{PhysicsBackend, PhysicsError};
 ///
 /// Cloth is a single-sided surface: use a material with `cull_mode: None` and
 /// `double_sided: true` to draw both sides.
+///
+/// [`Mesh3d`]: bevy::mesh::Mesh3d
+/// [`PhysicsError`]: crate::PhysicsError
+/// [`RenderAssetUsages::MAIN_WORLD`]: bevy::asset::RenderAssetUsages::MAIN_WORLD
+/// [`CollisionLayers`]: crate::CollisionLayers
 #[derive(Component, Reflect, Clone, Debug, PartialEq)]
 #[reflect(Component, Default, Debug, PartialEq)]
 #[require(Transform)]
@@ -45,7 +44,7 @@ pub struct Cloth {
     /// Lets the cloth collide with itself, so folds do not pass through each other.
     pub self_collision: bool,
     /// Vertices held in place.
-    pub pins: Vec<ClothPin>,
+    pub pins: Vec<DeformablePin>,
 }
 
 impl Default for Cloth {
@@ -74,7 +73,7 @@ impl Cloth {
     }
 
     /// Adds a pin.
-    pub fn with_pin(mut self, pin: ClothPin) -> Self {
+    pub fn with_pin(mut self, pin: DeformablePin) -> Self {
         self.pins.push(pin);
         self
     }
@@ -145,356 +144,64 @@ impl Default for ClothMaterial {
     }
 }
 
-/// Vertices of a [`Cloth`] held in place where the simulation starts.
-#[derive(Reflect, Clone, Debug, PartialEq)]
-#[reflect(Debug, PartialEq)]
-pub struct ClothPin {
-    /// Indices of vertices of the entity's mesh.
-    pub vertices: Vec<u32>,
-    /// What holds the vertices.
-    pub target: ClothPinTarget,
-}
+impl Deformable for Cloth {
+    const NAME: &'static str = "cloth";
+    const COOK_IN_BACKGROUND: bool = false;
 
-impl ClothPin {
-    /// Pins the vertices to the world.
-    pub fn world(vertices: impl IntoIterator<Item = u32>) -> Self {
-        Self {
-            vertices: vertices.into_iter().collect(),
-            target: ClothPinTarget::World,
-        }
+    type Cooked = ();
+
+    fn validate(&self) -> Result<(), &'static str> {
+        Cloth::validate(self)
     }
 
-    /// Pins the vertices to `body`, so they follow it.
-    pub fn body(body: Entity, vertices: impl IntoIterator<Item = u32>) -> Self {
-        Self {
-            vertices: vertices.into_iter().collect(),
-            target: ClothPinTarget::Body(body),
-        }
+    fn pins(&self) -> &[DeformablePin] {
+        &self.pins
     }
 
-    /// Indices of the vertices of `mesh` whose positions satisfy `select`, for example
-    /// the vertices along one edge.
-    pub fn vertices_where(mesh: &Mesh, mut select: impl FnMut(Vec3) -> bool) -> Vec<u32> {
-        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-            .and_then(|positions| positions.as_float3())
-            .map(|positions| {
-                (0u32..)
-                    .zip(positions)
-                    .filter(|&(_, &p)| select(Vec3::from(p)))
-                    .map(|(i, _)| i)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-}
-
-/// What a [`ClothPin`] holds its vertices to.
-#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[reflect(Default, Debug, PartialEq)]
-pub enum ClothPinTarget {
-    /// Fixed points in space.
-    #[default]
-    World,
-    /// A [`RigidBody`](crate::RigidBody) entity. The pin waits until the body exists,
-    /// and holds the vertices where they are when the body appears again after being
-    /// removed or re-created.
-    Body(Entity),
-}
-
-/// Cloths with a native simulation, and the ones that failed.
-#[derive(Resource, Debug, Default)]
-pub(crate) struct Cloths {
-    entries: EntityHashMap<ClothEntry>,
-    /// Cloths that could not be built from the mesh, until they or the mesh change.
-    unbuilt: EntityHashMap<AssetId<Mesh>>,
-    /// Entities with a `PhysicsError` from this module.
-    failed: EntityHashSet,
-    positions: Vec<Vec3>,
-    normals: Vec<Vec3>,
-    local: Vec<[f32; 3]>,
-    local_normals: Vec<[f32; 3]>,
-}
-
-#[derive(Debug)]
-struct ClothEntry {
-    /// The user's mesh.
-    source: Handle<Mesh>,
-    /// The copy that follows the simulation.
-    mesh: Handle<Mesh>,
-    /// The simulation vertex of each render vertex.
-    remap: Vec<u32>,
-    /// Triangles of the simulation mesh.
-    triangles: Vec<[u32; 3]>,
-}
-
-/// Creates, re-creates and releases native cloths to match the [`Cloth`] components.
-#[allow(clippy::type_complexity)]
-pub(crate) fn reconcile_cloths(
-    mut commands: Commands,
-    mut backend: ResMut<PhysicsBackend>,
-    mut state: ResMut<Cloths>,
-    cloths: Query<(Entity, Ref<Cloth>, &Mesh3d, Option<Ref<CollisionLayers>>)>,
-    drawn: Query<&Mesh3d>,
-    meshes: Option<ResMut<Assets<Mesh>>>,
-    tree: TransformTree,
-) {
-    let Some(mut meshes) = meshes else {
-        return;
-    };
-    let gone: Vec<Entity> = state
-        .entries
-        .keys()
-        .chain(state.unbuilt.keys())
-        .chain(&state.failed)
-        .copied()
-        .filter(|&entity| !cloths.contains(entity))
-        .collect();
-    for entity in gone {
-        backend.scene.release_cloth(entity);
-        clear(&mut commands, &mut state, entity);
-        state.unbuilt.remove(&entity);
-        // Restores the original mesh, unless the entity no longer draws the copy.
-        if let Some(entry) = state.entries.remove(&entity)
-            && drawn.get(entity).is_ok_and(|mesh| mesh.0 == entry.mesh)
-        {
-            commands.entity(entity).try_insert(Mesh3d(entry.source));
-        }
+    fn cook(&self, _: &Physics, _: &[Vec3], _: &[[u32; 3]]) -> Result<(), BackendError> {
+        Ok(())
     }
 
-    for (entity, cloth, mesh3d, layers) in &cloths {
-        let entry = state.entries.get(&entity);
-        let mesh_changed = entry.is_none_or(|entry| mesh3d.0 != entry.mesh);
-        let changed = cloth.is_changed() || layers.as_ref().is_some_and(|l| l.is_changed());
-        if !changed
-            && match entry {
-                Some(_) => !mesh_changed,
-                None => state.unbuilt.get(&entity) == Some(&mesh3d.0.id()),
-            }
-        {
-            continue;
-        }
-        let source = match entry {
-            Some(entry) if !mesh_changed => entry.source.clone(),
-            _ => mesh3d.0.clone(),
+    fn create(
+        &self,
+        scene: &mut Scene,
+        entity: Entity,
+        (): (),
+        surface: &Surface,
+    ) -> Result<(), BackendError> {
+        let m = &self.material;
+        let params = ClothParams {
+            mass: self.mass,
+            stretch_stiffness: m.stretch_stiffness,
+            poissons_ratio: m.poissons_ratio,
+            friction: m.friction,
+            thickness: m.thickness,
+            bending_stiffness: m.bending_stiffness,
+            stretch_damping: m.stretch_damping,
+            bending_damping: m.bending_damping,
+            linear_damping: self.linear_damping,
+            solver_iterations: self.solver_iterations,
+            self_collision: self.self_collision,
         };
-        let Some(source_mesh) = meshes.get(&source) else {
-            // Waits for the mesh to load.
-            continue;
-        };
-        let world = world_transform(entity, &tree).unwrap_or_default();
-        let layers = layers.map(|layers| *layers).unwrap_or_default();
-        let built = build(&mut backend, entity, &cloth, source_mesh, &world, layers);
-        let (remap, triangles) = match built {
-            Ok(built) => built,
-            Err(message) => {
-                if let Some(entry) = state.entries.remove(&entity) {
-                    commands.entity(entity).try_insert(Mesh3d(entry.source));
-                }
-                state.unbuilt.insert(entity, source.id());
-                report(&mut commands, &mut state, entity, message);
-                continue;
-            }
-        };
-        let mut copy = source_mesh.clone();
-        copy.asset_usage = RenderAssetUsages::default();
-        let mesh = match state.entries.get(&entity) {
-            Some(entry) if !mesh_changed => {
-                let handle = entry.mesh.clone();
-                // Cannot fail: the handle is strong, so the asset exists.
-                let _ = meshes.insert(&handle, copy);
-                handle
-            }
-            _ => {
-                let handle = meshes.add(copy);
-                commands.entity(entity).try_insert(Mesh3d(handle.clone()));
-                handle
-            }
-        };
-        state.entries.insert(
+        scene.create_cloth(
             entity,
-            ClothEntry {
-                source,
-                mesh,
-                remap,
-                triangles,
-            },
-        );
-        state.unbuilt.remove(&entity);
-        clear(&mut commands, &mut state, entity);
+            &surface.vertices,
+            &surface.triangles,
+            &params,
+            surface.filter,
+            surface.pins.clone(),
+        )
     }
 
-    for (entity, error) in backend.scene.reconcile_cloth_pins() {
-        report(
-            &mut commands,
-            &mut state,
-            entity,
-            format!("cannot pin the cloth: {error}"),
-        );
+    fn release(scene: &mut Scene, entity: Entity) {
+        scene.release_cloth(entity);
     }
-}
 
-/// Creates the native cloth. Returns the simulation vertex of each render vertex and
-/// the simulation triangles.
-fn build(
-    backend: &mut PhysicsBackend,
-    entity: Entity,
-    cloth: &Cloth,
-    mesh: &Mesh,
-    world: &GlobalTransform,
-    layers: CollisionLayers,
-) -> Result<(Vec<u32>, Vec<[u32; 3]>), String> {
-    cloth.validate()?;
-    let Some((vertices, triangles)) = mesh_triangles(mesh) else {
-        return Err(
-            "cloth needs a triangle-list mesh with 32-bit float positions \
-                    kept in the main world"
-                .into(),
-        );
-    };
-    if let Some(&index) = triangles
-        .as_flattened()
-        .iter()
-        .find(|&&i| i as usize >= vertices.len())
-    {
-        return Err(format!("cloth mesh index {index} is out of range"));
+    fn read(scene: &mut Scene, entity: Entity, out: &mut Vec<Vec3>) -> Result<(), BackendError> {
+        scene.read_cloth(entity, out)
     }
-    let (vertices, triangles, remap) = weld(&vertices, &triangles);
-    // Welding collapses triangles smaller than its tolerance.
-    let triangles: Vec<[u32; 3]> = triangles
-        .into_iter()
-        .filter(|&[a, b, c]| a != b && b != c && a != c)
-        .collect();
-    if triangles.is_empty() {
-        return Err("cloth mesh has no triangles".into());
-    }
-    let mut pins = Vec::with_capacity(cloth.pins.len());
-    for pin in &cloth.pins {
-        let mut vertices = Vec::with_capacity(pin.vertices.len());
-        for &index in &pin.vertices {
-            let Some(&vertex) = remap.get(index as usize) else {
-                return Err(format!(
-                    "cloth pin vertex {index} is out of range of the mesh's {} vertices",
-                    remap.len()
-                ));
-            };
-            vertices.push(vertex);
-        }
-        vertices.sort_unstable();
-        vertices.dedup();
-        if vertices.is_empty() {
-            continue;
-        }
-        pins.push(ClothPinDesc {
-            vertices,
-            body: match pin.target {
-                ClothPinTarget::World => None,
-                ClothPinTarget::Body(body) => Some(body),
-            },
-        });
-    }
-    let world_vertices: Vec<Vec3> = vertices.iter().map(|&v| world.transform_point(v)).collect();
-    let m = &cloth.material;
-    let params = ClothParams {
-        mass: cloth.mass,
-        stretch_stiffness: m.stretch_stiffness,
-        poissons_ratio: m.poissons_ratio,
-        friction: m.friction,
-        thickness: m.thickness,
-        bending_stiffness: m.bending_stiffness,
-        stretch_damping: m.stretch_damping,
-        bending_damping: m.bending_damping,
-        linear_damping: cloth.linear_damping,
-        solver_iterations: cloth.solver_iterations,
-        self_collision: cloth.self_collision,
-    };
-    let filter = ShapeFilter {
-        memberships: layers.memberships.0,
-        filters: layers.filters.0,
-        ..default()
-    };
-    backend
-        .scene
-        .create_cloth(entity, &world_vertices, &triangles, &params, filter, pins)
-        .map_err(|error| match error {
-            BackendError::GpuUnavailable => "cloth needs a GPU scene: enable the `gpu` feature \
-                                             and use `GpuMode::Auto` or `GpuMode::Required` on \
-                                             a CUDA device"
-                .to_owned(),
-            error => format!("cannot create the cloth: {error}"),
-        })?;
-    Ok((remap, triangles))
-}
 
-/// Copies the simulated positions into the cloths' meshes, with smooth normals.
-pub(crate) fn read_cloths(
-    mut backend: ResMut<PhysicsBackend>,
-    mut state: ResMut<Cloths>,
-    meshes: Option<ResMut<Assets<Mesh>>>,
-    tree: TransformTree,
-) {
-    let Some(mut meshes) = meshes else {
-        return;
-    };
-    let Cloths {
-        entries,
-        positions,
-        normals,
-        local,
-        local_normals,
-        ..
-    } = &mut *state;
-    for (&entity, entry) in entries.iter() {
-        if let Err(error) = backend.scene.read_cloth(entity, positions) {
-            warn_once!("{entity}: cannot read the cloth: {error}");
-            continue;
-        }
-        normals.clear();
-        normals.resize(positions.len(), Vec3::ZERO);
-        for triangle in &entry.triangles {
-            let [a, b, c] = triangle.map(|i| positions[i as usize]);
-            // Area-weighted: the cross product's length is twice the area.
-            let normal = (b - a).cross(c - a);
-            for i in triangle {
-                normals[*i as usize] += normal;
-            }
-        }
-        let world = world_transform(entity, &tree).unwrap_or_default();
-        let to_local = world.affine().inverse();
-        // Normals transform by the inverse transpose of the local-to-world matrix.
-        let normal_to_local = world.affine().matrix3.transpose();
-        local.clear();
-        local.extend(
-            entry
-                .remap
-                .iter()
-                .map(|&i| to_local.transform_point3(positions[i as usize]).to_array()),
-        );
-        local_normals.clear();
-        local_normals.extend(entry.remap.iter().map(|&i| {
-            (normal_to_local * Vec3A::from(normals[i as usize]))
-                .normalize_or(Vec3A::Y)
-                .to_array()
-        }));
-        let Some(mut mesh) = meshes.get_mut(&entry.mesh) else {
-            continue;
-        };
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, local.clone());
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, local_normals.clone());
-    }
-}
-
-fn report(commands: &mut Commands, state: &mut Cloths, entity: Entity, message: String) {
-    warn!("{entity}: {message}");
-    if let Ok(mut entity_commands) = commands.get_entity(entity) {
-        entity_commands.try_insert(PhysicsError { message });
-        state.failed.insert(entity);
-    }
-}
-
-fn clear(commands: &mut Commands, state: &mut Cloths, entity: Entity) {
-    if state.failed.remove(&entity)
-        && let Ok(mut entity) = commands.get_entity(entity)
-    {
-        entity.try_remove::<PhysicsError>();
+    fn reconcile_pins(scene: &mut Scene) -> Vec<(Entity, BackendError)> {
+        scene.reconcile_cloth_pins()
     }
 }

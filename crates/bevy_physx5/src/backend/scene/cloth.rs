@@ -2,6 +2,7 @@
 //! bodies they hold on to are re-created.
 
 use super::*;
+use pins::NativePins;
 
 /// Material and solver settings of a cloth.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,26 +20,11 @@ pub struct ClothParams {
     pub self_collision: bool,
 }
 
-/// Vertices of a cloth held in place: by a body, in its frame, or by the world.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ClothPinDesc {
-    pub vertices: Vec<u32>,
-    pub body: Option<Entity>,
-}
-
-#[derive(Debug)]
-struct NativePin {
-    desc: ClothPinDesc,
-    raw: Option<NonNull<sys::BpxClothPin>>,
-    /// Failed to be created; not retried until the cloth changes.
-    failed: bool,
-}
-
 #[derive(Debug)]
 pub(super) struct NativeCloth {
     raw: NonNull<sys::BpxCloth>,
     vertex_count: u32,
-    pins: Vec<NativePin>,
+    pins: NativePins<sys::BpxClothPin>,
 }
 
 impl Scene {
@@ -51,7 +37,7 @@ impl Scene {
         triangles: &[[u32; 3]],
         params: &ClothParams,
         filter: ShapeFilter,
-        pins: Vec<ClothPinDesc>,
+        pins: Vec<PinDesc>,
     ) -> Result<(), BackendError> {
         self.release_cloth(entity);
         if !self.gpu_active {
@@ -90,14 +76,7 @@ impl Scene {
             NativeCloth {
                 raw: NonNull::new(raw).ok_or(BackendError::CreationFailed)?,
                 vertex_count,
-                pins: pins
-                    .into_iter()
-                    .map(|desc| NativePin {
-                        desc,
-                        raw: None,
-                        failed: false,
-                    })
-                    .collect(),
+                pins: NativePins::new(pins),
             },
         );
         self.cloth_pins_dirty = true;
@@ -117,69 +96,32 @@ impl Scene {
         }
     }
 
-    /// Releases the pins that hold on to `body`, which is about to be released. They
-    /// are created again once the body exists again.
+    /// Releases the cloth pins that hold on to `body`, which is about to be released.
     pub(super) fn release_cloth_pins_of(&mut self, body: Entity) {
         for cloth in self.cloths.values_mut() {
-            for pin in &mut cloth.pins {
-                if pin.desc.body == Some(body)
-                    && let Some(raw) = pin.raw.take()
-                {
-                    // SAFETY: the pin is live and released exactly once, before its body.
-                    unsafe { sys::bpx_cloth_pin_release(raw.as_ptr()) };
-                    self.cloth_pins_dirty = true;
-                }
+            // SAFETY: cloth pins are live and released by the matching function.
+            if unsafe { cloth.pins.release_of(body, sys::bpx_cloth_pin_release) } {
+                self.cloth_pins_dirty = true;
             }
         }
     }
 
-    /// Creates the pins whose bodies exist. Returns the cloths that failed to take a
-    /// pin.
+    /// Creates the cloth pins whose bodies exist. Returns the cloths that failed to
+    /// take a pin.
     pub(crate) fn reconcile_cloth_pins(&mut self) -> Vec<(Entity, BackendError)> {
         let mut failures = Vec::new();
         if !std::mem::take(&mut self.cloth_pins_dirty) {
             return failures;
         }
         for (&entity, cloth) in &mut self.cloths {
-            for pin in &mut cloth.pins {
-                if pin.raw.is_some() || pin.failed {
-                    continue;
-                }
-                let body = match pin.desc.body {
-                    None => ptr::null_mut(),
-                    Some(body) => match self.bodies.get(&body) {
-                        Some(body) => body.raw.as_ptr(),
-                        // Waits for the body to be created.
-                        None => continue,
-                    },
-                };
-                let Ok(count) = u32::try_from(pin.desc.vertices.len()) else {
-                    pin.failed = true;
-                    failures.push((entity, BackendError::InvalidArgument));
-                    continue;
-                };
-                let mut raw = ptr::null_mut();
-                // SAFETY: the cloth and body are live in this exclusively borrowed
-                // scene; the vertex array has `count` elements; the out-pointer is valid.
-                let status = unsafe {
-                    sys::bpx_cloth_pin(
-                        cloth.raw.as_ptr(),
-                        pin.desc.vertices.as_ptr(),
-                        count,
-                        body,
-                        &mut raw,
-                    )
-                };
-                match BackendError::check(status)
-                    .and_then(|()| NonNull::new(raw).ok_or(BackendError::CreationFailed))
-                {
-                    Ok(raw) => pin.raw = Some(raw),
-                    Err(error) => {
-                        pin.failed = true;
-                        failures.push((entity, error));
-                    }
-                }
-            }
+            // SAFETY: the cloth is live in this exclusively borrowed scene, so no step
+            // is running, and `bpx_cloth_pin` creates cloth pins.
+            let errors = unsafe {
+                cloth
+                    .pins
+                    .reconcile(cloth.raw, &self.bodies, sys::bpx_cloth_pin)
+            };
+            failures.extend(errors.into_iter().map(|error| (entity, error)));
         }
         failures
     }

@@ -443,6 +443,7 @@ fn bridge_end_to_end() {
     check_controllers(physics, scene, material);
     check_cloth_needs_gpu(physics, scene);
     check_particles_need_gpu(physics, scene);
+    check_soft_bodies_need_gpu(physics, scene);
 
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");
@@ -1407,6 +1408,88 @@ fn check_particles_need_gpu(physics: *mut BpxPhysics, scene: *mut BpxScene) {
     assert!(particles.is_null());
     assert_eq!(format!("{before:?}"), format!("{after:?}"));
     assert_eq!(after.particle_systems, 0);
+}
+
+fn check_soft_bodies_need_gpu(physics: *mut BpxPhysics, scene: *mut BpxScene) {
+    // A closed tetrahedron.
+    let vertices = [
+        BpxVec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        BpxVec3 {
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        BpxVec3 {
+            x: 0.0,
+            y: 1.0,
+            z: 0.0,
+        },
+        BpxVec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 1.0,
+        },
+    ];
+    let indices: [u32; 12] = [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3];
+    // Cooking needs no GPU. An open surface cannot be filled with tetrahedra.
+    let cooked = cook(|out| {
+        // SAFETY: `physics` is live; the arrays have the stated lengths.
+        unsafe { bpx_cook_soft_body(physics, vertices.as_ptr(), 4, indices.as_ptr(), 4, 4, out) }
+    });
+    assert!(!cooked.is_empty());
+    let mut open = BpxBytes {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    // SAFETY: as above, with one triangle fewer.
+    let status = unsafe {
+        bpx_cook_soft_body(
+            physics,
+            vertices.as_ptr(),
+            4,
+            indices.as_ptr(),
+            3,
+            4,
+            &mut open,
+        )
+    };
+    assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
+    assert!(open.data.is_null());
+    let desc = BpxSoftBodyDesc {
+        cooked: cooked.as_ptr(),
+        cooked_len: cooked.len(),
+        vertices: vertices.as_ptr(),
+        vertex_count: 4,
+        density: 1000.0,
+        stiffness: 1e5,
+        poissons_ratio: 0.45,
+        friction: 0.5,
+        damping: 0.0,
+        linear_damping: 0.0,
+        solver_iterations: 30,
+        self_collision: false,
+        filter: ALL,
+    };
+    let mut body = ptr::null_mut();
+    let mut before = BpxObjectCounts::default();
+    let mut after = BpxObjectCounts::default();
+    // SAFETY: the handles are live; `desc` points to buffers of the stated lengths and
+    // `body` is valid.
+    unsafe {
+        bpx_physics_object_counts(physics, &mut before);
+        assert_eq!(
+            bpx_soft_body_create(scene, &desc, &mut body),
+            BPX_ERR_GPU_UNAVAILABLE
+        );
+        bpx_physics_object_counts(physics, &mut after);
+    }
+    assert!(body.is_null());
+    assert_eq!(format!("{before:?}"), format!("{after:?}"));
+    assert_eq!(after.soft_bodies, 0);
 }
 
 /// Cylinders and cones, shape offsets, solver properties, and removing an actor from

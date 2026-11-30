@@ -199,11 +199,13 @@ of CPU scenes.
 - **8d.** PBD particles (fluid and granular) with read-back of positions
   ([ADR 0024](adr/0024-pbd-particles.md)): one system per entity, a spawn queue,
   bounds that remove particles, and two-way coupling with bodies.
-- **8e.** Soft bodies (`PxDeformableVolume`) from a render mesh, with an embedded
-  render mesh. It may be cut if it proves out of proportion.
+- **8e.** Soft bodies (`PxDeformableVolume`) from a closed render mesh, which follows
+  the collision mesh it is embedded in ([ADR 0025](adr/0025-soft-bodies.md)). The
+  tetrahedra are cooked on a background thread; pins and the plugin's systems are
+  shared with cloth.
 - **Exit:** each increment has CPU error-path tests in CI, ignored GPU tests with leak
   checks, and an example.
-- **Status (2026-11-30): in progress.** 8a to 8d are done.
+- **Status (2026-11-30): done.**
 
 ## Later and research
 

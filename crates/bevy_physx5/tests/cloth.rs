@@ -91,7 +91,7 @@ fn cloth_reports_invalid_meshes_and_settings() {
     let massless = spawn(&mut app, Cloth::new(0.0), &source);
     let bad_pin = spawn(
         &mut app,
-        Cloth::default().with_pin(ClothPin::world([25])),
+        Cloth::default().with_pin(DeformablePin::world([25])),
         &source,
     );
     step(&mut app, 2);
@@ -110,8 +110,11 @@ fn pin_vertices_are_selected_by_position() {
     let handle = sheet(&mut app, 1.0, 2);
     let mesh = mesh(&app, &handle);
     // Three vertices along each side.
-    assert_eq!(ClothPin::vertices_where(&mesh, |p| p.z < -0.49).len(), 3);
-    assert_eq!(ClothPin::vertices_where(&mesh, |_| true).len(), 9);
+    assert_eq!(
+        DeformablePin::vertices_where(&mesh, |p| p.z < -0.49).len(),
+        3
+    );
+    assert_eq!(DeformablePin::vertices_where(&mesh, |_| true).len(), 9);
 }
 
 #[cfg(feature = "gpu")]
@@ -149,11 +152,11 @@ mod gpu {
     fn pinned_cloth_hangs_down() {
         let mut app = gpu_app();
         let source = sheet(&mut app, 1.0, 16);
-        let edge = ClothPin::vertices_where(&mesh(&app, &source), |p| p.z < -0.49);
+        let edge = DeformablePin::vertices_where(&mesh(&app, &source), |p| p.z < -0.49);
         let cloth = app
             .world_mut()
             .spawn((
-                Cloth::default().with_pin(ClothPin::world(edge.clone())),
+                Cloth::default().with_pin(DeformablePin::world(edge.clone())),
                 Mesh3d(source.clone()),
                 Transform::from_xyz(0.0, 2.0, 0.0),
             ))
@@ -223,11 +226,11 @@ mod gpu {
             ))
             .id();
         let source = sheet(&mut app, 1.0, 12);
-        let edge = ClothPin::vertices_where(&mesh(&app, &source), |p| p.z < -0.49);
+        let edge = DeformablePin::vertices_where(&mesh(&app, &source), |p| p.z < -0.49);
         let cloth = app
             .world_mut()
             .spawn((
-                Cloth::default().with_pin(ClothPin::body(bar, edge.clone())),
+                Cloth::default().with_pin(DeformablePin::body(bar, edge.clone())),
                 Mesh3d(source),
                 Transform::from_xyz(0.0, 2.0, 0.0),
                 // The cloth does not touch the bar it hangs from.
@@ -272,13 +275,13 @@ mod gpu {
             ))
             .id();
         let source = sheet(&mut app, 1.0, 12);
-        let corners = ClothPin::vertices_where(&mesh(&app, &source), |p| {
+        let corners = DeformablePin::vertices_where(&mesh(&app, &source), |p| {
             p.x.abs() > 0.49 && p.z.abs() > 0.49
         });
         let cloth = app
             .world_mut()
             .spawn((
-                Cloth::default().with_pin(ClothPin::world(corners)),
+                Cloth::default().with_pin(DeformablePin::world(corners)),
                 Mesh3d(source),
                 Transform::from_xyz(0.0, 2.0, 0.0),
             ))
@@ -321,13 +324,13 @@ mod gpu {
                 ))
                 .id();
             let source = sheet(&mut app, 1.0, 8);
-            let edge = ClothPin::vertices_where(&mesh(&app, &source), |p| p.z < -0.49);
+            let edge = DeformablePin::vertices_where(&mesh(&app, &source), |p| p.z < -0.49);
             let cloth = app
                 .world_mut()
                 .spawn((
                     Cloth::default()
-                        .with_pin(ClothPin::body(body, edge.clone()))
-                        .with_pin(ClothPin::world([0])),
+                        .with_pin(DeformablePin::body(body, edge.clone()))
+                        .with_pin(DeformablePin::world([0])),
                     Mesh3d(source.clone()),
                     Transform::from_xyz(0.0, 2.0, 0.0),
                 ))

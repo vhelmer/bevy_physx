@@ -79,9 +79,9 @@ fn setup(
         .size(2.0, 1.2)
         .subdivisions(31)
         .build();
-    let corners = ClothPin::vertices_where(&hammock, |p| p.x.abs() > 0.99 && p.z.abs() > 0.59);
+    let corners = DeformablePin::vertices_where(&hammock, |p| p.x.abs() > 0.99 && p.z.abs() > 0.59);
     commands.spawn((
-        Cloth::new(0.5).with_pin(ClothPin::world(corners)),
+        Cloth::new(0.5).with_pin(DeformablePin::world(corners)),
         Mesh3d(meshes.add(hammock)),
         fabric(&mut materials, Color::srgb(0.3, 0.5, 0.75)),
         Transform::from_translation(HAMMOCK),
@@ -110,9 +110,9 @@ fn setup(
         .mesh()
         .subdivisions(31)
         .build();
-    let top = ClothPin::vertices_where(&curtain, |p| p.y > 1.19);
+    let top = DeformablePin::vertices_where(&curtain, |p| p.y > 1.19);
     commands.spawn((
-        Cloth::new(0.4).with_pin(ClothPin::body(rail, top)),
+        Cloth::new(0.4).with_pin(DeformablePin::body(rail, top)),
         Mesh3d(meshes.add(curtain)),
         fabric(&mut materials, Color::srgb(0.85, 0.7, 0.3)),
         Transform::from_translation(CURTAIN + Vec3::new(0.0, -1.2, 0.0)),

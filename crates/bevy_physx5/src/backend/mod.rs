@@ -23,7 +23,8 @@ mod scene;
 
 pub use mesh_cache::{CookedColliderMesh, MeshCookingError, MeshCookingSettings};
 pub(crate) use scene::{
-    ArticulationNode, ClothParams, ClothPinDesc, DesiredArticulation, MimicError, ParticleParams,
+    ArticulationNode, ClothParams, DesiredArticulation, MimicError, ParticleParams, PinDesc,
+    SoftBodyParams,
 };
 
 #[cfg(feature = "debug-render")]
@@ -275,6 +276,38 @@ impl Physics {
                     materials,
                     sdf_spacing,
                     gpu,
+                    out,
+                )
+            }
+        })
+    }
+
+    /// Cooks the tetrahedron meshes of a soft body from a closed surface, with
+    /// `resolution` simulation cells along its longest side. Thread-safe; also works
+    /// without GPU support.
+    pub(crate) fn cook_soft_body(
+        &self,
+        vertices: &[Vec3],
+        triangles: &[[u32; 3]],
+        resolution: u32,
+    ) -> Result<Vec<u8>, BackendError> {
+        let vertices: Vec<sys::BpxVec3> = vertices.iter().copied().map(convert::vec3).collect();
+        let vertex_count =
+            u32::try_from(vertices.len()).map_err(|_| BackendError::InvalidArgument)?;
+        let triangle_count =
+            u32::try_from(triangles.len()).map_err(|_| BackendError::InvalidArgument)?;
+        self.cook(|out| {
+            // SAFETY: `self.raw` is live; `vertices` has `vertex_count` elements and
+            // `triangles` holds `3 * triangle_count` contiguous indices (`[u32; 3]` has
+            // no padding); `out` is valid.
+            unsafe {
+                sys::bpx_cook_soft_body(
+                    self.raw.as_ptr(),
+                    vertices.as_ptr(),
+                    vertex_count,
+                    triangles.as_ptr().cast(),
+                    triangle_count,
+                    resolution,
                     out,
                 )
             }

@@ -77,6 +77,10 @@ name = "particles"
 path = "particles.rs"
 
 [[example]]
+name = "soft_bodies"
+path = "soft_bodies.rs"
+
+[[example]]
 name = "articulation"
 path = "articulation.rs"
 

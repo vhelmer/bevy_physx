@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 25u
+#define BPX_BRIDGE_ABI_VERSION 26u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -146,6 +146,10 @@ typedef struct BpxObjectCounts {
     /* Particle systems and their materials. */
     uint32_t particle_systems;
     uint32_t particle_materials;
+    /* Soft bodies (each owns its tetrahedron meshes), their pins and materials. */
+    uint32_t soft_bodies;
+    uint32_t soft_body_pins;
+    uint32_t soft_body_materials;
 } BpxObjectCounts;
 
 void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCounts* out_counts);
@@ -1276,6 +1280,61 @@ BpxStatus bpx_particles_read(BpxParticles* particles, BpxVec3* positions, BpxVec
                              uint32_t* out_count);
 
 void bpx_particles_release(BpxParticles* particles);
+
+/*
+ * Soft bodies: deformable volumes simulated with FEM on the GPU. Like cloth, they
+ * exist only in CUDA scenes of builds with GPU support; elsewhere
+ * bpx_soft_body_create returns BPX_ERR_GPU_UNAVAILABLE.
+ */
+typedef struct BpxSoftBody BpxSoftBody;
+typedef struct BpxSoftBodyPin BpxSoftBodyPin;
+
+/* Cooks the tetrahedron meshes of a soft body from a closed surface: a collision mesh
+ * that follows the surface and a simulation mesh of `resolution` voxels along the
+ * longest axis of its bounds. The surface is first subdivided to edges no longer than
+ * one voxel. Like the other cooking functions it may run on any thread, and it works
+ * in builds without GPU support. Fails with BPX_ERR_CREATION_FAILED when the surface
+ * is not closed. */
+BpxStatus bpx_cook_soft_body(const BpxPhysics* physics, const BpxVec3* vertices, uint32_t vertex_count,
+                             const uint32_t* indices, uint32_t triangle_count, uint32_t resolution, BpxBytes* out);
+
+typedef struct BpxSoftBodyDesc {
+    /* Bytes from bpx_cook_soft_body. */
+    const uint8_t* cooked;
+    size_t cooked_len;
+    /* World-space points that follow the simulation, such as the vertices of the
+     * cooked surface; each is bound to the closest tetrahedron. */
+    const BpxVec3* vertices;
+    uint32_t vertex_count;
+    float density;
+    /* Young's modulus, Poisson's ratio in [0, 0.5), friction and damping of the
+     * elastic motion. */
+    float stiffness;
+    float poissons_ratio;
+    float friction;
+    float damping;
+    float linear_damping;
+    uint32_t solver_iterations;
+    bool self_collision;
+    BpxFilter filter;
+} BpxSoftBodyDesc;
+
+BpxStatus bpx_soft_body_create(BpxScene* scene, const BpxSoftBodyDesc* desc, BpxSoftBody** out_body);
+
+/* Pins `count` vertices (indices into the vertices it was created with) where
+ * they were last read: to `body` in its local frame, or, if `body` is null, to the
+ * world. A pin must be released before its body. */
+BpxStatus bpx_soft_body_pin(BpxSoftBody* soft_body, const uint32_t* vertices, uint32_t count, BpxActor* body,
+                            BpxSoftBodyPin** out_pin);
+
+void bpx_soft_body_pin_release(BpxSoftBodyPin* pin);
+
+/* Copies the positions of its vertices after the last step from the GPU;
+ * `count` must equal the vertex count it was created with. */
+BpxStatus bpx_soft_body_read(BpxSoftBody* soft_body, BpxVec3* out_positions, uint32_t count);
+
+/* Releases the soft body and any pins it still has. */
+void bpx_soft_body_release(BpxSoftBody* soft_body);
 
 #ifdef __cplusplus
 } /* extern "C" */

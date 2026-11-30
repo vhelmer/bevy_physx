@@ -48,6 +48,7 @@ mod controller;
 mod debug;
 #[cfg(feature = "convex-decomposition")]
 mod decomposition;
+mod deformable;
 mod diagnostics;
 mod dynamics;
 mod events;
@@ -62,6 +63,7 @@ mod particles;
 mod picking;
 mod query;
 mod schedule;
+mod soft_body;
 mod sync;
 mod vehicle;
 
@@ -73,7 +75,7 @@ pub use articulation::{
 };
 pub use backend::{BroadPhase, CookedColliderMesh, MeshCookingError, MeshCookingSettings, Solver};
 pub use body::{AngularVelocity, LinearVelocity, RigidBody, RigidBodyDisabled};
-pub use cloth::{Cloth, ClothMaterial, ClothPin, ClothPinTarget};
+pub use cloth::{Cloth, ClothMaterial};
 pub use collider::{
     Collider, ColliderDensity, ColliderDisabled, ColliderOf, ColliderOffsets, ExcludeFromQueries,
     PhysicsError, QueryOnly, Sensor,
@@ -88,6 +90,7 @@ pub use debug::{PhysicsDebugLine, PhysicsDebugLines, PhysicsDebugPlugin, Physics
 pub use decomposition::{
     ConvexDecompositionError, ConvexDecompositionPart, ConvexDecompositionSettings,
 };
+pub use deformable::{DeformablePin, PinTarget};
 pub use diagnostics::PhysicsDiagnosticsPlugin;
 pub use dynamics::{
     AngularDamping, AngularInertia, Ccd, CenterOfMass, ComputedMass, ConstantForce, ConstantTorque,
@@ -119,6 +122,7 @@ pub use query::{
     SpatialQuery,
 };
 pub use schedule::{PhysicsSchedule, PhysicsSystems, run_physics_schedule};
+pub use soft_body::{SoftBody, SoftBodyMaterial};
 pub use vehicle::{Vehicle, VehicleControls, VehicleState, VehicleWheel, VehicleWheelState};
 
 /// Commonly used types.
@@ -128,13 +132,13 @@ pub mod prelude {
         ArticulationDrive, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
         ArticulationJointState, ArticulationLink, ArticulationMimicJoint, BroadPhase, Ccd,
         CenterOfMass, CharacterController, CharacterControllerOutput, CharacterHit, CharacterShape,
-        ClosestPoint, Cloth, ClothMaterial, ClothPin, ClothPinTarget, Collider,
-        ColliderConstructor, ColliderConstructorHierarchy, ColliderDensity, ColliderDisabled,
-        ColliderMaterials, ColliderMesh, ColliderMeshKind, ColliderOf, ColliderOffsets,
-        CollidingEntities, CollisionEnded, CollisionEvents, CollisionExclusions, CollisionLayers,
-        CollisionStarted, CombineMode, ComputedMass, ConstantForce, ConstantTorque,
-        ContactFriction, ContactModification, ContactsReported, CookedColliderMesh, D6Axis,
-        D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries, FixedJoint,
+        ClosestPoint, Cloth, ClothMaterial, Collider, ColliderConstructor,
+        ColliderConstructorHierarchy, ColliderDensity, ColliderDisabled, ColliderMaterials,
+        ColliderMesh, ColliderMeshKind, ColliderOf, ColliderOffsets, CollidingEntities,
+        CollisionEnded, CollisionEvents, CollisionExclusions, CollisionLayers, CollisionStarted,
+        CombineMode, ComputedMass, ConstantForce, ConstantTorque, ContactFriction,
+        ContactModification, ContactsReported, CookedColliderMesh, D6Axis, D6Drive, D6Joint,
+        D6Motion, DefaultMaterial, DeformablePin, DistanceJoint, ExcludeFromQueries, FixedJoint,
         ForceField, ForceFieldKind, ForceFieldMode, GpuMode, GpuReadback, Gravity, GravityScale,
         JointBroken, JointCollision, JointForce, JointFriction, JointLimit, JointSpring, LayerMask,
         LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxContactImpulse,
@@ -142,12 +146,12 @@ pub mod prelude {
         OneWayContact, ParticleBounds, ParticleKind, ParticleMaterial, ParticleSpawner,
         ParticleState, Particles, Penetration, PhysicsAggregate, PhysicsDiagnosticsPlugin,
         PhysicsEntityCommands, PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin,
-        PhysicsSchedule, PhysicsStats, PhysicsSystems, PrismaticJoint, QueryFilter, QueryOnly,
-        RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint, RigidBody,
+        PhysicsSchedule, PhysicsStats, PhysicsSystems, PinTarget, PrismaticJoint, QueryFilter,
+        QueryOnly, RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint, RigidBody,
         RigidBodyDisabled, Sensor, SensorEntered, SensorExited, ShapeCast, ShapeHit, ShapeOverlap,
-        SleepThreshold, Sleeping, Solver, SolverIterations, SpatialQuery, SpeculativeCcd,
-        SphericalJoint, SwingCone, TransformInterpolation, Vehicle, VehicleControls, VehicleState,
-        VehicleWheel, VehicleWheelState,
+        SleepThreshold, Sleeping, SoftBody, SoftBodyMaterial, Solver, SolverIterations,
+        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone, TransformInterpolation, Vehicle,
+        VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
     };
     #[cfg(feature = "convex-decomposition")]
     pub use crate::{ConvexDecompositionPart, ConvexDecompositionSettings};
@@ -543,19 +547,31 @@ impl Plugin for PhysicsPlugin {
                     .in_set(PhysicsSystems::Prepare)
                     .before(sync::apply_pending_changes),
             );
-        // Cloth waits for `Assets<Mesh>`, which may be added after `finish`.
+        // Cloth and soft bodies wait for `Assets<Mesh>`, which may be added after
+        // `finish`.
         app.register_type::<Cloth>()
             .register_type::<ClothMaterial>()
-            .register_type::<ClothPin>()
-            .register_type::<ClothPinTarget>()
-            .init_resource::<cloth::Cloths>()
+            .register_type::<SoftBody>()
+            .register_type::<SoftBodyMaterial>()
+            .register_type::<DeformablePin>()
+            .register_type::<PinTarget>()
+            .init_resource::<deformable::Deformables<Cloth>>()
+            .init_resource::<deformable::Deformables<SoftBody>>()
             .add_systems(
                 PhysicsSchedule,
                 (
-                    cloth::reconcile_cloths
+                    (
+                        deformable::reconcile_deformables::<Cloth>,
+                        deformable::reconcile_deformables::<SoftBody>,
+                    )
+                        .chain()
                         .in_set(PhysicsSystems::Prepare)
                         .after(joint::reconcile_joints),
-                    cloth::read_cloths.in_set(PhysicsSystems::ReadBackend),
+                    (
+                        deformable::read_deformables::<Cloth>,
+                        deformable::read_deformables::<SoftBody>,
+                    )
+                        .in_set(PhysicsSystems::ReadBackend),
                 ),
             );
         #[cfg(feature = "convex-decomposition")]

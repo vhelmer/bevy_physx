@@ -15,7 +15,7 @@
   is logged once ([ADR 0022](docs/adr/0022-sdf-triangle-meshes.md)). The
   `sdf_colliders` example drops rings over pegs.
 - `Cloth`: simulates a render mesh as cloth on the GPU, with `ClothMaterial`, pins to
-  the world or to bodies (`ClothPin`), self-collision and `CollisionLayers`. The mesh
+  the world or to bodies (`DeformablePin`, `PinTarget`), self-collision and `CollisionLayers`. The mesh
   follows the simulation after every step. Cloth needs the `gpu` feature and a CUDA
   scene; elsewhere the entity gets a `PhysicsError`
   ([ADR 0023](docs/adr/0023-gpu-only-features.md)). The `cloth` example shows a
@@ -27,14 +27,20 @@
   `Particles::fluid` and `Particles::granular`
   ([ADR 0024](docs/adr/0024-pbd-particles.md)). The `particles` example fills a tank
   with floating crates and pours a pile of sand.
+- `SoftBody`: simulates a closed render mesh as a soft body on the GPU, with
+  `SoftBodyMaterial`, a resolution for its simulation mesh, and pins shared with
+  cloth. Its tetrahedron meshes are cooked on a background thread, and the render
+  mesh follows the collision mesh after every step
+  ([ADR 0025](docs/adr/0025-soft-bodies.md)). The `soft_bodies` example rolls jelly
+  down a ramp, drops crates on a pillow and hangs a jelly from a beam.
 
 ### Changed
 
 - `ColliderConstructor` is `#[non_exhaustive]` and no longer implements `Eq`.
-- The bridge ABI is 25 (was 22): `bpx_cook_triangle_mesh` takes an SDF spacing;
-  `bpx_mesh_has_sdf`, the `bpx_cloth_*` and the `bpx_particles_*` functions are new,
-  and `BpxObjectCounts` counts cloths, their pins and materials, particle systems and
-  their materials.
+- The bridge ABI is 26 (was 22): `bpx_cook_triangle_mesh` takes an SDF spacing;
+  `bpx_mesh_has_sdf`, `bpx_cook_soft_body`, the `bpx_cloth_*`, `bpx_particles_*` and
+  `bpx_soft_body_*` functions are new, and `BpxObjectCounts` counts cloths, particle
+  systems and soft bodies, with their pins and materials.
 
 ## 0.10.0-alpha.2 - Bevy 0.20 - 2026-11-30
 

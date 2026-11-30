@@ -23,10 +23,14 @@ mod articulation;
 mod cloth;
 mod controller;
 mod particles;
+mod pins;
+mod soft_body;
 mod vehicle;
 pub(crate) use articulation::{ArticulationNode, DesiredArticulation, MimicError};
-pub(crate) use cloth::{ClothParams, ClothPinDesc};
+pub(crate) use cloth::ClothParams;
 pub(crate) use particles::ParticleParams;
+pub(crate) use pins::PinDesc;
+pub(crate) use soft_body::SoftBodyParams;
 
 /// Parameters for [`Scene::new`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -555,6 +559,9 @@ pub struct Scene {
     /// Set when cloth pins may be created.
     cloth_pins_dirty: bool,
     particles: EntityHashMap<particles::NativeParticles>,
+    soft_bodies: EntityHashMap<soft_body::NativeSoftBody>,
+    /// Set when soft body pins may be created.
+    soft_body_pins_dirty: bool,
     /// Mimic joints to create, or to report as waiting.
     dirty_mimics: EntityHashSet,
     joints: EntityHashMap<Joint>,
@@ -652,6 +659,8 @@ impl Scene {
             aggregates_dirty: false,
             cloths: EntityHashMap::default(),
             cloth_pins_dirty: false,
+            soft_bodies: EntityHashMap::default(),
+            soft_body_pins_dirty: false,
             particles: EntityHashMap::default(),
             dirty_mimics: EntityHashSet::default(),
             joints: EntityHashMap::default(),
@@ -911,7 +920,7 @@ impl Scene {
             self.dirty_joints.extend(joints);
         }
         self.aggregates_dirty |= !self.aggregates.is_empty();
-        self.cloth_pins_dirty |= !self.cloths.is_empty();
+        self.mark_pins_dirty();
         Ok(())
     }
 
@@ -931,7 +940,7 @@ impl Scene {
         };
         self.vehicles.remove(&entity);
         self.forget_aggregate_member(entity);
-        self.release_cloth_pins_of(entity);
+        self.release_pins_of(entity);
         if !body.implicit
             && let Some(joints) = self.joints_by_body.get(&entity)
         {
@@ -2090,7 +2099,7 @@ fn drain<T: Default + Clone>(buffer: &mut Vec<T>, mut copy: impl FnMut(*mut T, u
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        // Release joints, cloths, particles, articulations and actors (with their
+        // Release joints, cloths, soft bodies, particles, articulations and actors (with their
         // shapes), then the remaining materials and meshes, the scene, and finally
         // physics.
         for (_, mut joint) in self.joints.drain() {
@@ -2098,6 +2107,7 @@ impl Drop for Scene {
         }
         self.joints_by_body.clear();
         self.release_all_cloths();
+        self.release_all_soft_bodies();
         self.release_all_particles();
         self.release_all_articulations();
         self.release_all_controllers();

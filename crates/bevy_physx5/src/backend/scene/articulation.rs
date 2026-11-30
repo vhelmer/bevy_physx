@@ -392,7 +392,7 @@ impl Scene {
             },
         );
         changes.changed_actors.push(node.entity);
-        self.cloth_pins_dirty |= !self.cloths.is_empty();
+        self.mark_pins_dirty();
         Ok(())
     }
 
@@ -401,7 +401,7 @@ impl Scene {
         entity: Entity,
         changes: &mut ArticulationChanges,
     ) -> Option<NonNull<sys::BpxActor>> {
-        self.release_cloth_pins_of(entity);
+        self.release_pins_of(entity);
         let body = self.bodies.get_mut(&entity)?;
         let colliders = std::mem::take(&mut body.colliders);
         for &collider in &colliders {

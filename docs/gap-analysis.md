@@ -134,6 +134,11 @@ Left out, with the reason:
 - **Particles of different systems interacting.** Each `Particles` entity is its own
   PhysX system. Mixing water and sand in one system needs several phases per system,
   which can be added later without changing the API.
+- **Soft body extras.** Tetrahedron meshes supplied by the application, kinematic
+  soft bodies, stress tensors and pins between two deformables. Soft bodies build
+  their meshes from the render mesh and pin to bodies or the world, which covers
+  games; the rest can be added without changing the API
+  ([ADR 0025](adr/0025-soft-bodies.md)).
 - **A live PVD connection.** NVIDIA replaced PVD with OmniPVD, which we already record
   to files.
 - **Origin shifting** (`PxScene::shiftOrigin`). Bevy has no floating origin, so the
