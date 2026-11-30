@@ -322,6 +322,23 @@ fn bridge_end_to_end() {
         assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
     }
     assert_eq!(mass, 4.0);
+    let mut mass_properties = BpxMassProperties::default();
+    // SAFETY: `ball` is live; the out-pointer is valid.
+    unsafe {
+        let status = bpx_actor_get_mass_properties(ball, &mut mass_properties);
+        assert_ok(status, "mass properties");
+    }
+    assert_eq!(mass_properties.mass, 4.0);
+    assert_eq!(mass_properties.center_frame.rotation.w.abs(), 1.0);
+    let nan = BpxVec3 {
+        x: f32::NAN,
+        y: 0.0,
+        z: 0.0,
+    };
+    // SAFETY: `ball` is live.
+    let status =
+        unsafe { bpx_actor_add_force_at_point(ball, zero, nan, BPX_FORCE_MODE_FORCE, true) };
+    assert_eq!(status, BPX_ERR_INVALID_ARGUMENT);
 
     // Without gravity, an impulse of 8 changes the velocity of a mass of 4 by 2.
     let properties = BpxBodyProperties {

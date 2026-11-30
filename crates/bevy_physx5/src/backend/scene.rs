@@ -404,6 +404,16 @@ pub struct MassOverride {
     pub inertia: Option<Vec3>,
 }
 
+/// The mass properties a body simulates with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MassProperties {
+    pub mass: f32,
+    /// Center of mass and principal inertia axes, in the body frame.
+    pub center: Isometry3d,
+    /// Principal moments of inertia along the axes of `center`.
+    pub inertia: Vec3,
+}
+
 /// How [`Scene::add_force`] interprets its values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForceMode {
@@ -1172,6 +1182,54 @@ impl Scene {
                 mode,
                 wake,
             )
+        })
+    }
+
+    /// Adds a world-space force at a world-space point for the next step, which also
+    /// adds the torque about the center of mass. With `wake` false, a sleeping body
+    /// ignores it.
+    pub fn add_force_at_point(
+        &mut self,
+        entity: Entity,
+        force: Vec3,
+        point: Vec3,
+        mode: ForceMode,
+        wake: bool,
+    ) -> Result<(), BackendError> {
+        let Some(raw) = self.simulated_raw(entity)? else {
+            return Ok(());
+        };
+        let mode = match mode {
+            ForceMode::Force => sys::BPX_FORCE_MODE_FORCE,
+            ForceMode::Impulse => sys::BPX_FORCE_MODE_IMPULSE,
+            ForceMode::Acceleration => sys::BPX_FORCE_MODE_ACCELERATION,
+        };
+        // SAFETY: `raw` is a live actor of this exclusively borrowed scene.
+        BackendError::check(unsafe {
+            sys::bpx_actor_add_force_at_point(
+                raw.as_ptr(),
+                convert::vec3(force),
+                convert::vec3(point),
+                mode,
+                wake,
+            )
+        })
+    }
+
+    /// The mass properties of a dynamic or kinematic body or an articulation link.
+    pub fn mass_properties(&self, entity: Entity) -> Option<MassProperties> {
+        let body = self.bodies.get(&entity)?;
+        if body.kind == RigidBody::Static {
+            return None;
+        }
+        let mut raw = sys::BpxMassProperties::default();
+        // SAFETY: `body.raw` is live; `raw` is a valid out-pointer.
+        let status = unsafe { sys::bpx_actor_get_mass_properties(body.raw.as_ptr(), &mut raw) };
+        BackendError::check(status).ok()?;
+        Some(MassProperties {
+            mass: raw.mass,
+            center: convert::isometry(raw.center_frame),
+            inertia: convert::to_vec3(raw.inertia),
         })
     }
 

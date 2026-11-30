@@ -29,6 +29,22 @@ pub struct CenterOfMass(pub Vec3);
 #[reflect(Component, Debug, PartialEq)]
 pub struct AngularInertia(pub Vec3);
 
+/// The mass properties a body simulates with: computed from its colliders, with
+/// [`Mass`], [`CenterOfMass`] and [`AngularInertia`] applied. Maintained by physics
+/// whenever they change; do not insert or modify it. All zero for static bodies.
+#[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq)]
+#[reflect(Component, Debug, Default, PartialEq)]
+pub struct ComputedMass {
+    /// The mass.
+    pub mass: f32,
+    /// The center of mass, in the body's local frame.
+    pub center_of_mass: Vec3,
+    /// The principal moments of inertia, along the axes given by `inertia_rotation`.
+    pub principal_inertia: Vec3,
+    /// The orientation of the principal inertia axes in the body's local frame.
+    pub inertia_rotation: Quat,
+}
+
 /// Linear velocity damping coefficient (`>= 0`, default 0): every step multiplies the
 /// velocity by `max(0, 1 - damping * dt)`.
 #[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Deref, DerefMut)]
@@ -201,7 +217,10 @@ pub struct Sleeping;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum BodyCommand {
     Impulse(Vec3),
+    ImpulseAtPoint(Vec3, Vec3),
     AngularImpulse(Vec3),
+    Force(Vec3),
+    ForceAtPoint(Vec3, Vec3),
     WakeUp,
     PutToSleep,
 }
@@ -212,14 +231,26 @@ pub(crate) struct BodyCommands(pub(crate) Vec<(Entity, BodyCommand)>);
 
 /// Physics operations on an entity through [`Commands`].
 ///
-/// Commands are applied once in the next physics step. Impulse and sleep commands
-/// act on dynamic bodies. Impulses wake the body.
+/// Commands are applied once in the next physics step. Force, impulse and sleep
+/// commands act on dynamic bodies; forces and impulses wake the body. Points are in
+/// world space.
 pub trait PhysicsEntityCommands {
     /// Changes the linear momentum by `impulse` (world space, applied at the center of
     /// mass).
     fn apply_impulse(&mut self, impulse: Vec3) -> &mut Self;
+    /// Changes the linear momentum by `impulse` (world space) applied at `point`,
+    /// which also changes the angular momentum unless `point` is on the line of
+    /// action through the center of mass.
+    fn apply_impulse_at_point(&mut self, impulse: Vec3, point: Vec3) -> &mut Self;
     /// Changes the angular momentum by `impulse` (world space).
     fn apply_angular_impulse(&mut self, impulse: Vec3) -> &mut Self;
+    /// Applies `force` (world space) at the center of mass during the next physics
+    /// step only. Queue it every fixed step for a continuous push, or use
+    /// [`ConstantForce`](crate::ConstantForce).
+    fn apply_force(&mut self, force: Vec3) -> &mut Self;
+    /// Applies `force` (world space) at `point` during the next physics step only, with
+    /// the torque that results about the center of mass.
+    fn apply_force_at_point(&mut self, force: Vec3, point: Vec3) -> &mut Self;
     /// Requests that a sleeping dynamic body resume simulation.
     fn wake_up(&mut self) -> &mut Self;
     /// Requests that a dynamic body go to sleep and clears its velocities.
@@ -235,8 +266,20 @@ impl PhysicsEntityCommands for EntityCommands<'_> {
         queue(self, BodyCommand::Impulse(impulse))
     }
 
+    fn apply_impulse_at_point(&mut self, impulse: Vec3, point: Vec3) -> &mut Self {
+        queue(self, BodyCommand::ImpulseAtPoint(impulse, point))
+    }
+
     fn apply_angular_impulse(&mut self, impulse: Vec3) -> &mut Self {
         queue(self, BodyCommand::AngularImpulse(impulse))
+    }
+
+    fn apply_force(&mut self, force: Vec3) -> &mut Self {
+        queue(self, BodyCommand::Force(force))
+    }
+
+    fn apply_force_at_point(&mut self, force: Vec3, point: Vec3) -> &mut Self {
+        queue(self, BodyCommand::ForceAtPoint(force, point))
     }
 
     fn wake_up(&mut self) -> &mut Self {

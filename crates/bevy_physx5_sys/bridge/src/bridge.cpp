@@ -1761,6 +1761,15 @@ extern "C" BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass) 
     return BPX_OK;
 }
 
+extern "C" BpxStatus bpx_actor_get_mass_properties(const BpxActor* actor, BpxMassProperties* out_properties) {
+    const PxRigidBody* body = asBody(actor);
+    if (body == nullptr || out_properties == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    out_properties->mass = body->getMass();
+    out_properties->center_frame = fromPx(body->getCMassLocalPose());
+    out_properties->inertia = fromPx(body->getMassSpaceInertiaTensor());
+    return BPX_OK;
+}
+
 extern "C" BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProperties* properties) {
     PxRigidBody* body = asBody(actor);
     if (body == nullptr || properties == nullptr) return BPX_ERR_INVALID_ARGUMENT;
@@ -1796,17 +1805,16 @@ extern "C" BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProp
     return unsupportedCcd ? BPX_ERR_DIRECT_GPU_UNSUPPORTED : BPX_OK;
 }
 
-extern "C" BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3 torque, uint32_t mode, bool wake) {
-    PxRigidBody* body = asBody(actor);
-    if (body == nullptr || isKinematic(*body) || !isFinite(force) || !isFinite(torque)) {
-        return BPX_ERR_INVALID_ARGUMENT;
-    }
+namespace {
+/* Validates a force on `actor` and returns its body and PhysX mode. */
+BpxStatus forceTarget(BpxActor* actor, uint32_t mode, PxRigidBody*& body, PxForceMode::Enum& pxMode) {
+    body = asBody(actor);
+    if (body == nullptr || isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
     if (usesDirectGpu(*body)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
     if (body->is<PxArticulationLink>() &&
         (body->getScene() == nullptr || (mode != BPX_FORCE_MODE_FORCE && mode != BPX_FORCE_MODE_ACCELERATION))) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
-    PxForceMode::Enum pxMode;
     switch (mode) {
         case BPX_FORCE_MODE_FORCE: pxMode = PxForceMode::eFORCE; break;
         case BPX_FORCE_MODE_IMPULSE: pxMode = PxForceMode::eIMPULSE; break;
@@ -1814,8 +1822,31 @@ extern "C" BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3
         case BPX_FORCE_MODE_ACCELERATION: pxMode = PxForceMode::eACCELERATION; break;
         default: return BPX_ERR_INVALID_ARGUMENT;
     }
+    return BPX_OK;
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3 torque, uint32_t mode, bool wake) {
+    if (!isFinite(force) || !isFinite(torque)) return BPX_ERR_INVALID_ARGUMENT;
+    PxRigidBody* body = nullptr;
+    PxForceMode::Enum pxMode = PxForceMode::eFORCE;
+    if (const BpxStatus status = forceTarget(actor, mode, body, pxMode); status != BPX_OK) return status;
     body->addForce(toPx(force), pxMode, wake);
     body->addTorque(toPx(torque), pxMode, wake);
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_actor_add_force_at_point(BpxActor* actor, BpxVec3 force, BpxVec3 point, uint32_t mode,
+                                                  bool wake) {
+    if (!isFinite(force) || !isFinite(point)) return BPX_ERR_INVALID_ARGUMENT;
+    PxRigidBody* body = nullptr;
+    PxForceMode::Enum pxMode = PxForceMode::eFORCE;
+    if (const BpxStatus status = forceTarget(actor, mode, body, pxMode); status != BPX_OK) return status;
+    const PxVec3 center = body->getGlobalPose().transform(body->getCMassLocalPose().p);
+    const PxVec3 torque = (toPx(point) - center).cross(toPx(force));
+    if (!torque.isFinite()) return BPX_ERR_INVALID_ARGUMENT;
+    body->addForce(toPx(force), pxMode, wake);
+    body->addTorque(torque, pxMode, wake);
     return BPX_OK;
 }
 

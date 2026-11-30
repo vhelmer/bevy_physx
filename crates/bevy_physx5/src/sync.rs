@@ -37,11 +37,11 @@ use crate::layers::CollisionLayers;
 use crate::mesh::{ColliderMesh, MeshCooking};
 use crate::{
     AngularDamping, AngularInertia, AngularVelocity, Articulation, ArticulationLink, Ccd,
-    CenterOfMass, Collider, ColliderDensity, ColliderMaterials, ConstantForce, ConstantTorque,
-    DefaultMaterial, Gravity, GravityScale, LinearDamping, LinearVelocity, LockedAxes, Mass,
-    MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed, PhysicsBackend,
-    PhysicsMaterial, PhysicsStats, RigidBody, RigidBodyDisabled, SleepThreshold, Sleeping,
-    SolverIterations,
+    CenterOfMass, Collider, ColliderDensity, ColliderMaterials, ComputedMass, ConstantForce,
+    ConstantTorque, DefaultMaterial, Gravity, GravityScale, LinearDamping, LinearVelocity,
+    LockedAxes, Mass, MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed,
+    PhysicsBackend, PhysicsMaterial, PhysicsStats, RigidBody, RigidBodyDisabled, SleepThreshold,
+    Sleeping, SolverIterations,
 };
 
 /// Entities whose physics objects must be reconciled in the next `Prepare`.
@@ -858,6 +858,7 @@ pub(crate) fn apply_body_properties(
     >,
     masses: Query<MassQuery>,
     properties: Query<PropertiesQuery>,
+    mut computed_masses: Query<&mut ComputedMass>,
 ) {
     let mut mass_dirty = std::mem::take(&mut pending.mass);
     let mut properties_dirty = std::mem::take(&mut pending.properties);
@@ -873,8 +874,15 @@ pub(crate) fn apply_body_properties(
     };
 
     for body in mass_dirty {
-        if scene.body_kind(body).is_none_or(|k| k == RigidBody::Static) {
-            continue;
+        match scene.body_kind(body) {
+            None => continue,
+            Some(RigidBody::Static) => {
+                if let Ok(mut computed) = computed_masses.get_mut(body) {
+                    computed.set_if_neq(ComputedMass::default());
+                }
+                continue;
+            }
+            Some(_) => {}
         }
         let (mass, center, inertia) = masses.get(body).unwrap_or_default();
         let overrides = MassOverride {
@@ -887,6 +895,16 @@ pub(crate) fn apply_body_properties(
                 body,
                 format!("cannot set the mass properties {overrides:?}: {e}"),
             );
+        }
+        if let (Some(properties), Ok(mut computed)) =
+            (scene.mass_properties(body), computed_masses.get_mut(body))
+        {
+            computed.set_if_neq(ComputedMass {
+                mass: properties.mass,
+                center_of_mass: properties.center.translation.into(),
+                principal_inertia: properties.inertia,
+                inertia_rotation: properties.center.rotation,
+            });
         }
     }
 
@@ -1092,8 +1110,15 @@ pub(crate) fn write_forces(
             BodyCommand::Impulse(j) => {
                 scene.add_force(entity, j, Vec3::ZERO, ForceMode::Impulse, true)
             }
+            BodyCommand::ImpulseAtPoint(j, point) => {
+                scene.add_force_at_point(entity, j, point, ForceMode::Impulse, true)
+            }
             BodyCommand::AngularImpulse(j) => {
                 scene.add_force(entity, Vec3::ZERO, j, ForceMode::Impulse, true)
+            }
+            BodyCommand::Force(f) => scene.add_force(entity, f, Vec3::ZERO, ForceMode::Force, true),
+            BodyCommand::ForceAtPoint(f, point) => {
+                scene.add_force_at_point(entity, f, point, ForceMode::Force, true)
             }
             BodyCommand::WakeUp => scene.wake_up(entity),
             BodyCommand::PutToSleep => scene.put_to_sleep(entity),

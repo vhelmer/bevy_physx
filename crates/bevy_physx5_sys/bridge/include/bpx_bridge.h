@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 20u
+#define BPX_BRIDGE_ABI_VERSION 21u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -572,6 +572,18 @@ BpxStatus bpx_actor_update_mass(BpxActor* actor, const BpxShape* const* shapes, 
                                 uint32_t count, const BpxMassOverride* mass_override);
 BpxStatus bpx_actor_get_mass(const BpxActor* actor, float* out_mass);
 
+/* The mass properties the actor simulates with, including overrides. */
+typedef struct BpxMassProperties {
+    float mass;
+    /* Center of mass and principal inertia axes, in the actor frame. */
+    BpxTransform center_frame;
+    /* Principal moments of inertia along the axes of `center_frame`. */
+    BpxVec3 inertia;
+} BpxMassProperties;
+
+/* Dynamic and kinematic bodies and articulation links only. */
+BpxStatus bpx_actor_get_mass_properties(const BpxActor* actor, BpxMassProperties* out_properties);
+
 /* Values equal to PxRigidDynamicLockFlag. */
 #define BPX_LOCK_LINEAR_X (1u << 0)
 #define BPX_LOCK_LINEAR_Y (1u << 1)
@@ -617,6 +629,10 @@ BpxStatus bpx_actor_set_properties(BpxActor* actor, const BpxBodyProperties* pro
 /* Adds a world-space force and torque at the center of mass, applied in the next step.
  * Dynamic (non-kinematic) bodies only. With `wake` false, a sleeping body ignores it. */
 BpxStatus bpx_actor_add_force(BpxActor* actor, BpxVec3 force, BpxVec3 torque, uint32_t mode, bool wake);
+
+/* Adds a world-space force at a world-space point, which also adds the torque about the
+ * center of mass. Same requirements as bpx_actor_add_force. */
+BpxStatus bpx_actor_add_force_at_point(BpxActor* actor, BpxVec3 force, BpxVec3 point, uint32_t mode, bool wake);
 
 /* Dynamic (non-kinematic) bodies only. */
 BpxStatus bpx_actor_wake_up(BpxActor* actor);

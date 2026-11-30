@@ -11,8 +11,8 @@ use crate::backend::{ArticulationNode, DesiredArticulation, MimicError};
 use crate::joint::valid_frame;
 use crate::sync::{PendingChanges, TransformTree, pose, world_transform};
 use crate::{
-    AngularVelocity, Collider, D6Axis, D6Drive, D6Motion, LinearVelocity, PhysicsBackend,
-    PhysicsError, PhysicsStats,
+    AngularVelocity, Collider, ComputedMass, D6Axis, D6Drive, D6Motion, LinearVelocity,
+    PhysicsBackend, PhysicsError, PhysicsStats,
 };
 
 /// The root link and settings of a reduced-coordinate articulation.
@@ -21,7 +21,7 @@ use crate::{
 /// pose of the articulation. Child link poses are derived from their joint frames.
 #[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
 #[component(on_discard = mark_topology)]
-#[require(Transform, LinearVelocity, AngularVelocity)]
+#[require(Transform, LinearVelocity, AngularVelocity, ComputedMass)]
 #[reflect(Component, Default, Debug, PartialEq)]
 pub struct Articulation {
     /// Anchors the root to the world.
@@ -46,7 +46,13 @@ impl Default for Articulation {
 /// the parent also despawns its links.
 #[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
 #[relationship(relationship_target = ArticulationChildren)]
-#[require(Transform, LinearVelocity, AngularVelocity, ArticulationJoint)]
+#[require(
+    Transform,
+    LinearVelocity,
+    AngularVelocity,
+    ArticulationJoint,
+    ComputedMass
+)]
 #[reflect(Component, Debug, PartialEq)]
 pub struct ArticulationLink(#[entities] pub Entity);
 

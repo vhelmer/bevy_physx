@@ -166,11 +166,12 @@ deliberately not planned, and why.
 - **7a.** Colliders for a whole spawned scene from one component, for glTF levels.
   Dynamic bodies get convex hulls, because PhysX rejects triangle meshes on them;
   unsupported meshes log and are skipped.
-- **7b.** Forces and impulses at a world point, read-back of the computed mass
-  properties, and colliders from Bevy primitives. No FFI changes.
+- **7b.** Forces and impulses at a world point and read-back of the computed mass
+  properties. Both need the bridge, which did not report the center of mass.
+  Colliders from Bevy primitives already existed (`impl From<Cuboid> for Collider`).
 - **7c.** Soft joint limits on revolute, prismatic, spherical and D6 joints.
 - **Exit:** each increment has headless tests; the ragdoll example uses soft limits.
-- **Status (2026-11-30): in progress.** 7a is done.
+- **Status (2026-11-30): in progress.** 7a and 7b are done.
 
 ## Later and research
 

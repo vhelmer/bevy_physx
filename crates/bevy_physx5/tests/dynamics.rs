@@ -478,3 +478,151 @@ fn the_bounce_threshold_and_pcm_are_scene_settings() {
         ..default()
     }));
 }
+
+/// Asserts that a computed inertia, rotated back into the body frame, is `expected`.
+fn assert_inertia(computed: &ComputedMass, expected: Vec3) {
+    let rotation = Mat3::from_quat(computed.inertia_rotation);
+    let tensor = rotation * Mat3::from_diagonal(computed.principal_inertia) * rotation.transpose();
+    let expected = Mat3::from_diagonal(expected);
+    assert!(
+        tensor.abs_diff_eq(expected, 1e-4),
+        "{tensor:?} != {expected:?}"
+    );
+}
+
+#[test]
+fn computed_mass_reports_what_physx_simulates_with() {
+    let mut app = weightless_app();
+    // A 2 x 1 x 1 box of density 1.
+    let block = spawn(
+        &mut app,
+        (RigidBody::Dynamic, Collider::cuboid(2.0, 1.0, 1.0)),
+    );
+    // Two equal spheres, one on a child entity, put the center between them.
+    let dumbbell = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            Transform::from_xyz(10.0, 0.0, 0.0),
+        ),
+    );
+    app.world_mut().spawn((
+        Collider::sphere(0.5),
+        Transform::from_xyz(2.0, 0.0, 0.0),
+        ChildOf(dumbbell),
+    ));
+    let overridden = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.5),
+            Mass(5.0),
+            CenterOfMass(Vec3::Y),
+            Transform::from_xyz(-10.0, 0.0, 0.0),
+        ),
+    );
+    let wall = spawn(
+        &mut app,
+        (
+            RigidBody::Static,
+            Collider::cuboid(1.0, 1.0, 1.0),
+            Transform::from_xyz(0.0, 10.0, 0.0),
+        ),
+    );
+    let link = spawn(
+        &mut app,
+        (
+            Articulation::default(),
+            Collider::sphere(0.25),
+            Mass(1.5),
+            Transform::from_xyz(0.0, -10.0, 0.0),
+        ),
+    );
+    step(&mut app, 1);
+
+    let computed = get::<ComputedMass>(&app, block);
+    assert!((computed.mass - 2.0).abs() < 1e-4, "{computed:?}");
+    assert!(computed.center_of_mass.length() < 1e-5);
+    let m = 2.0 / 12.0;
+    assert_inertia(&computed, Vec3::new(m * 2.0, m * 5.0, m * 5.0));
+
+    let computed = get::<ComputedMass>(&app, dumbbell);
+    assert!(
+        (computed.center_of_mass - Vec3::X).length() < 1e-4,
+        "{computed:?}"
+    );
+
+    let computed = get::<ComputedMass>(&app, overridden);
+    assert_eq!(computed.mass, 5.0);
+    assert_eq!(computed.center_of_mass, Vec3::Y);
+
+    assert_eq!(get::<ComputedMass>(&app, wall), ComputedMass::default());
+    assert_eq!(get::<ComputedMass>(&app, link).mass, 1.5);
+
+    // Changing an override updates it.
+    app.world_mut().entity_mut(overridden).insert(Mass(2.0));
+    step(&mut app, 1);
+    assert_eq!(get::<ComputedMass>(&app, overridden).mass, 2.0);
+}
+
+#[test]
+fn impulses_and_forces_at_a_point_also_turn_the_body() {
+    let mut app = weightless_app();
+    let spawn_block = |app: &mut App, x: f32| {
+        spawn(
+            app,
+            (
+                RigidBody::Dynamic,
+                Collider::cuboid(2.0, 1.0, 1.0),
+                Transform::from_xyz(x, 0.0, 0.0),
+            ),
+        )
+    };
+    let off_center = spawn_block(&mut app, 0.0);
+    let centered = spawn_block(&mut app, 10.0);
+    let pushed = spawn_block(&mut app, 20.0);
+    step(&mut app, 1);
+    {
+        let mut commands = app.world_mut().commands();
+        // At the end of the block, one unit from its center.
+        commands
+            .entity(off_center)
+            .apply_impulse_at_point(Vec3::Y, Vec3::X);
+        commands
+            .entity(centered)
+            .apply_impulse_at_point(Vec3::Y, Vec3::new(10.0, 0.0, 0.0));
+        commands
+            .entity(pushed)
+            .apply_force_at_point(Vec3::Y * 4.0, Vec3::new(21.0, 0.0, 0.0));
+    }
+    app.world_mut().flush();
+    step(&mut app, 1);
+
+    // v = J / m, and ω = (r × J) / I with I = m (x² + y²) / 12 about Z.
+    let inertia_z = 2.0 * 5.0 / 12.0;
+    assert!((velocity(&app, off_center) - Vec3::Y * 0.5).length() < 1e-4);
+    let spin = get::<AngularVelocity>(&app, off_center).0;
+    assert!((spin - Vec3::Z / inertia_z).length() < 1e-3, "{spin}");
+    assert!((velocity(&app, centered) - Vec3::Y * 0.5).length() < 1e-4);
+    assert!(get::<AngularVelocity>(&app, centered).0.length() < 1e-5);
+
+    // A force acts for one step only.
+    let speed = velocity(&app, pushed).y;
+    assert!((speed - 2.0 * DT).abs() < 1e-4, "{speed}");
+    let spin = get::<AngularVelocity>(&app, pushed).0.z;
+    assert!((spin - 4.0 * DT / inertia_z).abs() < 1e-3, "{spin}");
+    step(&mut app, 4);
+    assert!((velocity(&app, pushed).y - speed).abs() < 1e-5);
+
+    // A force at the center of mass does not turn the body.
+    app.world_mut()
+        .commands()
+        .entity(centered)
+        .apply_force(Vec3::X * 2.0);
+    app.world_mut().flush();
+    step(&mut app, 1);
+    assert!((velocity(&app, centered).x - DT).abs() < 1e-4);
+    assert!(get::<AngularVelocity>(&app, centered).0.length() < 1e-5);
+    assert_eq!(stats(&app).physx_reports, 0);
+}

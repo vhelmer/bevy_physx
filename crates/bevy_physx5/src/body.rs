@@ -2,6 +2,8 @@
 
 use bevy::prelude::*;
 
+use crate::ComputedMass;
+
 /// Makes an entity a rigid body simulated by PhysX.
 ///
 /// The body's pose is the entity's world transform, computed from its own and its
@@ -15,7 +17,7 @@ use bevy::prelude::*;
 /// Creation, type changes and removal take effect in the next physics step.
 #[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[component(on_discard = crate::sync::mark_body)]
-#[require(Transform, LinearVelocity, AngularVelocity)]
+#[require(Transform, LinearVelocity, AngularVelocity, ComputedMass)]
 #[reflect(Component, Default, Debug, PartialEq, Hash)]
 pub enum RigidBody {
     /// Moved by forces, contacts and gravity.

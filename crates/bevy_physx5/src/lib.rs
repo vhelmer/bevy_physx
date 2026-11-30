@@ -81,10 +81,10 @@ pub use controller::{
 pub use debug::{PhysicsDebugLine, PhysicsDebugLines, PhysicsDebugPlugin, PhysicsGizmos};
 pub use diagnostics::PhysicsDiagnosticsPlugin;
 pub use dynamics::{
-    AngularDamping, AngularInertia, Ccd, CenterOfMass, ConstantForce, ConstantTorque, GravityScale,
-    LinearDamping, LockedAxes, Mass, MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed,
-    MaxLinearSpeed, PhysicsEntityCommands, SleepThreshold, Sleeping, SolverIterations,
-    SpeculativeCcd,
+    AngularDamping, AngularInertia, Ccd, CenterOfMass, ComputedMass, ConstantForce, ConstantTorque,
+    GravityScale, LinearDamping, LockedAxes, Mass, MaxAngularSpeed, MaxContactImpulse,
+    MaxDepenetrationSpeed, MaxLinearSpeed, PhysicsEntityCommands, SleepThreshold, Sleeping,
+    SolverIterations, SpeculativeCcd,
 };
 pub use events::{
     CollidingEntities, CollisionEnded, CollisionEvents, CollisionStarted, ContactPoint,
@@ -119,21 +119,21 @@ pub mod prelude {
         ClosestPoint, Collider, ColliderConstructor, ColliderConstructorHierarchy, ColliderDensity,
         ColliderDisabled, ColliderMaterials, ColliderMesh, ColliderMeshKind, ColliderOf,
         ColliderOffsets, CollidingEntities, CollisionEnded, CollisionEvents, CollisionExclusions,
-        CollisionLayers, CollisionStarted, CombineMode, ConstantForce, ConstantTorque,
-        ContactFriction, ContactModification, ContactsReported, CookedColliderMesh, D6Axis,
-        D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries, FixedJoint,
-        ForceField, ForceFieldKind, ForceFieldMode, GpuMode, GpuReadback, Gravity, GravityScale,
-        JointBroken, JointCollision, JointForce, JointFriction, JointLimit, JointSpring, LayerMask,
-        LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxContactImpulse,
-        MaxDepenetrationSpeed, MaxLinearSpeed, MeshCookingError, MeshCookingSettings,
-        OneWayContact, Penetration, PhysicsAggregate, PhysicsDiagnosticsPlugin,
-        PhysicsEntityCommands, PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin,
-        PhysicsSchedule, PhysicsStats, PhysicsSystems, PrismaticJoint, QueryFilter, QueryOnly,
-        RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint, RigidBody,
-        RigidBodyDisabled, Sensor, SensorEntered, SensorExited, ShapeCast, ShapeHit, ShapeOverlap,
-        SleepThreshold, Sleeping, Solver, SolverIterations, SpatialQuery, SpeculativeCcd,
-        SphericalJoint, SwingCone, TransformInterpolation, Vehicle, VehicleControls, VehicleState,
-        VehicleWheel, VehicleWheelState,
+        CollisionLayers, CollisionStarted, CombineMode, ComputedMass, ConstantForce,
+        ConstantTorque, ContactFriction, ContactModification, ContactsReported, CookedColliderMesh,
+        D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries,
+        FixedJoint, ForceField, ForceFieldKind, ForceFieldMode, GpuMode, GpuReadback, Gravity,
+        GravityScale, JointBroken, JointCollision, JointForce, JointFriction, JointLimit,
+        JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
+        MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed, MeshCookingError,
+        MeshCookingSettings, OneWayContact, Penetration, PhysicsAggregate,
+        PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
+        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
+        PrismaticJoint, QueryFilter, QueryOnly, RayCast, RayHit, ReportContacts, RevoluteDrive,
+        RevoluteJoint, RigidBody, RigidBodyDisabled, Sensor, SensorEntered, SensorExited,
+        ShapeCast, ShapeHit, ShapeOverlap, SleepThreshold, Sleeping, Solver, SolverIterations,
+        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone, TransformInterpolation, Vehicle,
+        VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -361,6 +361,7 @@ impl Plugin for PhysicsPlugin {
             .register_type::<Mass>()
             .register_type::<CenterOfMass>()
             .register_type::<AngularInertia>()
+            .register_type::<ComputedMass>()
             .register_type::<LinearDamping>()
             .register_type::<AngularDamping>()
             .register_type::<MaxLinearSpeed>()
