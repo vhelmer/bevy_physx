@@ -324,7 +324,8 @@ holds `Res<PhysicsBackend>`, and systems using it run in parallel with each othe
   `PxDeformableSurface` in world space and pins vertices with deformable attachments.
   `ReadBackend` copies the positions from the device and writes them, with smooth
   normals, into the entity's own copy of the mesh. Pins to a body are released with
-  the body and re-created when it exists again. **Particles** (`Particles`) are one
+  the body and re-created when it exists again. Deformables and particles collide
+  but raise no sensor or collision events. **Particles** (`Particles`) are one
   PBD particle system with one buffer per entity, in world space. `Prepare` creates
   the system and writes what `ParticleSpawner` queued; `ReadBackend` copies positions
   and velocities into `ParticleState` and removes particles outside `ParticleBounds`

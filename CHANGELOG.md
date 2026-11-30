@@ -1,5 +1,47 @@
 ## Unreleased
 
+### Changed
+
+- **Breaking:** public enums that may gain variants and structs that only the plugin
+  fills are `#[non_exhaustive]`, so they can grow without breaking changes after
+  `0.10.0`. Matches on these enums need a wildcard arm, and patterns on these structs
+  need `..`.
+  - Enums: `PhysicsSystems`, `MeshCookingError`, `ColliderMeshKind`, `PinTarget`,
+    `ParticleKind`, `ArticulationJointKind`, `BroadPhase`, `ForceFieldKind`,
+    `CharacterShape`, `Solver` and `GpuReadback`.
+  - Structs: `PhysicsStats`, `RayHit`, `ShapeHit`, `ClosestPoint`, `Penetration`,
+    `CharacterHit`, `CharacterControllerOutput`, `ContactPoint`, `VehicleState`,
+    `VehicleWheelState`, `JointForce`, `ArticulationJointState` and `ComputedMass`.
+- Bridge ABI 27: `bpx_cloth_pin` and `bpx_soft_body_pin` take the body's current
+  pose, and cloth rejects vertices that belong to no triangle.
+- Granular and fluid particles find their neighbors a little before they touch, as
+  in the PhysX fluid sample, so fast particles do not pass into each other.
+- `ParticleSpawner::spawn_block` skips a block of more particles than the largest
+  capacity (16777216), with a warning, instead of running out of memory.
+
+### Fixed
+
+- Pins of `Cloth` and `SoftBody` to a body follow entity mapping, so they point at the
+  right body after scene loading or entity cloning.
+- In Direct GPU scenes, a pin to a body that had moved held the vertices where the body
+  started.
+- Changing the `Mesh3d` of a cloth or soft body to a mesh that cannot be built no
+  longer puts the old mesh back and simulates it again; the entity keeps the new mesh
+  and its `PhysicsError`.
+- Cloth from a mesh with vertices that no triangle uses, or that only collapsed
+  triangles use, no longer gets vertices without mass that turn the simulation into
+  NaN. Such vertices follow a vertex they collapsed with, or are not simulated.
+- Removing `CollisionLayers` from `Cloth`, `SoftBody` or `Particles` restores the
+  default layers.
+- Cloth, soft bodies and particles never ask for sensor or contact reports, which
+  could name an unrelated entity. PhysX 5.13 did not report such pairs in our tests.
+- A failed allocation of pinned memory for cloth is reported as a creation failure
+  instead of crashing, and a soft body checks all of its buffers.
+- A particle system that failed to join the scene no longer reports a spurious PhysX
+  error while it is cleaned up.
+- Reading cloth, soft bodies and particles back reuses its buffers, so particles no
+  longer allocate and zero their whole capacity every step.
+
 ## 0.10.0-alpha.3 - Bevy 0.20 - 2026-11-30
 
 This alpha adds Phase 8 of the [roadmap](docs/roadmap.md): convex decomposition, SDF

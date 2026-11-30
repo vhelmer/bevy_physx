@@ -16,8 +16,33 @@ pub(super) type CreatePin<O, P> = unsafe extern "C" fn(
     *const u32,
     u32,
     *mut sys::BpxActor,
+    *const sys::BpxTransform,
     *mut *mut P,
 ) -> sys::BpxStatus;
+
+impl Scene {
+    /// The scratch arrays for reading `len` vectors, without clearing them.
+    pub(super) fn readback(&mut self, len: usize) -> [&mut [sys::BpxVec3]; 2] {
+        self.readback.each_mut().map(|buffer| {
+            if buffer.len() < len {
+                buffer.resize(len, sys::BpxVec3::default());
+            }
+            &mut buffer[..len]
+        })
+    }
+
+    /// The poses pins take bodies at, where the CPU pose is stale: in Direct GPU scenes,
+    /// those of the last readback. Bodies not read back yet have not moved.
+    pub(super) fn pin_poses(&self) -> EntityHashMap<sys::BpxTransform> {
+        if !self.direct_gpu_active {
+            return EntityHashMap::default();
+        }
+        self.active
+            .iter()
+            .map(|body| (body.entity, convert::pose(body.pose)))
+            .collect()
+    }
+}
 
 #[derive(Debug)]
 struct NativePin<P> {
@@ -69,7 +94,9 @@ impl<P> NativePins<P> {
         released
     }
 
-    /// Creates the pins whose bodies exist. Returns the errors of the pins that failed.
+    /// Creates the pins whose bodies exist. `poses` holds the current poses of bodies
+    /// whose CPU pose is stale (Direct GPU); the others use their CPU pose. Returns the
+    /// errors of the pins that failed.
     ///
     /// # Safety
     ///
@@ -79,6 +106,7 @@ impl<P> NativePins<P> {
         &mut self,
         owner: NonNull<O>,
         bodies: &EntityHashMap<Body>,
+        poses: &EntityHashMap<sys::BpxTransform>,
         create: CreatePin<O, P>,
     ) -> Vec<BackendError> {
         let mut failures = Vec::new();
@@ -86,10 +114,13 @@ impl<P> NativePins<P> {
             if pin.raw.is_some() || pin.failed {
                 continue;
             }
-            let body = match pin.desc.body {
-                None => ptr::null_mut(),
-                Some(body) => match bodies.get(&body) {
-                    Some(body) => body.raw.as_ptr(),
+            let (body, pose) = match pin.desc.body {
+                None => (ptr::null_mut(), ptr::null()),
+                Some(entity) => match bodies.get(&entity) {
+                    Some(body) => (
+                        body.raw.as_ptr(),
+                        poses.get(&entity).map_or(ptr::null(), ptr::from_ref),
+                    ),
                     // Waits for the body to be created.
                     None => continue,
                 },
@@ -101,14 +132,15 @@ impl<P> NativePins<P> {
             };
             let mut raw = ptr::null_mut();
             // SAFETY: the caller guarantees the owner is live and `create` matches it;
-            // the body is live; the vertex array has `count` elements; the out-pointer
-            // is valid.
+            // the body is live; the vertex array has `count` elements; the pose is null
+            // or points into `poses`; the out-pointer is valid.
             let status = unsafe {
                 create(
                     owner.as_ptr(),
                     pin.desc.vertices.as_ptr(),
                     count,
                     body,
+                    pose,
                     &mut raw,
                 )
             };

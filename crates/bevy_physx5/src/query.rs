@@ -382,6 +382,7 @@ pub struct RayCast {
 /// Where a ray hit a collider.
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
+#[non_exhaustive]
 pub struct RayHit {
     /// The collider entity struck by the ray.
     pub collider: Entity,
@@ -423,6 +424,7 @@ impl From<backend::QueryHit> for RayHit {
 /// Where a cast shape first touched a collider.
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ShapeHit {
     /// The collider entity struck by the sweep.
     pub collider: Entity,
@@ -486,6 +488,7 @@ pub struct ShapeOverlap {
 /// The result of [`SpatialQuery::closest_point`].
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ClosestPoint {
     /// The closest point on the collider, in world space.
     pub point: Vec3,
@@ -504,6 +507,7 @@ impl ClosestPoint {
 /// `direction * depth` separates it from the collider.
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Penetration {
     /// Unit direction in world space.
     pub direction: Dir3,

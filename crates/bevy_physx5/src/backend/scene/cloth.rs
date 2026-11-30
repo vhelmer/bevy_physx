@@ -113,13 +113,14 @@ impl Scene {
         if !std::mem::take(&mut self.cloth_pins_dirty) {
             return failures;
         }
+        let poses = self.pin_poses();
         for (&entity, cloth) in &mut self.cloths {
             // SAFETY: the cloth is live in this exclusively borrowed scene, so no step
             // is running, and `bpx_cloth_pin` creates cloth pins.
             let errors = unsafe {
                 cloth
                     .pins
-                    .reconcile(cloth.raw, &self.bodies, sys::bpx_cloth_pin)
+                    .reconcile(cloth.raw, &self.bodies, &poses, sys::bpx_cloth_pin)
             };
             failures.extend(errors.into_iter().map(|error| (entity, error)));
         }
@@ -137,11 +138,12 @@ impl Scene {
             .cloths
             .get(&entity)
             .ok_or(BackendError::InvalidArgument)?;
-        let mut raw = vec![sys::BpxVec3::default(); cloth.vertex_count as usize];
+        let (cloth, count) = (cloth.raw, cloth.vertex_count);
+        let [raw, _] = self.readback(count as usize);
         // SAFETY: the cloth is live and the scene is exclusively borrowed, so no step is
-        // running; `raw` holds `vertex_count` elements.
+        // running; `raw` holds `count` elements.
         BackendError::check(unsafe {
-            sys::bpx_cloth_read_positions(cloth.raw.as_ptr(), raw.as_mut_ptr(), cloth.vertex_count)
+            sys::bpx_cloth_read_positions(cloth.as_ptr(), raw.as_mut_ptr(), count)
         })?;
         out.clear();
         out.extend(raw.iter().map(|&v| Vec3::new(v.x, v.y, v.z)));

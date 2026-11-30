@@ -180,6 +180,7 @@ pub enum GpuMode {
 /// Selects the state readback used by a CUDA scene.
 #[derive(Reflect, Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[reflect(Default, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum GpuReadback {
     /// Use PhysX's standard active-actor reporting, with sleeping.
     #[default]
@@ -599,6 +600,7 @@ impl Default for Gravity {
 /// Counters describing the simulation so far.
 #[derive(Resource, Reflect, Debug, Clone, Copy, Default, PartialEq)]
 #[reflect(Resource, Default, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct PhysicsStats {
     /// PhysX selected GPU dynamics and the GPU broad phase for this scene.
     pub gpu_active: bool,

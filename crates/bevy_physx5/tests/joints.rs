@@ -499,7 +499,7 @@ fn joint_force_reports_the_load_on_the_first_body() {
         .insert(Transform::from_xyz(5.0, -2.0, 0.0));
     let silent = app.world_mut().spawn(suspension(other_anchor, other)).id();
     step(&mut app, 30);
-    let JointForce { force, torque } = get::<JointForce>(&app, joint);
+    let JointForce { force, torque, .. } = get::<JointForce>(&app, joint);
     // The body hangs from the anchor, which the joint pulls down by its weight.
     assert_near(force, Vec3::NEG_Y * 2.0 * 9.81, 0.2);
     assert!(torque.length() < 0.05, "{torque}");

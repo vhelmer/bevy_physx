@@ -34,6 +34,7 @@ pub struct AngularInertia(pub Vec3);
 /// whenever they change; do not insert or modify it. All zero for static bodies.
 #[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq)]
 #[reflect(Component, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ComputedMass {
     /// The mass.
     pub mass: f32,

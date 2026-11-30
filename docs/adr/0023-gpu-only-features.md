@@ -36,8 +36,10 @@ which the application copies to the host; they attach to bodies and the world th
   the welded simulation mesh, so seams do not show. Bevy recomputes the bounds of a
   changed mesh asset. This copy through the host is fast enough for the vertex counts
   games use; CUDA–wgpu interop stays out (see the gap analysis).
-- **Filtering.** The filter shader treats deformables and particles like dynamic
-  bodies, so `CollisionLayers` work for them.
+- **Filtering.** The filter shader lets deformables and particles collide like
+  dynamic bodies, so `CollisionLayers` work for them. They are not entities with
+  colliders, so the shader never asks for sensor or contact reports of their pairs:
+  sensors do not detect them and they raise no collision events.
 - **Tests.** CI runs the error paths in CPU scenes. GPU tests are ignored by default
   and run with `scripts/test-gpu.sh`, including leak checks with a single test thread.
   Examples run in CPU scenes and say on screen that the feature needs a GPU.
@@ -47,5 +49,7 @@ which the application copies to the host; they attach to bodies and the world th
 - Applications can ship one code path; whether cloth simulates depends on the build
   and the device, and the entity says why when it does not.
 - Cloth works in Direct GPU scenes too, since it does not use rigid-body read-back.
+  Pins to a body take the body's pose from the last Direct GPU read-back, since the
+  CPU pose of a body is not updated there.
 - GPU behaviour is verified only on developer machines with CUDA, not in CI.
 - PBD particles and soft bodies (Phase 8d and 8e) follow the same pattern.

@@ -579,6 +579,8 @@ pub struct Scene {
     active_raw: Vec<sys::BpxActiveActor>,
     active: Vec<ActiveBody>,
     sleep_raw: Vec<sys::BpxSleepEvent>,
+    /// Scratch space for reading deformables and particles, which only grows.
+    readback: [Vec<sys::BpxVec3>; 2],
     #[cfg(feature = "debug-render")]
     debug_raw: Vec<sys::BpxDebugLine>,
     sleep: Vec<(Entity, bool)>,
@@ -676,6 +678,7 @@ impl Scene {
             active_raw: Vec::new(),
             active: Vec::new(),
             sleep_raw: Vec::new(),
+            readback: [Vec::new(), Vec::new()],
             #[cfg(feature = "debug-render")]
             debug_raw: Vec::new(),
             sleep: Vec::new(),

@@ -92,6 +92,7 @@ impl CharacterController {
 /// The shape of a [`CharacterController`].
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
+#[non_exhaustive]
 pub enum CharacterShape {
     /// A capsule along the up direction.
     Capsule {
@@ -111,6 +112,7 @@ pub enum CharacterShape {
 /// Read-only result of the controller's most recent move.
 #[derive(Component, Reflect, Debug, Default, Clone, PartialEq)]
 #[reflect(Component, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct CharacterControllerOutput {
     /// Actual world-space displacement after collision resolution.
     pub displacement: Vec3,
@@ -129,6 +131,7 @@ pub struct CharacterControllerOutput {
 /// A contact of a [`CharacterController`] during a move.
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
+#[non_exhaustive]
 pub struct CharacterHit {
     /// The collider touched, or the other character controller.
     pub collider: Entity,

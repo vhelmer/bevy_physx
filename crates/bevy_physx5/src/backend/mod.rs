@@ -376,6 +376,7 @@ fn c_buf_to_string(buf: &[std::ffi::c_char]) -> String {
 
 /// Constraint solver algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Solver {
     /// Projected Gauss–Seidel, the default iterative solver.
     Pgs,
@@ -385,6 +386,7 @@ pub enum Solver {
 
 /// Broad-phase algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BroadPhase {
     /// Parallel automatic box pruning.
     Pabp,

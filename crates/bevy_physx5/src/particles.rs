@@ -1,11 +1,14 @@
 //! Particles: fluids and granular materials simulated by PhysX on the GPU.
 
-use bevy::ecs::entity::EntityHashSet;
+use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::prelude::*;
 
 use crate::backend::{BackendError, ParticleParams, ShapeFilter};
 use crate::layers::CollisionLayers;
 use crate::{PhysicsBackend, PhysicsError};
+
+/// The largest [`Particles::capacity`].
+const MAX_CAPACITY: u32 = 1 << 24;
 
 /// A system of fluid or granular particles: water, honey, sand or gravel. The
 /// particles collide with each other and with bodies, which they push and which push
@@ -81,7 +84,7 @@ impl Particles {
         if !positive(self.density) {
             return Err("particle density must be positive");
         }
-        if !(1..=1 << 24).contains(&self.capacity) {
+        if !(1..=MAX_CAPACITY).contains(&self.capacity) {
             return Err("particle capacity must be between 1 and 16777216");
         }
         if !(1..=255).contains(&self.solver_iterations) {
@@ -125,6 +128,7 @@ impl Particles {
 /// How the particles of [`Particles`] behave.
 #[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[reflect(Default, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ParticleKind {
     /// A liquid: the particles keep their density and flow.
     #[default]
@@ -204,13 +208,22 @@ impl ParticleSpawner {
     }
 
     /// Fills the box of `size` around `center` with particles `spacing` apart, usually
-    /// the spacing of the [`Particles`].
+    /// the spacing of the [`Particles`]. A block of more particles than the largest
+    /// capacity (16777216) is not spawned, with a warning.
     pub fn spawn_block(&mut self, center: Vec3, size: Vec3, spacing: f32, velocity: Vec3) {
         if !(spacing.is_finite() && spacing > 0.0) || !size.is_finite() {
             return;
         }
         // The tolerance keeps rounding from dropping a row, as in 0.3 / 0.05.
-        let counts = (size / spacing + 1e-3).floor().max(Vec3::ONE).as_uvec3();
+        let counts = (size / spacing + 1e-3).floor().max(Vec3::ONE);
+        if counts.x * counts.y * counts.z > MAX_CAPACITY as f32 {
+            warn_once!(
+                "a particle block of {counts} particles exceeds the largest capacity of \
+                 {MAX_CAPACITY}; it is not spawned"
+            );
+            return;
+        }
+        let counts = counts.as_uvec3();
         let first = center - (counts - 1).as_vec3() * spacing * 0.5;
         self.spawn(
             (0..counts.x).flat_map(|x| {
@@ -297,7 +310,8 @@ impl ParticleBounds {
 /// Particle systems with a native system, and the ones that failed.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct ParticleSystems {
-    live: EntityHashSet,
+    /// Entities with a native particle system, and the layers it was created with.
+    live: EntityHashMap<CollisionLayers>,
     /// Entities with a `PhysicsError` from this module.
     failed: EntityHashSet,
 }
@@ -317,7 +331,7 @@ pub(crate) fn reconcile_particles(
 ) {
     let gone: Vec<Entity> = systems
         .live
-        .iter()
+        .keys()
         .chain(&systems.failed)
         .copied()
         .filter(|&entity| !query.contains(entity))
@@ -329,7 +343,14 @@ pub(crate) fn reconcile_particles(
     }
 
     for (entity, particles, layers, mut state) in &mut query {
-        let changed = particles.is_changed() || layers.as_ref().is_some_and(|l| l.is_changed());
+        let current = layers.as_deref().copied().unwrap_or_default();
+        // Also notices a removed `CollisionLayers`.
+        let changed = particles.is_changed()
+            || layers.as_ref().is_some_and(|l| l.is_changed())
+            || systems
+                .live
+                .get(&entity)
+                .is_some_and(|&built| built != current);
         if !changed {
             continue;
         }
@@ -338,10 +359,9 @@ pub(crate) fn reconcile_particles(
             state.positions.clear();
             state.velocities.clear();
         }
-        let layers = layers.map(|layers| *layers).unwrap_or_default();
         let filter = ShapeFilter {
-            memberships: layers.memberships.0,
-            filters: layers.filters.0,
+            memberships: current.memberships.0,
+            filters: current.filters.0,
             ..default()
         };
         let created = particles
@@ -363,7 +383,7 @@ pub(crate) fn reconcile_particles(
             });
         match created {
             Ok(()) => {
-                systems.live.insert(entity);
+                systems.live.insert(entity, current);
                 clear(&mut commands, &mut systems, entity);
             }
             Err(message) => {
@@ -389,7 +409,7 @@ pub(crate) fn write_particle_spawns(
             velocities: new_velocities,
             clear,
         } = std::mem::take(spawner.bypass_change_detection());
-        if !systems.live.contains(&entity) {
+        if !systems.live.contains_key(&entity) {
             // Without a system there is nowhere to add them.
             continue;
         }
@@ -430,7 +450,7 @@ pub(crate) fn read_particles(
     mut query: Query<(Entity, &mut ParticleState, Option<&ParticleBounds>), With<Particles>>,
 ) {
     for (entity, mut state, bounds) in &mut query {
-        if !systems.live.contains(&entity) {
+        if !systems.live.contains_key(&entity) {
             continue;
         }
         let state = &mut *state;

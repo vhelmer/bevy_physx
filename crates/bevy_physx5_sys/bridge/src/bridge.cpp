@@ -359,10 +359,16 @@ private:
     }
 };
 
-// Moving objects that respond to contacts: dynamic bodies and deformables.
+// Rigid bodies that respond to contacts.
 bool isDynamic(PxFilterObjectAttributes attributes) {
+    return PxGetFilterObjectType(attributes) == PxFilterObjectType::eRIGID_DYNAMIC &&
+           !PxFilterObjectIsKinematic(attributes);
+}
+
+// Cloth, soft bodies and particles: they have no entity in their user data, so they
+// collide but never report sensor or contact events.
+bool isDeformable(PxFilterObjectAttributes attributes) {
     switch (PxGetFilterObjectType(attributes)) {
-        case PxFilterObjectType::eRIGID_DYNAMIC: return !PxFilterObjectIsKinematic(attributes);
         case PxFilterObjectType::eDEFORMABLE_SURFACE:
         case PxFilterObjectType::eDEFORMABLE_VOLUME:
         case PxFilterObjectType::ePARTICLESYSTEM: return true;
@@ -390,9 +396,15 @@ PxFilterFlags filterShader(PxFilterObjectAttributes attributes0, PxFilterData da
 
     const bool trigger0 = PxFilterObjectIsTrigger(attributes0);
     const bool trigger1 = PxFilterObjectIsTrigger(attributes1);
+    const bool deformable = isDeformable(attributes0) || isDeformable(attributes1);
     if (trigger0 && trigger1) return PxFilterFlag::eSUPPRESS;
     if (trigger0 || trigger1) {
+        if (deformable) return PxFilterFlag::eSUPPRESS;
         pairFlags = PxPairFlag::eTRIGGER_DEFAULT;
+        return PxFilterFlag::eDEFAULT;
+    }
+    if (deformable) {
+        pairFlags = PxPairFlag::eCONTACT_DEFAULT;
         return PxFilterFlag::eDEFAULT;
     }
 
@@ -3422,15 +3434,35 @@ struct BpxCloth {
 };
 
 namespace {
+// The frame a pin's local coordinates are given in: the body at `pose` if given, its
+// CPU pose otherwise, or the world without a body.
+PxTransform pinFrame(BpxActor* body, const BpxTransform* pose) {
+    if (body == nullptr) return PxTransform(PxIdentity);
+    if (pose != nullptr) {
+        PxTransform frame = toPx(*pose);
+        if (frame.p.isFinite() && frame.q.isFinite() && frame.q.magnitudeSquared() > 0.0f) {
+            frame.q.normalize();
+            return frame;
+        }
+    }
+    return px(body)->getGlobalPose();
+}
+
 bool validClothDesc(const BpxClothDesc& d) {
     const auto nonNegative = [](float v) { return std::isfinite(v) && v >= 0.0f; };
     if (d.vertex_count < 3 || d.triangle_count == 0 || d.indices == nullptr || d.vertex_count > 0x000fffff ||
         !validPoints(d.vertices, d.vertex_count)) {
         return false;
     }
-    for (uint64_t i = 0; i < uint64_t{d.triangle_count} * 3; ++i) {
-        if (d.indices[i] >= d.vertex_count) return false;
+    // Every vertex needs a triangle with area around it, or it gets no mass.
+    std::vector<bool> used(d.vertex_count, false);
+    for (uint64_t t = 0; t < d.triangle_count; ++t) {
+        const uint32_t* tri = d.indices + 3 * t;
+        if (tri[0] >= d.vertex_count || tri[1] >= d.vertex_count || tri[2] >= d.vertex_count) return false;
+        if (tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2]) continue;
+        used[tri[0]] = used[tri[1]] = used[tri[2]] = true;
     }
+    if (std::find(used.begin(), used.end(), false) != used.end()) return false;
     return isPositive(d.mass) && isPositive(d.stretch_stiffness) && nonNegative(d.poissons_ratio) &&
            d.poissons_ratio < 0.5f && nonNegative(d.friction) && isPositive(d.thickness) &&
            nonNegative(d.bending_stiffness) && nonNegative(d.stretch_damping) && nonNegative(d.bending_damping) &&
@@ -3515,13 +3547,21 @@ extern "C" BpxStatus bpx_cloth_create(BpxScene* scene, const BpxClothDesc* desc,
         return BPX_ERR_CREATION_FAILED;
     }
 
-    const PxVec3* vertices = reinterpret_cast<const PxVec3*>(desc->vertices);
-    PxDeformableSurfaceExt::allocateAndInitializeHostMirror(*cloth->surface, vertices, nullptr, nullptr, desc->mass,
-                                                            PxTransform(PxIdentity), scene->cuda, cloth->positions,
-                                                            cloth->velocities, cloth->restPositions);
+    // Allocated here rather than by PxDeformableSurfaceExt::allocateAndInitializeHostMirror,
+    // which writes to the buffers without checking that the allocation succeeded.
+    PxCudaContextManager& cuda = *scene->cuda;
+    cloth->positions = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, cuda, cloth->vertexCount);
+    cloth->velocities = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, cuda, cloth->vertexCount);
+    cloth->restPositions = PX_EXT_PINNED_MEMORY_ALLOC(PxVec4, cuda, cloth->vertexCount);
     if (cloth->positions == nullptr || cloth->velocities == nullptr || cloth->restPositions == nullptr) {
         destroyCloth(cloth);
         return BPX_ERR_CREATION_FAILED;
+    }
+    for (uint32_t i = 0; i < cloth->vertexCount; ++i) {
+        const PxVec3 p = toPx(desc->vertices[i]);
+        cloth->positions[i] = PxVec4(p, 1.0f);
+        cloth->velocities[i] = PxVec4(0.0f, 0.0f, 0.0f, 1.0f);
+        cloth->restPositions[i] = PxVec4(p, 1.0f);
     }
     PxDeformableSurfaceExt::distributeMassToVertices(*cloth->surface, desc->mass, cloth->positions);
     PxDeformableSurfaceExt::copyToDevice(*cloth->surface, PxDeformableSurfaceDataFlag::eALL, cloth->vertexCount,
@@ -3533,10 +3573,10 @@ extern "C" BpxStatus bpx_cloth_create(BpxScene* scene, const BpxClothDesc* desc,
 }
 
 extern "C" BpxStatus bpx_cloth_pin(BpxCloth* cloth, const uint32_t* vertices, uint32_t count, BpxActor* body,
-                                   BpxClothPin** out_pin) {
+                                   const BpxTransform* body_pose, BpxClothPin** out_pin) {
     if (cloth == nullptr || vertices == nullptr || count == 0 || out_pin == nullptr) return BPX_ERR_INVALID_ARGUMENT;
     std::vector<PxVec4> points(count);
-    const PxTransform frame = body != nullptr ? px(body)->getGlobalPose() : PxTransform(PxIdentity);
+    const PxTransform frame = pinFrame(body, body_pose);
     for (uint32_t i = 0; i < count; ++i) {
         if (vertices[i] >= cloth->vertexCount) return BPX_ERR_INVALID_ARGUMENT;
         const PxVec3 local = frame.transformInv(cloth->positions[vertices[i]].getXYZ());
@@ -3603,7 +3643,8 @@ extern "C" BpxStatus bpx_cloth_create(BpxScene* scene, const BpxClothDesc* desc,
     return BPX_ERR_GPU_UNAVAILABLE;
 }
 
-extern "C" BpxStatus bpx_cloth_pin(BpxCloth*, const uint32_t*, uint32_t, BpxActor*, BpxClothPin**) {
+extern "C" BpxStatus bpx_cloth_pin(BpxCloth*, const uint32_t*, uint32_t, BpxActor*, const BpxTransform*,
+                                   BpxClothPin**) {
     return BPX_ERR_INVALID_ARGUMENT;
 }
 
@@ -3624,6 +3665,7 @@ struct BpxParticles {
     PxPBDParticleSystem* system = nullptr;
     PxPBDMaterial* material = nullptr;
     PxParticleBuffer* buffer = nullptr;
+    bool bufferAdded = false;
     PxU32 capacity = 0;
     PxU32 phase = 0;
     float invMass = 0.0f;
@@ -3644,7 +3686,7 @@ bool validParticlesDesc(const BpxParticlesDesc& d) {
 
 void destroyParticles(BpxParticles* particles) {
     if (particles->system != nullptr) {
-        if (particles->buffer != nullptr) particles->system->removeParticleBuffer(particles->buffer);
+        if (particles->bufferAdded) particles->system->removeParticleBuffer(particles->buffer);
         particles->system->release();
     }
     if (particles->buffer != nullptr) particles->buffer->release();
@@ -3687,13 +3729,14 @@ extern "C" BpxStatus bpx_particles_create(BpxScene* scene, const BpxParticlesDes
     }
 
     // Offsets as in the PhysX fluid snippet: fluid particles overlap at rest, so
-    // their density constraints see their neighbors.
+    // their density constraints see their neighbors. Neighbors are found a little
+    // before they touch, so fast particles do not pass into each other.
     PxPBDParticleSystem& system = *particles->system;
     const float rest = desc->fluid ? 0.5f * desc->spacing / 0.6f : 0.5f * desc->spacing;
     const float fluidRest = rest * 0.6f;
     system.setRestOffset(rest);
     system.setContactOffset(rest + 0.1f * desc->spacing);
-    system.setParticleContactOffset(PxMax(rest, fluidRest / 0.6f));
+    system.setParticleContactOffset(PxMax(rest + 0.05f * desc->spacing, fluidRest / 0.6f));
     system.setSolidRestOffset(rest);
     system.setFluidRestOffset(fluidRest);
     system.setSolverIterationCounts(desc->solver_iterations);
@@ -3708,6 +3751,7 @@ extern "C" BpxStatus bpx_particles_create(BpxScene* scene, const BpxParticlesDes
         return BPX_ERR_CREATION_FAILED;
     }
     system.addParticleBuffer(particles->buffer);
+    particles->bufferAdded = true;
     gParticleSystems.fetch_add(1, std::memory_order_relaxed);
     *out_particles = particles;
     return BPX_OK;
@@ -3972,7 +4016,9 @@ extern "C" BpxStatus bpx_soft_body_create(BpxScene* scene, const BpxSoftBodyDesc
     PxDeformableVolumeExt::allocateAndInitializeHostMirror(*body->volume, scene->cuda, body->simPositions,
                                                            body->simVelocities, body->collPositions,
                                                            body->restPositions);
-    if (body->simPositions == nullptr) {
+    // On a failed allocation the helper frees all four buffers and leaves them null.
+    if (body->simPositions == nullptr || body->simVelocities == nullptr || body->collPositions == nullptr ||
+        body->restPositions == nullptr) {
         destroySoftBody(body);
         return BPX_ERR_CREATION_FAILED;
     }
@@ -4009,11 +4055,11 @@ extern "C" BpxStatus bpx_soft_body_create(BpxScene* scene, const BpxSoftBodyDesc
 }
 
 extern "C" BpxStatus bpx_soft_body_pin(BpxSoftBody* soft_body, const uint32_t* vertices, uint32_t count,
-                                       BpxActor* body, BpxSoftBodyPin** out_pin) {
+                                       BpxActor* body, const BpxTransform* body_pose, BpxSoftBodyPin** out_pin) {
     if (soft_body == nullptr || vertices == nullptr || count == 0 || out_pin == nullptr) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
-    const PxTransform frame = body != nullptr ? px(body)->getGlobalPose() : PxTransform(PxIdentity);
+    const PxTransform frame = pinFrame(body, body_pose);
     std::vector<PxU32> tets(count);
     std::vector<PxVec4> bary(count);
     std::vector<PxVec4> points(count);
@@ -4089,7 +4135,8 @@ extern "C" BpxStatus bpx_soft_body_create(BpxScene* scene, const BpxSoftBodyDesc
     return BPX_ERR_GPU_UNAVAILABLE;
 }
 
-extern "C" BpxStatus bpx_soft_body_pin(BpxSoftBody*, const uint32_t*, uint32_t, BpxActor*, BpxSoftBodyPin**) {
+extern "C" BpxStatus bpx_soft_body_pin(BpxSoftBody*, const uint32_t*, uint32_t, BpxActor*, const BpxTransform*,
+                                       BpxSoftBodyPin**) {
     return BPX_ERR_INVALID_ARGUMENT;
 }
 

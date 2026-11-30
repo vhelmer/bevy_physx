@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use bevy::asset::{AssetId, RenderAssetUsages};
-use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
+use bevy::ecs::entity::{EntityHashMap, EntityHashSet, MapEntities};
 use bevy::mesh::{Mesh, Mesh3d};
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on};
@@ -19,12 +19,13 @@ use crate::{PhysicsBackend, PhysicsError};
 
 /// Vertices of a [`Cloth`](crate::Cloth) or [`SoftBody`](crate::SoftBody) held in
 /// place where the simulation starts.
-#[derive(Reflect, Clone, Debug, PartialEq)]
+#[derive(Reflect, MapEntities, Clone, Debug, PartialEq)]
 #[reflect(Debug, PartialEq)]
 pub struct DeformablePin {
     /// Indices of vertices of the entity's mesh.
     pub vertices: Vec<u32>,
     /// What holds the vertices.
+    #[entities]
     pub target: PinTarget,
 }
 
@@ -62,8 +63,9 @@ impl DeformablePin {
 }
 
 /// What a [`DeformablePin`] holds its vertices to.
-#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Reflect, MapEntities, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[reflect(Default, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum PinTarget {
     /// Fixed points in space.
     #[default]
@@ -71,7 +73,7 @@ pub enum PinTarget {
     /// A [`RigidBody`](crate::RigidBody) entity. The pin waits until the body exists,
     /// and holds the vertices where they are when the body appears again after being
     /// removed or re-created.
-    Body(Entity),
+    Body(#[entities] Entity),
 }
 
 /// A component that simulates the entity's mesh as a deformable on the GPU.
@@ -121,6 +123,8 @@ pub(crate) struct Surface {
     pub triangles: Vec<[u32; 3]>,
     /// The surface vertex of each render vertex.
     remap: Vec<u32>,
+    /// The layers `filter` comes from.
+    layers: CollisionLayers,
     pub filter: ShapeFilter,
     pub pins: Vec<PinDesc>,
 }
@@ -131,6 +135,7 @@ struct Cooking<K: Deformable> {
     task: CookTask<K>,
     /// The user's mesh it was cooked from.
     source: Handle<Mesh>,
+    layers: CollisionLayers,
 }
 
 /// Deformables of one kind with a native simulation, and the ones that failed.
@@ -176,6 +181,8 @@ struct Entry {
     remap: Vec<u32>,
     /// Triangles of the simulation surface.
     triangles: Vec<[u32; 3]>,
+    /// The layers it was created with.
+    layers: CollisionLayers,
 }
 
 /// Creates, re-creates and releases native objects to match the `K` components.
@@ -219,7 +226,15 @@ pub(crate) fn reconcile_deformables<K: Deformable>(
     for (entity, deformable, mesh3d, layers) in &deformables {
         let entry = state.entries.get(&entity);
         let mesh_changed = entry.is_none_or(|entry| mesh3d.0 != entry.mesh);
-        let changed = deformable.is_changed() || layers.as_ref().is_some_and(|l| l.is_changed());
+        let current = layers.as_deref().copied().unwrap_or_default();
+        let built_layers = match state.cooking.get(&entity) {
+            Some(cooking) => Some(cooking.layers),
+            None => entry.map(|entry| entry.layers),
+        };
+        // Comparing the layers also notices a removed `CollisionLayers`.
+        let changed = deformable.is_changed()
+            || layers.as_ref().is_some_and(|l| l.is_changed())
+            || built_layers.is_some_and(|built| built != current);
         // Built from the current mesh, failed with it, or cooking it.
         let waiting = (entry.is_some() && !mesh_changed)
             || state.unbuilt.get(&entity) == Some(&mesh3d.0.id())
@@ -240,8 +255,7 @@ pub(crate) fn reconcile_deformables<K: Deformable>(
         };
         state.cooking.remove(&entity);
         let world = world_transform(entity, &tree).unwrap_or_default();
-        let layers = layers.map(|layers| *layers).unwrap_or_default();
-        let surface = match prepare(&backend.scene, &*deformable, source_mesh, &world, layers) {
+        let surface = match prepare(&backend.scene, &*deformable, source_mesh, &world, current) {
             Ok(surface) => surface,
             Err(message) => {
                 fail(
@@ -249,6 +263,7 @@ pub(crate) fn reconcile_deformables<K: Deformable>(
                     &mut backend.scene,
                     state,
                     entity,
+                    &mesh3d.0,
                     source,
                     message,
                 );
@@ -262,7 +277,14 @@ pub(crate) fn reconcile_deformables<K: Deformable>(
                 let cooked = deformable.cook(&physics, &surface.vertices, &surface.triangles);
                 (cooked, surface)
             });
-            state.cooking.insert(entity, Cooking { task, source });
+            state.cooking.insert(
+                entity,
+                Cooking {
+                    task,
+                    source,
+                    layers: current,
+                },
+            );
             continue;
         }
         let physics = Arc::clone(backend.scene.physics());
@@ -353,9 +375,7 @@ fn finish<K: Deformable>(
     let Some(mut copy) = meshes.get(&source).cloned() else {
         // The mesh is gone; the entity is built again once it has one.
         K::release(scene, entity);
-        if let Some(entry) = state.entries.remove(&entity) {
-            commands.entity(entity).try_insert(Mesh3d(entry.source));
-        }
+        restore(commands, state, entity, mesh3d);
         return;
     };
     let created = cooked.and_then(|cooked| deformable.create(scene, entity, cooked, &surface));
@@ -364,7 +384,7 @@ fn finish<K: Deformable>(
             BackendError::GpuUnavailable => gpu_message::<K>(),
             error => format!("cannot create the {}: {error}{}", K::NAME, K::CREATION_HINT),
         };
-        fail(commands, scene, state, entity, source, message);
+        fail(commands, scene, state, entity, mesh3d, source, message);
         return;
     }
     copy.asset_usage = RenderAssetUsages::default();
@@ -388,6 +408,7 @@ fn finish<K: Deformable>(
             mesh,
             remap: surface.remap,
             triangles: surface.triangles,
+            layers: surface.layers,
         },
     );
     state.unbuilt.remove(&entity);
@@ -395,21 +416,35 @@ fn finish<K: Deformable>(
 }
 
 /// Releases what the entity had, restores its mesh and reports why it cannot be built
-/// from `source`.
+/// from `source`. `drawn` is the mesh the entity draws now.
 fn fail<K: Deformable>(
     commands: &mut Commands,
     scene: &mut Scene,
     state: &mut Deformables<K>,
     entity: Entity,
+    drawn: &Handle<Mesh>,
     source: Handle<Mesh>,
     message: String,
 ) {
     K::release(scene, entity);
-    if let Some(entry) = state.entries.remove(&entity) {
-        commands.entity(entity).try_insert(Mesh3d(entry.source));
-    }
+    restore(commands, state, entity, drawn);
     state.unbuilt.insert(entity, source.id());
     report(commands, state, entity, message);
+}
+
+/// Forgets the entity's copy of its mesh, and draws the user's mesh again unless the
+/// user has since given the entity another mesh.
+fn restore<K: Deformable>(
+    commands: &mut Commands,
+    state: &mut Deformables<K>,
+    entity: Entity,
+    drawn: &Handle<Mesh>,
+) {
+    if let Some(entry) = state.entries.remove(&entity)
+        && *drawn == entry.mesh
+    {
+        commands.entity(entity).try_insert(Mesh3d(entry.source));
+    }
 }
 
 fn gpu_message<K: Deformable>() -> String {
@@ -443,26 +478,27 @@ fn prepare<K: Deformable>(
     {
         return Err(format!("{name} mesh index {index} is out of range"));
     }
-    let (vertices, triangles, remap) = weld(&vertices, &triangles);
+    let (vertices, triangles, welded) = weld(&vertices, &triangles);
     // Welding collapses triangles smaller than its tolerance.
-    let triangles: Vec<[u32; 3]> = triangles
+    let (triangles, collapsed): (Vec<[u32; 3]>, Vec<[u32; 3]>) = triangles
         .into_iter()
-        .filter(|&[a, b, c]| a != b && b != c && a != c)
-        .collect();
+        .partition(|&[a, b, c]| a != b && b != c && a != c);
     if triangles.is_empty() {
         return Err(format!("{name} mesh has no triangles"));
     }
+    let (vertices, triangles, compacted) = compact(&vertices, &triangles, &collapsed);
     let mut pins = Vec::with_capacity(deformable.pins().len());
     for pin in deformable.pins() {
         let mut vertices = Vec::with_capacity(pin.vertices.len());
         for &index in &pin.vertices {
-            let Some(&vertex) = remap.get(index as usize) else {
+            let Some(&vertex) = welded.get(index as usize) else {
                 return Err(format!(
                     "{name} pin vertex {index} is out of range of the mesh's {} vertices",
-                    remap.len()
+                    welded.len()
                 ));
             };
-            vertices.push(vertex);
+            // A vertex of no triangle is not simulated, so there is nothing to pin.
+            vertices.extend(compacted[vertex as usize]);
         }
         vertices.sort_unstable();
         vertices.dedup();
@@ -484,7 +520,12 @@ fn prepare<K: Deformable>(
     Ok(Surface {
         vertices: vertices.iter().map(|&v| world.transform_point(v)).collect(),
         triangles,
-        remap,
+        // A vertex of no triangle is drawn at the first vertex, as no triangle shows it.
+        remap: welded
+            .iter()
+            .map(|&vertex| compacted[vertex as usize].unwrap_or(0))
+            .collect(),
+        layers,
         filter: ShapeFilter {
             memberships: layers.memberships.0,
             filters: layers.filters.0,
@@ -492,6 +533,48 @@ fn prepare<K: Deformable>(
         },
         pins,
     })
+}
+
+/// Keeps the vertices that triangles use, since a vertex without a triangle gets no
+/// mass. Returns the kept vertices, the triangles renumbered for them and the new index
+/// of each old vertex. A vertex left only in `collapsed` triangles follows a vertex it
+/// collapsed with; a vertex of no triangle at all gets no index.
+fn compact(
+    vertices: &[Vec3],
+    triangles: &[[u32; 3]],
+    collapsed: &[[u32; 3]],
+) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<Option<u32>>) {
+    let mut index = vec![None; vertices.len()];
+    let mut kept = Vec::with_capacity(vertices.len());
+    let triangles = triangles
+        .iter()
+        .map(|triangle| {
+            triangle.map(|vertex| {
+                *index[vertex as usize].get_or_insert_with(|| {
+                    kept.push(vertices[vertex as usize]);
+                    kept.len() as u32 - 1
+                })
+            })
+        })
+        .collect();
+    // Collapsed triangles may chain, so this repeats until nothing changes. Each pass
+    // but the last gives at least one more vertex an index.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for triangle in collapsed {
+            let Some(target) = triangle.iter().find_map(|&vertex| index[vertex as usize]) else {
+                continue;
+            };
+            for &vertex in triangle {
+                if index[vertex as usize].is_none() {
+                    index[vertex as usize] = Some(target);
+                    changed = true;
+                }
+            }
+        }
+    }
+    (kept, triangles, index)
 }
 
 /// Copies the simulated positions into the meshes, with smooth normals.
@@ -570,5 +653,31 @@ fn clear<K: Deformable>(commands: &mut Commands, state: &mut Deformables<K>, ent
         && let Ok(mut entity) = commands.get_entity(entity)
     {
         entity.try_remove::<PhysicsError>();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_drops_vertices_without_triangles() {
+        let vertices: Vec<Vec3> = (0..6).map(|i| Vec3::splat(i as f32)).collect();
+        // Vertex 4 is only in a collapsed triangle, vertex 5 in none.
+        let (kept, triangles, index) = compact(&vertices, &[[3, 1, 2], [1, 0, 2]], &[[2, 2, 4]]);
+        assert_eq!(kept, [3.0, 1.0, 2.0, 0.0].map(Vec3::splat));
+        assert_eq!(triangles, [[0, 1, 2], [1, 3, 2]]);
+        assert_eq!(index, [Some(3), Some(1), Some(2), Some(0), Some(2), None]);
+    }
+
+    #[test]
+    fn compact_follows_chains_of_collapsed_triangles() {
+        let vertices = vec![Vec3::ZERO; 6];
+        // 5 reaches a kept vertex only through 4, listed after it.
+        let (kept, _, index) = compact(&vertices, &[[0, 1, 2]], &[[5, 5, 4], [4, 4, 2]]);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(index[3], None);
+        assert_eq!(index[4], Some(2));
+        assert_eq!(index[5], Some(2));
     }
 }

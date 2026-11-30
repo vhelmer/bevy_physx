@@ -67,6 +67,7 @@ impl MeshCookingSettings {
 
 /// An error preparing, decoding or using a cooked collider mesh.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MeshCookingError {
     /// The length and speed scales must be finite and positive.
     InvalidSettings,

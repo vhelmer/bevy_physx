@@ -1366,9 +1366,38 @@ fn check_cloth_needs_gpu(physics: *mut BpxPhysics, scene: *mut BpxScene) {
             bpx_cloth_create(scene, &desc, &mut cloth),
             BPX_ERR_GPU_UNAVAILABLE
         );
+        // A vertex without a triangle would get no mass.
+        let orphan = [
+            v(0.0, 0.0),
+            v(1.0, 0.0),
+            v(1.0, 1.0),
+            v(0.0, 1.0),
+            v(2.0, 2.0),
+        ];
+        let orphan_desc = BpxClothDesc {
+            vertices: orphan.as_ptr(),
+            vertex_count: 5,
+            ..desc
+        };
+        let invalid = bpx_cloth_create(scene, &orphan_desc, &mut cloth);
+        assert!(invalid == BPX_ERR_INVALID_ARGUMENT || invalid == BPX_ERR_GPU_UNAVAILABLE);
+        // So would the corners of a triangle that is only an edge.
+        let degenerate = [0u32, 1, 2, 0, 2, 2];
+        let degenerate_desc = BpxClothDesc {
+            indices: degenerate.as_ptr(),
+            ..desc
+        };
+        let invalid = bpx_cloth_create(scene, &degenerate_desc, &mut cloth);
+        assert!(invalid == BPX_ERR_INVALID_ARGUMENT || invalid == BPX_ERR_GPU_UNAVAILABLE);
         desc.mass = -1.0;
         let invalid = bpx_cloth_create(scene, &desc, &mut cloth);
         assert!(invalid == BPX_ERR_INVALID_ARGUMENT || invalid == BPX_ERR_GPU_UNAVAILABLE);
+        let mut pin = ptr::null_mut();
+        let index = 0u32;
+        let pose = BpxTransform::default();
+        let invalid = bpx_cloth_pin(ptr::null_mut(), &index, 1, ptr::null_mut(), &pose, &mut pin);
+        assert!(invalid == BPX_ERR_INVALID_ARGUMENT || invalid == BPX_ERR_GPU_UNAVAILABLE);
+        assert!(pin.is_null());
         bpx_physics_object_counts(physics, &mut after);
     }
     assert!(cloth.is_null());

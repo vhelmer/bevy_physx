@@ -17,6 +17,7 @@ pub struct PhysicsSchedule;
 /// Each stage moves data in one direction (see `docs/adr/0003-fixed-timestep-schedule.md`).
 /// Order your own systems relative to these sets.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PhysicsSystems {
     /// Create and release PhysX objects requested by ECS changes.
     Prepare,

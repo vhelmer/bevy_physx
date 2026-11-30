@@ -44,6 +44,7 @@ pub struct Cloth {
     /// Lets the cloth collide with itself, so folds do not pass through each other.
     pub self_collision: bool,
     /// Vertices held in place.
+    #[entities]
     pub pins: Vec<DeformablePin>,
 }
 

@@ -98,6 +98,21 @@ fn spawn_blocks_fill_a_grid() {
     assert!(spawner.is_empty());
 }
 
+#[test]
+fn oversized_spawn_blocks_are_skipped() {
+    let mut spawner = ParticleSpawner::default();
+    // 10^12 particles would exhaust memory; the largest capacity is 2^24.
+    spawner.spawn_block(Vec3::ZERO, Vec3::splat(100.0), 0.01, Vec3::ZERO);
+    assert!(spawner.is_empty());
+    spawner.spawn_block(Vec3::ZERO, Vec3::splat(1e30), 1e-30, Vec3::ZERO);
+    assert!(spawner.is_empty());
+    // Just over: 257^3 > 2^24.
+    spawner.spawn_block(Vec3::ZERO, Vec3::splat(2.57), 0.01, Vec3::ZERO);
+    assert!(spawner.is_empty());
+    spawner.spawn_block(Vec3::ZERO, Vec3::splat(0.2), 0.1, Vec3::ZERO);
+    assert_eq!(spawner.len(), 8);
+}
+
 #[cfg(feature = "gpu")]
 mod gpu {
     use super::*;
@@ -140,12 +155,10 @@ mod gpu {
     fn settled_column(kind: ParticleKind) -> (App, Entity) {
         let mut app = gpu_app(GpuReadback::Standard);
         tank(&mut app);
-        let particles = Particles {
-            kind,
-            ..match kind {
-                ParticleKind::Fluid => Particles::fluid(0.05, 4000),
-                ParticleKind::Granular => Particles::granular(0.05, 4000),
-            }
+        let particles = if kind == ParticleKind::Granular {
+            Particles::granular(0.05, 4000)
+        } else {
+            Particles::fluid(0.05, 4000)
         };
         let entity = app.world_mut().spawn(particles).id();
         spawner(&mut app, entity).spawn_block(
@@ -189,6 +202,48 @@ mod gpu {
             .map(|p| p.x)
             .fold(f32::MIN, f32::max);
         assert!(width > 0.4, "the water only reaches x = {width}");
+    }
+
+    #[test]
+    #[ignore = "requires a compatible NVIDIA GPU and CUDA driver"]
+    fn removing_collision_layers_restores_the_defaults() {
+        let mut app = gpu_app(GpuReadback::Standard);
+        tank(&mut app);
+        // A layer that the tank does not collide with.
+        let sand = app
+            .world_mut()
+            .spawn((
+                Particles::granular(0.05, 500),
+                CollisionLayers::new(LayerMask(2), LayerMask(2)),
+            ))
+            .id();
+        let drop = |app: &mut App| {
+            spawner(app, sand).spawn_block(
+                Vec3::new(0.0, 0.3, 0.0),
+                Vec3::splat(0.2),
+                0.05,
+                Vec3::ZERO,
+            );
+            step(app, 90);
+            get::<ParticleState>(app, sand)
+        };
+        let state = drop(&mut app);
+        assert!(!state.is_empty());
+        assert!(
+            state.positions().iter().all(|p| p.y < -0.5),
+            "the sand fell through"
+        );
+
+        app.world_mut().entity_mut(sand).remove::<CollisionLayers>();
+        step(&mut app, 1);
+        let state = drop(&mut app);
+        assert_eq!(state.len(), 4 * 4 * 4);
+        assert!(
+            state.positions().iter().all(|p| p.y > -0.01),
+            "the sand lands on the floor"
+        );
+        assert_eq!(error(&app, sand), None);
+        assert_eq!(stats(&app).physx_reports, 0);
     }
 
     #[test]

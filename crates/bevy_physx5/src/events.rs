@@ -22,7 +22,7 @@ use crate::backend::{self, ContactEvent, TriggerEvent};
 use crate::{Collider, PhysicsBackend, PhysicsStats};
 
 /// Reports [`CollisionStarted`] and [`CollisionEnded`] for the pairs this collider
-/// takes part in.
+/// takes part in. Touching cloth, soft bodies or particles is not reported.
 #[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[component(on_discard = crate::sync::mark_filter)]
 #[reflect(Component, Default, Debug, PartialEq)]
@@ -141,6 +141,7 @@ impl ContactsReported {
 /// A point of contact between two colliders.
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ContactPoint {
     /// In world space.
     pub position: Vec3,

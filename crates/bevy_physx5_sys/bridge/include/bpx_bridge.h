@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 26u
+#define BPX_BRIDGE_ABI_VERSION 27u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -1201,7 +1201,8 @@ typedef struct BpxClothDesc {
     /* World-space vertices; triangles share vertices, so the surface is connected. */
     const BpxVec3* vertices;
     uint32_t vertex_count;
-    /* Three vertex indices per triangle. */
+    /* Three vertex indices per triangle. Every vertex must belong to a triangle with
+     * three distinct vertices. */
     const uint32_t* indices;
     uint32_t triangle_count;
     /* Total mass, spread over the vertices by the area around them. */
@@ -1227,10 +1228,11 @@ typedef struct BpxClothDesc {
 BpxStatus bpx_cloth_create(BpxScene* scene, const BpxClothDesc* desc, BpxCloth** out_cloth);
 
 /* Pins `count` vertices where they were last read (or created): to `body` in its
- * local frame, or, if `body` is null, to the world. A pin must be released before its
- * body. */
+ * local frame, or, if `body` is null, to the world. `body_pose` is the body's current
+ * pose; if null, its CPU pose is used, which Direct GPU scenes do not update. A pin
+ * must be released before its body. */
 BpxStatus bpx_cloth_pin(BpxCloth* cloth, const uint32_t* vertices, uint32_t count, BpxActor* body,
-                        BpxClothPin** out_pin);
+                        const BpxTransform* body_pose, BpxClothPin** out_pin);
 
 void bpx_cloth_pin_release(BpxClothPin* pin);
 
@@ -1323,9 +1325,10 @@ BpxStatus bpx_soft_body_create(BpxScene* scene, const BpxSoftBodyDesc* desc, Bpx
 
 /* Pins `count` vertices (indices into the vertices it was created with) where
  * they were last read: to `body` in its local frame, or, if `body` is null, to the
- * world. A pin must be released before its body. */
+ * world. `body_pose` is as for bpx_cloth_pin. A pin must be released before its
+ * body. */
 BpxStatus bpx_soft_body_pin(BpxSoftBody* soft_body, const uint32_t* vertices, uint32_t count, BpxActor* body,
-                            BpxSoftBodyPin** out_pin);
+                            const BpxTransform* body_pose, BpxSoftBodyPin** out_pin);
 
 void bpx_soft_body_pin_release(BpxSoftBodyPin* pin);
 

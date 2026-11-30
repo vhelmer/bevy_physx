@@ -45,19 +45,6 @@ fn cube(app: &mut App, x: f32) -> Entity {
     )
 }
 
-fn first_hit_placeholder() -> RayHit {
-    RayHit {
-        collider: Entity::PLACEHOLDER,
-        body: Entity::PLACEHOLDER,
-        distance: 0.0,
-        point: Vec3::ZERO,
-        normal: Vec3::ZERO,
-        face_index: None,
-        barycentric: None,
-        material_index: None,
-    }
-}
-
 fn cast_x(app: &mut App, filter: QueryFilter) -> Option<RayHit> {
     query(app, move |q| {
         q.cast_ray(Vec3::ZERO, Dir3::X, 100.0, &filter)
@@ -82,9 +69,10 @@ fn rays_hit_the_closest_collider() {
     });
     assert_eq!(short, None, "out of range");
 
-    let all = query(&mut app, |q| {
+    let stale = hit;
+    let all = query(&mut app, move |q| {
         // Stale contents are replaced.
-        let mut hits = vec![first_hit_placeholder()];
+        let mut hits = vec![stale; 3];
         q.ray_hits(
             Vec3::ZERO,
             Dir3::X,

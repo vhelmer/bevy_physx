@@ -56,6 +56,7 @@ enum MeshData {
 /// The kinds of [`ColliderMesh`].
 #[derive(Reflect, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[reflect(Debug, PartialEq, Hash)]
+#[non_exhaustive]
 pub enum ColliderMeshKind {
     /// The convex hull of the points: cheap, and allowed on every body.
     ConvexHull,

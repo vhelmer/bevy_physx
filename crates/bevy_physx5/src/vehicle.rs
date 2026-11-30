@@ -117,6 +117,7 @@ pub struct VehicleControls {
 /// Read-only state of one wheel after the latest vehicle update.
 #[derive(Reflect, Debug, Default, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct VehicleWheelState {
     /// Wheel pose relative to the unscaled chassis frame. The axle lies along +X
     /// when the wheel is neither steered nor rotated.
@@ -132,6 +133,7 @@ pub struct VehicleWheelState {
 /// Read-only wheel state in the order of [`Vehicle::wheels`].
 #[derive(Component, Reflect, Debug, Default, Clone, Copy, PartialEq)]
 #[reflect(Component, Debug, PartialEq, Default)]
+#[non_exhaustive]
 pub struct VehicleState {
     /// The four resolved wheel states.
     pub wheels: [VehicleWheelState; 4],

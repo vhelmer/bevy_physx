@@ -82,6 +82,7 @@ pub struct JointCollision;
 /// not simulated reports zero.
 #[derive(Component, Reflect, Debug, Default, Clone, Copy, PartialEq)]
 #[reflect(Component, Default, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct JointForce {
     /// Linear force, in newtons for the default scales.
     pub force: Vec3,

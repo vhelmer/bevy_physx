@@ -136,7 +136,8 @@ impl Default for ColliderDensity {
 /// see it. Sensors do not detect other sensors.
 ///
 /// A sensor without a [`RigidBody`] is static, and like any static collider it only
-/// detects dynamic and kinematic bodies.
+/// detects dynamic and kinematic bodies. Sensors do not detect cloth, soft bodies or
+/// particles.
 #[derive(Component, Reflect, Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[component(on_discard = crate::sync::mark_collider)]
 #[reflect(Component, Default, Debug, PartialEq)]

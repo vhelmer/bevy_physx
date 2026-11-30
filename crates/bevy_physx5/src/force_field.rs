@@ -30,6 +30,7 @@ pub struct ForceField {
 /// The effect of a [`ForceField`].
 #[derive(Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ForceFieldKind {
     /// A constant vector, in world space or rotated with the field entity.
     Directional {

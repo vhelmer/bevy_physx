@@ -126,13 +126,17 @@ impl Scene {
         if !std::mem::take(&mut self.soft_body_pins_dirty) {
             return failures;
         }
+        let poses = self.pin_poses();
         for (&entity, soft_body) in &mut self.soft_bodies {
             // SAFETY: the soft body is live in this exclusively borrowed scene, so no
             // step is running, and `bpx_soft_body_pin` creates soft body pins.
             let errors = unsafe {
-                soft_body
-                    .pins
-                    .reconcile(soft_body.raw, &self.bodies, sys::bpx_soft_body_pin)
+                soft_body.pins.reconcile(
+                    soft_body.raw,
+                    &self.bodies,
+                    &poses,
+                    sys::bpx_soft_body_pin,
+                )
             };
             failures.extend(errors.into_iter().map(|error| (entity, error)));
         }
@@ -150,15 +154,12 @@ impl Scene {
             .soft_bodies
             .get(&entity)
             .ok_or(BackendError::InvalidArgument)?;
-        let mut raw = vec![sys::BpxVec3::default(); soft_body.vertex_count as usize];
+        let (soft_body, count) = (soft_body.raw, soft_body.vertex_count);
+        let [raw, _] = self.readback(count as usize);
         // SAFETY: the soft body is live and the scene is exclusively borrowed, so no
-        // step is running; `raw` holds `vertex_count` elements.
+        // step is running; `raw` holds `count` elements.
         BackendError::check(unsafe {
-            sys::bpx_soft_body_read(
-                soft_body.raw.as_ptr(),
-                raw.as_mut_ptr(),
-                soft_body.vertex_count,
-            )
+            sys::bpx_soft_body_read(soft_body.as_ptr(), raw.as_mut_ptr(), count)
         })?;
         out.clear();
         out.extend(raw.iter().map(|&v| Vec3::new(v.x, v.y, v.z)));

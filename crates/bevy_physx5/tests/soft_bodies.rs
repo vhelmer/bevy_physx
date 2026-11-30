@@ -439,6 +439,92 @@ mod gpu {
         assert!((0.3..0.5).contains(&y), "the ball is at {y}");
     }
 
+    #[test]
+    #[ignore = "requires a compatible NVIDIA GPU and CUDA driver"]
+    fn soft_bodies_report_no_sensor_or_contact_events() {
+        let mut app = gpu_app();
+        record::<SensorEntered>(&mut app);
+        record::<SensorExited>(&mut app);
+        record::<CollisionStarted>(&mut app);
+        record::<CollisionEnded>(&mut app);
+        let ground = app
+            .world_mut()
+            .spawn((
+                Collider::cuboid(10.0, 1.0, 10.0),
+                Transform::from_xyz(0.0, -0.5, 0.0),
+                CollisionEvents,
+            ))
+            .id();
+        let sensor = app
+            .world_mut()
+            .spawn((
+                Collider::cuboid(3.0, 0.4, 3.0),
+                Transform::from_xyz(0.0, 1.0, 0.0),
+                Sensor,
+            ))
+            .id();
+        // A rigid ball beside the soft body shows that the events are reported.
+        let rigid = app
+            .world_mut()
+            .spawn((
+                RigidBody::Dynamic,
+                Collider::sphere(0.1),
+                Transform::from_xyz(1.2, 2.0, 0.0),
+                CollisionEvents,
+            ))
+            .id();
+        let source = ball(&mut app, 0.3);
+        let body = app
+            .world_mut()
+            .spawn((
+                SoftBody::default(),
+                Mesh3d(source.clone()),
+                Transform::from_xyz(0.0, 2.0, 0.0),
+            ))
+            .id();
+        wait_until_built(&mut app, body, &source);
+        step(&mut app, 120);
+        assert_clean(&app, body);
+        let (min, _) = bounds(&positions(&app, body));
+        assert!(
+            min.y < 0.1,
+            "the soft body fell through the sensor to {}",
+            min.y
+        );
+
+        let known = [ground, sensor, rigid];
+        let entered = take::<SensorEntered>(&mut app);
+        assert!(entered.iter().any(|e| e.collider2 == rigid), "{entered:?}");
+        let started = take::<CollisionStarted>(&mut app);
+        assert!(
+            started
+                .iter()
+                .any(|e| e.collider2 == rigid || e.collider1 == rigid)
+        );
+        let named: Vec<[Entity; 4]> = entered
+            .iter()
+            .map(|e| [e.collider1, e.collider2, e.body1, e.body2])
+            .chain(
+                take::<SensorExited>(&mut app)
+                    .iter()
+                    .map(|e| [e.collider1, e.collider2, e.body1, e.body2]),
+            )
+            .chain(
+                started
+                    .iter()
+                    .map(|e| [e.collider1, e.collider2, e.body1, e.body2]),
+            )
+            .chain(
+                take::<CollisionEnded>(&mut app)
+                    .iter()
+                    .map(|e| [e.collider1, e.collider2, e.body1, e.body2]),
+            )
+            .collect();
+        for entity in named.into_iter().flatten() {
+            assert!(known.contains(&entity), "an event names {entity}");
+        }
+    }
+
     fn object_counts(physics: *mut sys::BpxPhysics) -> sys::BpxObjectCounts {
         let mut counts = sys::BpxObjectCounts::default();
         // SAFETY: `physics` is a live reference and `counts` is valid.

@@ -131,21 +131,21 @@ impl Scene {
             .particles
             .get(&entity)
             .ok_or(BackendError::InvalidArgument)?;
-        let capacity = particles.capacity as usize;
-        let mut raw_positions = vec![sys::BpxVec3::default(); capacity];
-        let mut raw_velocities = vec![sys::BpxVec3::default(); capacity];
+        let (raw, capacity) = (particles.raw, particles.capacity);
+        let [raw_positions, raw_velocities] = self.readback(capacity as usize);
         let mut count = 0;
         // SAFETY: the system is live and the scene is exclusively borrowed; both
         // arrays hold `capacity` elements; the count pointer is valid.
         BackendError::check(unsafe {
             sys::bpx_particles_read(
-                particles.raw.as_ptr(),
+                raw.as_ptr(),
                 raw_positions.as_mut_ptr(),
                 raw_velocities.as_mut_ptr(),
-                particles.capacity,
+                capacity,
                 &mut count,
             )
         })?;
+        let capacity = capacity as usize;
         let count = (count as usize).min(capacity);
         positions.clear();
         positions.extend(

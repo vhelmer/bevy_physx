@@ -72,6 +72,7 @@ impl ArticulationChildren {
 /// Type of inbound joint on an articulation link.
 #[derive(Reflect, Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[reflect(Default, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ArticulationJointKind {
     /// All axes are locked.
     #[default]
@@ -238,6 +239,7 @@ impl ArticulationJointDrives {
 /// The measured joint coordinates of a link after the last simulation step.
 #[derive(Component, Reflect, Debug, Default, Clone, Copy, PartialEq)]
 #[reflect(Component, Default, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ArticulationJointState {
     /// Positions in X, Y, Z, twist, swing Y and swing Z order.
     pub position: [f32; 6],
