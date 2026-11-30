@@ -1,5 +1,12 @@
 ## Unreleased
 
+## 0.10.0-alpha.4 - Bevy 0.20 - 2026-11-30
+
+This alpha fixes cloth, soft bodies and particles from `0.10.0-alpha.3` and marks
+public types that may grow as `#[non_exhaustive]`, which is a breaking change for
+exhaustive matches and patterns. Native Windows GPU runs are still to be checked
+before `0.10.0`.
+
 ### Changed
 
 - **Breaking:** public enums that may gain variants and structs that only the plugin
