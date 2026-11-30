@@ -36,6 +36,7 @@ use std::time::Duration;
 use bevy::ecs::schedule::{InternedScheduleLabel, ScheduleLabel};
 use bevy::prelude::*;
 
+mod aggregate;
 mod articulation;
 mod backend;
 mod body;
@@ -59,6 +60,7 @@ mod schedule;
 mod sync;
 mod vehicle;
 
+pub use aggregate::PhysicsAggregate;
 pub use articulation::{
     Articulation, ArticulationChildren, ArticulationDrive, ArticulationJoint,
     ArticulationJointDrives, ArticulationJointKind, ArticulationJointState, ArticulationLink,
@@ -121,7 +123,7 @@ pub mod prelude {
         GpuReadback, Gravity, GravityScale, JointBroken, JointCollision, JointForce, JointFriction,
         JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass,
         MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed,
-        MeshCookingError, MeshCookingSettings, OneWayContact, Penetration,
+        MeshCookingError, MeshCookingSettings, OneWayContact, Penetration, PhysicsAggregate,
         PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
         PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
         PrismaticJoint, QueryFilter, QueryOnly, RayCast, RayHit, ReportContacts, RevoluteDrive,
@@ -323,6 +325,7 @@ impl Plugin for PhysicsPlugin {
             .register_type::<ArticulationJointDrives>()
             .register_type::<ArticulationJointState>()
             .register_type::<ArticulationMimicJoint>()
+            .register_type::<PhysicsAggregate>()
             .register_type::<PhysicsStats>()
             .register_type::<DefaultMaterial>()
             .register_type::<RigidBody>()
@@ -404,6 +407,7 @@ impl Plugin for PhysicsPlugin {
             .init_resource::<sync::PendingChanges>()
             .init_resource::<articulation::PendingArticulations>()
             .init_resource::<joint::PendingJoints>()
+            .init_resource::<aggregate::PendingAggregates>()
             .init_resource::<sync::LastReadback>()
             .init_resource::<dynamics::BodyCommands>()
             .init_resource::<controller::Controllers>()
@@ -445,6 +449,7 @@ impl Plugin for PhysicsPlugin {
                     controller::reconcile,
                     vehicle::remove_discarded,
                     sync::apply_body_properties,
+                    aggregate::reconcile_aggregates,
                     joint::reconcile_joints,
                 )
                     .chain()

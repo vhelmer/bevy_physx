@@ -83,3 +83,7 @@ path = "vehicle.rs"
 [[example]]
 name = "contact_rules"
 path = "contact_rules.rs"
+
+[[example]]
+name = "ragdoll"
+path = "ragdoll.rs"

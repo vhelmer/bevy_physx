@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 19u
+#define BPX_BRIDGE_ABI_VERSION 20u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -138,6 +138,7 @@ typedef struct BpxObjectCounts {
     uint32_t articulations;
     /* Mimic joints of all articulations. */
     uint32_t mimic_joints;
+    uint32_t aggregates;
 } BpxObjectCounts;
 
 void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCounts* out_counts);
@@ -630,6 +631,34 @@ BpxStatus bpx_actor_is_sleeping(const BpxActor* actor, bool* out_sleeping);
  * scenes are rejected.
  */
 BpxStatus bpx_scene_set_actor_enabled(BpxScene* scene, BpxActor* actor, bool enabled);
+
+/* ------------------------------------------------------------------------- */
+/* Aggregates                                                                */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * A group of actors that the broad phase treats as one bound. Without self-collision,
+ * its actors never collide with each other, which is cheaper than filtering their
+ * pairs. Its capacity grows as actors and shapes are added; growing moves the actors
+ * to a new PhysX aggregate, so their touching pairs report an end and a new start.
+ * An actor removed from the scene (bpx_scene_set_actor_enabled) leaves its aggregate.
+ * Direct GPU scenes are rejected.
+ */
+typedef struct BpxAggregate BpxAggregate;
+
+/* `capacity` is the expected number of actors, a hint. */
+BpxStatus bpx_aggregate_create(BpxScene* scene, bool self_collision, uint32_t capacity, BpxAggregate** out);
+
+/* Adds a rigid actor that is in the aggregate's scene and in no other aggregate. Adding
+ * a member again does nothing. Articulation links are rejected. Adding an actor moves
+ * it out of the scene and back, so its touching pairs report an end and a new start. */
+BpxStatus bpx_aggregate_add_actor(BpxAggregate* aggregate, BpxActor* actor);
+
+/* Removes a member, which stays in the scene. Removing a non-member does nothing. */
+BpxStatus bpx_aggregate_remove_actor(BpxAggregate* aggregate, BpxActor* actor);
+
+/* Releases the aggregate; its members stay in the scene. Release it before the scene. */
+void bpx_aggregate_release(BpxAggregate* aggregate);
 
 /* ------------------------------------------------------------------------- */
 /* Joints                                                                    */

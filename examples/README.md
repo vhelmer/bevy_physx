@@ -23,6 +23,7 @@ cargo run --release --example cube_stacks
 | `test_articulation_drives` | Position and velocity drives on articulated arms |
 | `character_controller` | Capsule movement, steps, wall sliding, a cylinder pillar and pushing crates. Move with WASD and jump with J. |
 | `vehicle` | Vehicle2 raycast suspension and direct drive. Drive with W/S, steer with A/D, brake with B. |
+| `ragdoll` | Capsule ragdolls with limited D6 joints in aggregates without self-collision. Toggle powered joints with P and drop them again with R. |
 | `contact_rules` | One-way, solid and pair-excluded platforms side by side. Press `R` to launch the balls again. |
 
 Controls in every example: drag with the left or right mouse button to orbit, scroll to

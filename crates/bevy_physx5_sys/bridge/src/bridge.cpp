@@ -745,6 +745,7 @@ extern "C" void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCo
     out_counts->constraints = p.getNbConstraints();
     out_counts->articulations = p.getNbArticulations();
     out_counts->mimic_joints = gMimicJoints.load(std::memory_order_relaxed);
+    out_counts->aggregates = p.getNbAggregates();
 }
 
 extern "C" bool bpx_physics_pop_error(BpxPhysics* physics, BpxErrorReport* out_report) {
@@ -1872,6 +1873,132 @@ extern "C" BpxStatus bpx_actor_is_sleeping(const BpxActor* actor, bool* out_slee
 }
 
 // ---------------------------------------------------------------------------
+// Aggregates
+// ---------------------------------------------------------------------------
+
+struct BpxAggregate {
+    BpxScene* scene = nullptr;
+    // userData points back to this wrapper.
+    PxAggregate* aggregate = nullptr;
+    bool selfCollision = false;
+};
+
+namespace {
+PxAggregate* createPxAggregate(BpxAggregate& owner, PxU32 actors, PxU32 shapes) {
+    PxAggregate* aggregate = owner.scene->owner->physics->createAggregate(
+        actors, shapes, PxGetAggregateFilterHint(PxAggregateType::eGENERIC, owner.selfCollision));
+    if (aggregate == nullptr) return nullptr;
+    if (!owner.scene->scene->addAggregate(*aggregate)) {
+        aggregate->release();
+        return nullptr;
+    }
+    aggregate->userData = &owner;
+    return aggregate;
+}
+
+std::vector<PxRigidActor*> aggregateMembers(const PxAggregate& aggregate) {
+    std::vector<PxActor*> actors(aggregate.getNbActors());
+    aggregate.getActors(actors.data(), static_cast<PxU32>(actors.size()));
+    std::vector<PxRigidActor*> rigid;
+    rigid.reserve(actors.size());
+    for (PxActor* actor : actors) rigid.push_back(actor->is<PxRigidActor>());
+    return rigid;
+}
+
+PxU32 aggregateShapes(const PxAggregate& aggregate) {
+    PxU32 shapes = 0;
+    for (const PxRigidActor* actor : aggregateMembers(aggregate)) shapes += actor->getNbShapes();
+    return shapes;
+}
+
+// Makes room for `actors` more actors with `shapes` more shapes, moving the members
+// to a larger PhysX aggregate if needed.
+bool reserveAggregate(BpxAggregate& owner, PxU32 actors, PxU32 shapes) {
+    PxAggregate& current = *owner.aggregate;
+    const PxU32 neededActors = current.getNbActors() + actors;
+    const PxU32 neededShapes = aggregateShapes(current) + shapes;
+    if (neededActors <= current.getMaxNbActors() && neededShapes <= current.getMaxNbShapes()) return true;
+    PxAggregate* larger = createPxAggregate(owner, PxMax(neededActors, 2 * current.getMaxNbActors()),
+                                            PxMax(neededShapes, 2 * current.getMaxNbShapes()));
+    if (larger == nullptr) return false;
+    // Removing an actor from the scene also removes it from its aggregate.
+    const std::vector<PxRigidActor*> members = aggregateMembers(current);
+    for (PxRigidActor* member : members) {
+        recordRemovedShapes(*member);
+        owner.scene->scene->removeActor(*member);
+    }
+    current.release();
+    owner.aggregate = larger;
+    for (PxRigidActor* member : members) larger->addActor(*member);
+    return true;
+}
+
+// Before `shapes` new shapes are attached to `actor`.
+bool reserveAggregateShapes(PxRigidActor& actor, PxU32 shapes) {
+    PxAggregate* aggregate = actor.getAggregate();
+    if (aggregate == nullptr || aggregate->userData == nullptr) return true;
+    return reserveAggregate(*static_cast<BpxAggregate*>(aggregate->userData), 0, shapes);
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_aggregate_create(BpxScene* scene, bool self_collision, uint32_t capacity,
+                                          BpxAggregate** out) {
+    if (scene == nullptr || out == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    if (bpx_scene_uses_direct_gpu(scene)) return BPX_ERR_DIRECT_GPU_UNSUPPORTED;
+    auto* owner = new (std::nothrow) BpxAggregate();
+    if (owner == nullptr) return BPX_ERR_CREATION_FAILED;
+    owner->scene = scene;
+    owner->selfCollision = self_collision;
+    const PxU32 actors = PxClamp<PxU32>(capacity, 4, 1024);
+    owner->aggregate = createPxAggregate(*owner, actors, 2 * actors);
+    if (owner->aggregate == nullptr) {
+        delete owner;
+        return BPX_ERR_CREATION_FAILED;
+    }
+    *out = owner;
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_aggregate_add_actor(BpxAggregate* owner, BpxActor* actor) {
+    if (owner == nullptr || actor == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    PxRigidActor& rigid = *px(actor);
+    if (rigid.getAggregate() == owner->aggregate) return BPX_OK;
+    if (rigid.is<PxArticulationLink>() != nullptr || rigid.getAggregate() != nullptr ||
+        rigid.getScene() != owner->scene->scene) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (!reserveAggregate(*owner, 1, rigid.getNbShapes())) return BPX_ERR_CREATION_FAILED;
+    // PhysX adds only actors outside a scene; the aggregate puts it back.
+    recordRemovedShapes(rigid);
+    owner->scene->scene->removeActor(rigid);
+    if (!owner->aggregate->addActor(rigid)) {
+        owner->scene->scene->addActor(rigid);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    // New pairs between sleeping bodies do not wake them.
+    wakeJointActor(&rigid);
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_aggregate_remove_actor(BpxAggregate* owner, BpxActor* actor) {
+    if (owner == nullptr || actor == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    PxRigidActor& rigid = *px(actor);
+    if (rigid.getAggregate() == nullptr) return BPX_OK;
+    if (rigid.getAggregate() != owner->aggregate) return BPX_ERR_INVALID_ARGUMENT;
+    if (!owner->aggregate->removeActor(rigid)) return BPX_ERR_CREATION_FAILED;
+    wakeJointActor(&rigid);
+    return BPX_OK;
+}
+
+extern "C" void bpx_aggregate_release(BpxAggregate* owner) {
+    if (owner == nullptr) return;
+    const std::vector<PxRigidActor*> members = aggregateMembers(*owner->aggregate);
+    owner->aggregate->release();
+    for (PxRigidActor* member : members) wakeJointActor(member);
+    delete owner;
+}
+
+// ---------------------------------------------------------------------------
 // Joints
 // ---------------------------------------------------------------------------
 
@@ -2524,6 +2651,8 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
         const PxRigidBody* body = rigid.is<PxRigidBody>();
         if (body != nullptr && !isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
     }
+    // A cylinder or cone may bring a controller companion.
+    if (!reserveAggregateShapes(rigid, 2)) return BPX_ERR_CREATION_FAILED;
     PxShape* shape = nullptr;
     if (desc->extra_material_count == 0) {
         shape = PxRigidActorExt::createExclusiveShape(rigid, geometry.any(), material, flags);

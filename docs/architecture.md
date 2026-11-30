@@ -78,8 +78,8 @@ the document in the same change.
   queries resolve entities without dereferencing anything the backend does not own.
 - **Release is explicit.** Removal requests go into a queue that is drained only while
   the scene is not simulating. `Drop` of the backend performs an ordered shutdown:
-  joints, then articulations, then actors, then shapes, materials and meshes, then the
-  scene, then the dispatcher and CUDA context, then the physics object and the
+  joints, then articulations, then actors, then aggregates, then shapes, materials and
+  meshes, then the scene, then the dispatcher and CUDA context, then the physics object and the
   foundation.
 - This is the **only** module where `unsafe` is allowed in the plugin crate. Each
   block carries a `// SAFETY:` comment.
@@ -98,6 +98,7 @@ components fill in defaults.
 | Events | `CollisionEvents` and `ReportContacts` (opt-in markers on colliders), `CollidingEntities` (maintained by physics) |
 | Forces | `ConstantForce` and `ConstantTorque` for persistent forces. Impulses are one-shot commands (`commands.entity(e).apply_impulse(..)`) and are never re-applied. |
 | Sleep | `Sleeping` (read-only marker maintained by physics), `SleepThreshold`, and the `WakeUp` / `PutToSleep` commands |
+| Aggregates | `PhysicsAggregate { self_collision }` groups the rigid bodies of an entity's hierarchy for the broad phase ([ADR 0020](adr/0020-aggregates.md)) |
 | Joints | A joint is its own entity holding one of `FixedJoint`, `RevoluteJoint`, `PrismaticJoint`, `SphericalJoint`, `DistanceJoint` or `D6Joint`. All have two body references, local frames and break thresholds. Revolute and D6 joints expose drives, and distance joints can use a spring. `JointCollision` lets the two bodies collide, and an inserted `JointForce` is overwritten with the joint's force after every step. |
 | Articulations | `Articulation` on the root, the `ArticulationLink` relationship and `ArticulationJoint` (with per-axis armature, friction and speed limit) on links, optional `ArticulationJointDrives`, measured `ArticulationJointState` with the force through the joint ([ADR 0008](adr/0008-articulation-trees.md)), and `ArticulationMimicJoint` entities that couple two joint axes |
 | Controllers | `CharacterController` (upright PhysX capsule or box), `move_character` command and `CharacterControllerOutput` with hits and ground ([ADR 0011](adr/0011-character-controller.md), [ADR 0018](adr/0018-character-hits-and-companions.md)) |
@@ -165,7 +166,7 @@ observers, and change filters mark entities for
 reconciliation. `PhysicsSystems::Prepare` compares the ECS state of each dirty
 entity with the backend in this order. It processes articulation trees, bodies (release, create,
 change type), colliders (detach, re-resolve the body, attach), mass and motion
-properties, then rigid-body joints. Despawn,
+properties, aggregate membership, then rigid-body joints. Despawn,
 component removal, type changes and re-parenting go through the same path. This
 decouples FFI timing from ECS storage timing.
 

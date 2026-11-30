@@ -23,6 +23,8 @@
    (`ColliderMesh::with_material_indices`), `ColliderMaterials` slots that they
    select, height-field holes (`ColliderMesh::HOLE`), and `material_index` in
    `RayHit` and `ShapeHit`
+ - `PhysicsAggregate` puts the bodies of a hierarchy into one PhysX aggregate, with or
+   without collisions between them, and the `ragdoll` example uses it
  - `JointCollision` lets the bodies of a joint collide, and `JointForce` reports the
    force and torque a joint applied in the last step
  - articulation joints have per-axis `armature`, `friction` (`JointFriction`) and
@@ -50,6 +52,7 @@
    material indices in query hits
  - bridge ABI 19: joint flags and force read-back, articulation axis properties,
    incoming joint forces, mimic joints and their object count
+ - bridge ABI 20: aggregates with growing capacity, and their object count
  - `ArticulationJoint` and `ArticulationJointState` have new public fields; construct
    them with `..default()`
  - an articulation wakes up when it returns to the scene after a topology change

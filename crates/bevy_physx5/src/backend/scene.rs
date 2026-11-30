@@ -18,6 +18,7 @@ use crate::{
 use bevy::asset::AssetId;
 use bevy_physx5_sys as sys;
 
+mod aggregate;
 mod articulation;
 mod controller;
 mod vehicle;
@@ -523,6 +524,9 @@ pub struct Scene {
     articulation_states_raw: Vec<sys::BpxArticulationJointState>,
     articulation_states: Vec<(Entity, ArticulationJointState)>,
     mimics: EntityHashMap<articulation::Mimic>,
+    aggregates: EntityHashMap<aggregate::NativeAggregate>,
+    /// Set when bodies or desired members change.
+    aggregates_dirty: bool,
     /// Mimic joints to create, or to report as waiting.
     dirty_mimics: EntityHashSet,
     joints: EntityHashMap<Joint>,
@@ -616,6 +620,8 @@ impl Scene {
             articulation_states_raw: Vec::new(),
             articulation_states: Vec::new(),
             mimics: EntityHashMap::default(),
+            aggregates: EntityHashMap::default(),
+            aggregates_dirty: false,
             dirty_mimics: EntityHashSet::default(),
             joints: EntityHashMap::default(),
             joints_by_body: EntityHashMap::default(),
@@ -873,6 +879,7 @@ impl Scene {
         if !implicit && let Some(joints) = self.joints_by_body.get(&entity) {
             self.dirty_joints.extend(joints);
         }
+        self.aggregates_dirty |= !self.aggregates.is_empty();
         Ok(())
     }
 
@@ -891,6 +898,7 @@ impl Scene {
             return Vec::new();
         };
         self.vehicles.remove(&entity);
+        self.forget_aggregate_member(entity);
         if !body.implicit
             && let Some(joints) = self.joints_by_body.get(&entity)
         {
@@ -1098,6 +1106,8 @@ impl Scene {
             sys::bpx_scene_set_actor_enabled(self.raw.as_ptr(), body.raw.as_ptr(), enabled)
         })?;
         body.disabled = !enabled;
+        // Removing an actor from the scene removes it from its aggregate.
+        self.forget_aggregate_member(entity);
         Ok(())
     }
 
@@ -1998,6 +2008,7 @@ impl Drop for Scene {
         for entity in bodies {
             self.release_body(entity);
         }
+        self.release_all_aggregates();
         debug_assert!(self.shapes.is_empty() && self.materials.is_empty());
         for (_, mesh) in self.meshes.drain() {
             // SAFETY: our own reference, released once; no shape is left.

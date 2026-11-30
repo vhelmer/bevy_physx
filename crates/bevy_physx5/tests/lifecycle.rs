@@ -104,6 +104,11 @@ fn apps_release_their_physx_objects() {
         articulation_churn(&mut app, physics, &baseline);
     }
     {
+        // Dropped with an aggregate still alive.
+        let mut app = weightless_app();
+        aggregate_churn(&mut app, physics, &baseline);
+    }
+    {
         let mut app = weightless_app();
         let spawn = |app: &mut App| app.world_mut().spawn(CharacterController::default()).id();
         let controller = spawn(&mut app);
@@ -227,6 +232,7 @@ fn apps_release_their_physx_objects() {
     assert_eq!(after.height_fields, baseline.height_fields);
     assert_eq!(after.constraints, baseline.constraints);
     assert_eq!(after.articulations, baseline.articulations);
+    assert_eq!(after.aggregates, baseline.aggregates);
 
     // SAFETY: releases the reference acquired above, exactly once.
     unsafe { sys::bpx_physics_release(physics) };
@@ -312,6 +318,53 @@ fn articulation_churn(
     app.world_mut()
         .spawn((ArticulationLink(root), Collider::sphere(0.25)));
     assert_eq!(counts(app), (1, 1, 0));
+    assert_eq!(stats(app).physx_reports, 0);
+}
+
+/// Aggregates live while their component does, and outlive their members.
+fn aggregate_churn(app: &mut App, physics: *mut sys::BpxPhysics, baseline: &sys::BpxObjectCounts) {
+    let counts = |app: &mut App| {
+        step(app, 1);
+        let counts = object_counts(physics);
+        (
+            counts.aggregates - baseline.aggregates,
+            counts.shapes - baseline.shapes,
+        )
+    };
+    for i in 0..6 {
+        let root = app.world_mut().spawn(PhysicsAggregate::default()).id();
+        let bodies: Vec<Entity> = (0..10)
+            .map(|_| {
+                app.world_mut()
+                    .spawn((RigidBody::Dynamic, Collider::sphere(0.25), ChildOf(root)))
+                    .id()
+            })
+            .collect();
+        assert_eq!(counts(app), (1, 10));
+        // Alternately release the members first and the aggregate first.
+        if i % 2 == 0 {
+            for body in bodies {
+                app.world_mut().despawn(body);
+            }
+            assert_eq!(counts(app), (1, 0));
+            app.world_mut()
+                .entity_mut(root)
+                .remove::<PhysicsAggregate>();
+            assert_eq!(counts(app), (0, 0));
+            app.world_mut().despawn(root);
+        } else {
+            app.world_mut()
+                .entity_mut(root)
+                .remove::<PhysicsAggregate>();
+            assert_eq!(counts(app), (0, 10));
+            app.world_mut().despawn(root);
+            assert_eq!(counts(app), (0, 0));
+        }
+    }
+    let root = app.world_mut().spawn(PhysicsAggregate::default()).id();
+    app.world_mut()
+        .spawn((RigidBody::Dynamic, Collider::sphere(0.25), ChildOf(root)));
+    assert_eq!(counts(app), (1, 1));
     assert_eq!(stats(app).physx_reports, 0);
 }
 

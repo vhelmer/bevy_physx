@@ -57,7 +57,7 @@ or it is a notable difference from O3DE; **low** means it is useful but optional
 | Meshes | Several materials per triangle mesh or height field; height-field holes | O3DE material slots, per-sample height-field materials | high | 6f (done) |
 | Joints | Collision between jointed bodies; joint force read-back | PhysX `eCOLLISION_ENABLED`, `PxConstraint::getForce` | medium | 6g (done) |
 | Articulations | Joint friction, armature and maximum joint velocity; incoming joint force (O3DE force sensors); mimic joints | O3DE `ArticulationLinkConfiguration`, sensors; PhysX `PxArticulationMimicJoint` | medium | 6g (done) |
-| Characters | Ragdolls, and `PxAggregate` for groups of bodies | O3DE `Ragdoll`, `RagdollComponent` | medium | 6h |
+| Characters | Ragdolls, and `PxAggregate` for groups of bodies | O3DE `Ragdoll`, `RagdollComponent` | medium | 6h (done) |
 | Gameplay | Force regions (directional, point, drag, damping) and wind | O3DE `ForceRegion`, `WindProvider` | medium | 6i |
 
 ## Out of scope for Phase 6
