@@ -1,5 +1,18 @@
 ## Unreleased
 
+### Added
+
+- `ColliderConstructor::ConvexDecomposition`, behind the new optional
+  `convex-decomposition` feature: splits a concave render mesh into convex hulls with
+  V-HACD from `parry3d`, on a background thread, and spawns them as child colliders
+  marked `ConvexDecompositionPart`. Dynamic bodies keep their holes and hollows.
+  `ColliderMesh::convex_decomposition` returns the hulls for offline pipelines
+  ([ADR 0021](docs/adr/0021-convex-decomposition-with-parry.md)).
+
+### Changed
+
+- `ColliderConstructor` is `#[non_exhaustive]` and no longer implements `Eq`.
+
 ## 0.10.0-alpha.2 - Bevy 0.20 - 2026-11-30
 
 This alpha adds Phases 6 and 7 of the [roadmap](docs/roadmap.md): parity with mature

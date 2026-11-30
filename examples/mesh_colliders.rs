@@ -1,5 +1,5 @@
 //! Mesh colliders: convex hulls fall onto a height-field terrain around a static
-//! triangle-mesh ring.
+//! triangle-mesh ring, and dynamic rings keep their hole through convex decomposition.
 
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
@@ -18,7 +18,8 @@ fn main() {
             PhysicsPlugin::default(),
             ExamplePlugin {
                 description: "Convex hulls of cones, cylinders, tetrahedra and frusta fall \
-                              onto a height field and a triangle-mesh torus. R drops more.",
+                              onto a height field and a triangle-mesh torus. The small \
+                              rings are convex decompositions. R drops more.",
                 camera: OrbitCamera::looking_at(Vec3::new(0.0, 1.0, 0.0), 30.0),
             },
         ))
@@ -132,6 +133,26 @@ fn drop_shapes(
                 n as f32 * 0.7,
                 0.0,
             )),
+        ));
+    }
+    // Concave rings: one convex hull would fill the hole, a decomposition keeps it.
+    let ring = meshes.add(Torus::new(0.3, 0.7).mesh().major_resolution(24));
+    for i in 0..4 {
+        let n = *count + i;
+        commands.spawn((
+            RigidBody::Dynamic,
+            ColliderConstructor::ConvexDecomposition(ConvexDecompositionSettings {
+                max_hulls: 16,
+                ..default()
+            }),
+            Mesh3d(ring.clone()),
+            MeshMaterial3d(materials.add(StandardMaterial {
+                base_color: palette(n + 3),
+                perceptual_roughness: 0.6,
+                ..default()
+            })),
+            Transform::from_xyz(i as f32 * 2.0 - 3.0, 12.0, 8.0)
+                .with_rotation(Quat::from_rotation_x(0.4 * i as f32)),
         ));
     }
     *count += 36;

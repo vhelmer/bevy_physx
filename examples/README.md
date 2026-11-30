@@ -18,7 +18,7 @@ cargo run --release --example cube_stacks
 | `fixed_timestep` | Physics driven by Bevy's fixed timestep at a custom rate |
 | `detect_contacts` | Collision events, a sensor and `CollidingEntities` |
 | `raycast` | `PhysicsPickingPlugin` for hover and click, and a batch of rays with `SpatialQuery` |
-| `mesh_colliders` | Convex hulls, a triangle mesh and a height field |
+| `mesh_colliders` | Convex hulls, a triangle mesh, a height field and convex decomposition |
 | `articulation` | A swinging fixed-base chain. Press `R` to extend it. |
 | `test_articulation_drives` | Position and velocity drives on articulated arms |
 | `character_controller` | Capsule movement, steps, wall sliding, a cylinder pillar and pushing crates. Move with WASD and jump with J. |

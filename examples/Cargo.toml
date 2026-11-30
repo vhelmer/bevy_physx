@@ -14,7 +14,7 @@ autoexamples = false
 path = "lib.rs"
 
 [dependencies]
-bevy_physx5 = { path = "../crates/bevy_physx5", features = ["debug-render", "picking"] }
+bevy_physx5 = { path = "../crates/bevy_physx5", features = ["convex-decomposition", "debug-render", "picking"] }
 bevy = { workspace = true, features = ["default"] }
 
 [lints]

@@ -22,10 +22,14 @@ picking = ["bevy/bevy_picking", "bevy/bevy_camera"]
 gpu = ["bevy_physx5_sys/gpu"]
 ## Enables OmniPVD file capture in PhysX debug, checked and profile configurations.
 omni-pvd = ["bevy_physx5_sys/omni-pvd"]
+## Splits concave render meshes into convex hulls with V-HACD
+## (`ColliderConstructor::ConvexDecomposition`), using `parry3d`.
+convex-decomposition = ["dep:parry3d"]
 
 [dependencies]
 bevy_physx5_sys.workspace = true
 bevy = { workspace = true, features = ["std", "bevy_log", "bevy_asset", "bevy_mesh"] }
+parry3d = { version = "0.31.1", default-features = false, features = ["alloc", "dim3", "f32", "std"], optional = true }
 
 [lints]
 workspace = true

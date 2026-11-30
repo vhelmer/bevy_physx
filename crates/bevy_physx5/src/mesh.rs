@@ -127,20 +127,13 @@ impl ColliderMesh {
         else {
             return None;
         };
-        let vertices: Vec<Vec3> = positions.iter().map(|&p| Vec3::from(p)).collect();
         match kind {
-            ColliderMeshKind::ConvexHull => Some(Self::convex_hull(vertices)),
+            ColliderMeshKind::ConvexHull => Some(Self::convex_hull(
+                positions.iter().map(|&p| Vec3::from(p)).collect::<Vec<_>>(),
+            )),
             ColliderMeshKind::Triangles => {
-                if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
-                    return None;
-                }
-                let indices: Vec<u32> = match mesh.indices() {
-                    Some(Indices::U16(i)) => i.iter().map(|&i| u32::from(i)).collect(),
-                    Some(Indices::U32(i)) => i.clone(),
-                    None => (0..vertices.len() as u32).collect(),
-                };
-                let (triangles, _) = indices.as_chunks::<3>();
-                Some(Self::triangles(vertices, triangles.to_vec()))
+                let (vertices, triangles) = mesh_triangles(mesh)?;
+                Some(Self::triangles(vertices, triangles))
             }
             ColliderMeshKind::HeightField => None,
         }
@@ -196,13 +189,20 @@ impl From<CookedColliderMesh> for ColliderMesh {
 
 /// Builds a [`Collider::Mesh`] from the entity's [`Mesh3d`] once the mesh is loaded,
 /// then removes itself. Useful for meshes loaded from glTF files.
-#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Component, Reflect, Debug, Clone, Copy, PartialEq)]
 #[reflect(Component, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ColliderConstructor {
     /// Builds a convex hull from the render mesh's vertices.
     ConvexHull,
     /// Builds a triangle collider from the render mesh's faces.
     Triangles,
+    /// Splits the render mesh into convex hulls with V-HACD, on a background thread,
+    /// and spawns one child collider per hull, marked
+    /// [`ConvexDecompositionPart`](crate::ConvexDecompositionPart). The children join
+    /// the entity's body, so a dynamic body gets a concave compound shape.
+    #[cfg(feature = "convex-decomposition")]
+    ConvexDecomposition(crate::ConvexDecompositionSettings),
 }
 
 /// Builds colliders for the render meshes in an entity's hierarchy, such as a glTF
@@ -564,12 +564,36 @@ pub(crate) fn construct_hierarchy_colliders(
     }
 }
 
+/// The vertices and triangles of a triangle-list render mesh with `Float32x3`
+/// positions.
+fn mesh_triangles(mesh: &Mesh) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return None;
+    };
+    if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+        return None;
+    }
+    let vertices: Vec<Vec3> = positions.iter().map(|&p| Vec3::from(p)).collect();
+    let indices: Vec<u32> = match mesh.indices() {
+        Some(Indices::U16(i)) => i.iter().map(|&i| u32::from(i)).collect(),
+        Some(Indices::U32(i)) => i.clone(),
+        None => (0..vertices.len() as u32).collect(),
+    };
+    let (triangles, _) = indices.as_chunks::<3>();
+    Some((vertices, triangles.to_vec()))
+}
+
 /// Replaces [`ColliderConstructor`]s whose render mesh is loaded with colliders.
 pub(crate) fn construct_colliders(
     mut commands: Commands,
     constructors: Query<(Entity, &ColliderConstructor, &Mesh3d)>,
     meshes: Option<Res<Assets<Mesh>>>,
     mut collider_meshes: ResMut<Assets<ColliderMesh>>,
+    #[cfg(feature = "convex-decomposition")] mut decompositions: ResMut<
+        crate::decomposition::PendingDecompositions,
+    >,
 ) {
     let Some(meshes) = meshes else {
         return;
@@ -581,6 +605,27 @@ pub(crate) fn construct_colliders(
         let kind = match constructor {
             ColliderConstructor::ConvexHull => ColliderMeshKind::ConvexHull,
             ColliderConstructor::Triangles => ColliderMeshKind::Triangles,
+            #[cfg(feature = "convex-decomposition")]
+            ColliderConstructor::ConvexDecomposition(settings) => {
+                commands.entity(entity).remove::<ColliderConstructor>();
+                if let Some((vertices, triangles)) = mesh_triangles(mesh) {
+                    crate::decomposition::start(
+                        &mut decompositions,
+                        entity,
+                        vertices,
+                        triangles,
+                        *settings,
+                    );
+                } else {
+                    let message = "ColliderConstructor::ConvexDecomposition needs a \
+                                   triangle-list mesh with Float32x3 positions";
+                    warn!("{entity}: {message}");
+                    commands.entity(entity).insert(crate::PhysicsError {
+                        message: message.into(),
+                    });
+                }
+                continue;
+            }
         };
         let mut e = commands.entity(entity);
         e.remove::<ColliderConstructor>();

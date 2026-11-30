@@ -700,3 +700,158 @@ fn cooked_meshes_keep_their_material_indices() {
     );
     assert_eq!(cast_down(&mut app, 19.0, 1.0), None, "the hole");
 }
+
+/// A U shape standing on y = 0: a 3 x 1 x 1 base and two 1 x 2 x 1 posts, with a
+/// one-unit gap between the posts above y = 1.
+#[cfg(feature = "convex-decomposition")]
+fn u_shape() -> Mesh {
+    let mut mesh = Mesh::from(Cuboid::new(3.0, 1.0, 1.0)).translated_by(Vec3::Y * 0.5);
+    for x in [-1.0, 1.0] {
+        let post = Mesh::from(Cuboid::new(1.0, 2.0, 1.0)).translated_by(Vec3::new(x, 2.0, 0.0));
+        mesh.merge(&post)
+            .expect("cuboid meshes have the same attributes");
+    }
+    mesh
+}
+
+#[cfg(feature = "convex-decomposition")]
+fn coarse() -> ConvexDecompositionSettings {
+    ConvexDecompositionSettings {
+        resolution: 32,
+        ..default()
+    }
+}
+
+/// Steps until `entity` has decomposition parts with built colliders, or an error.
+#[cfg(feature = "convex-decomposition")]
+fn wait_for_parts(app: &mut App, entity: Entity) -> Vec<Entity> {
+    for _ in 0..5000 {
+        if has::<PhysicsError>(app, entity) {
+            return Vec::new();
+        }
+        let parts: Vec<Entity> = app
+            .world()
+            .get::<Children>(entity)
+            .map(|children| {
+                children
+                    .iter()
+                    .filter(|&c| has::<ConvexDecompositionPart>(app, c))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !parts.is_empty() {
+            wait_for(app, &parts);
+            return parts;
+        }
+        step(app, 1);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!("the decomposition never finished");
+}
+
+#[cfg(feature = "convex-decomposition")]
+#[test]
+fn convex_decomposition_keeps_concave_shapes_open() {
+    let mut app = app();
+    let mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(u_shape());
+    spawn(&mut app, Collider::half_space(Dir3::Y));
+    // A static U: a ball dropped between the posts lands on the base, not on top of
+    // one hull spanning the gap.
+    let cradle = spawn(
+        &mut app,
+        (
+            Mesh3d(mesh.clone()),
+            ColliderConstructor::ConvexDecomposition(coarse()),
+        ),
+    );
+    let parts = wait_for_parts(&mut app, cradle);
+    assert!(parts.len() >= 2, "{} parts", parts.len());
+    assert!(!has::<ColliderConstructor>(&app, cradle));
+    let ball = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.25),
+            Transform::from_xyz(0.0, 4.0, 0.0),
+        ),
+    );
+    step(&mut app, 128);
+    let y = translation(&app, ball).y;
+    assert!((y - 1.25).abs() < 0.1, "{y}");
+
+    // A dynamic U falls as one compound body and stands on its base.
+    let body = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Mesh3d(mesh),
+            ColliderConstructor::ConvexDecomposition(coarse()),
+            Transform::from_xyz(10.0, 2.0, 0.0),
+        ),
+    );
+    let parts = wait_for_parts(&mut app, body);
+    for &part in &parts {
+        assert_eq!(get::<ColliderOf>(&app, part).body(), body);
+    }
+    step(&mut app, 192);
+    let position = translation(&app, body);
+    assert!(position.y.abs() < 0.05, "{position}");
+    assert!(
+        get::<Transform>(&app, body)
+            .rotation
+            .angle_between(Quat::IDENTITY)
+            < 0.05
+    );
+    assert_eq!(stats(&app).physx_reports, 0);
+}
+
+#[cfg(feature = "convex-decomposition")]
+#[test]
+fn convex_decomposition_reports_bad_meshes_and_survives_despawn() {
+    let mut app = app();
+    let flat = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Triangle3d::default());
+    let sheet = spawn(
+        &mut app,
+        (
+            Mesh3d(flat),
+            ColliderConstructor::ConvexDecomposition(coarse()),
+        ),
+    );
+    assert!(wait_for_parts(&mut app, sheet).is_empty());
+    assert!(has::<PhysicsError>(&app, sheet));
+
+    // Despawning the entity while its decomposition runs drops the result.
+    let mesh = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(u_shape());
+    let doomed = spawn(
+        &mut app,
+        (
+            Mesh3d(mesh),
+            ColliderConstructor::ConvexDecomposition(coarse()),
+        ),
+    );
+    step(&mut app, 1);
+    app.world_mut().despawn(doomed);
+    for _ in 0..200 {
+        step(&mut app, 1);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let parts = app
+        .world_mut()
+        .query::<&ConvexDecompositionPart>()
+        .iter(app.world())
+        .count();
+    assert_eq!(parts, 0);
+
+    // The function itself rejects invalid input instead of panicking.
+    let error = ColliderMesh::convex_decomposition(&[Vec3::NAN; 4], &[[0, 1, 2]], &default());
+    assert!(error.is_err());
+}

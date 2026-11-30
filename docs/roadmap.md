@@ -176,18 +176,33 @@ deliberately not planned, and why.
 - **Exit:** each increment has headless tests; the ragdoll example uses soft limits.
 - **Status (2026-11-30): done.** 7a to 7c are done.
 
+## Phase 8: Convex decomposition and GPU deformables
+
+The [review of the Later items](gap-analysis.md#later-items-reviewed-2026-11-30)
+kept these and gives the reasons for everything it dropped. SDF colliders, cloth,
+particles and soft bodies need the PhysX GPU module and a CUDA device. Their GPU tests
+are ignored by default and run with `scripts/test-gpu.sh`; CI tests the error paths
+of CPU scenes.
+
+- **8a.** Convex decomposition with V-HACD from `parry3d`, behind the
+  `convex-decomposition` feature ([ADR 0021](adr/0021-convex-decomposition-with-parry.md)).
+  `ColliderConstructor::ConvexDecomposition` runs on a background thread and spawns
+  one child collider per hull. No FFI.
+- **8b.** GPU-only feature policy (ADR 0022) and SDF triangle-mesh colliders, which
+  can be dynamic in GPU scenes.
+- **8c.** Cloth (`PxDeformableSurface`) from a render mesh, with attachments to
+  bodies or the world and per-frame read-back into the mesh.
+- **8d.** PBD particles (fluid and granular) with read-back of positions.
+- **8e.** Soft bodies (`PxDeformableVolume`) from a render mesh, with an embedded
+  render mesh. It may be cut if it proves out of proportion.
+- **Exit:** each increment has CPU error-path tests in CI, ignored GPU tests with leak
+  checks, and an example.
+- **Status (2026-11-30): in progress.** 8a is done.
+
 ## Later and research
 
-GPU particles (PBD) and deformables, SDF colliders, CUDA–wgpu interop, asynchronous
-scene queries (O3DE `QuerySceneAsyncBatch`; `SpatialQuery` systems already run in
-parallel), multiple scenes, scene query and simulation separation for networking or
-rollback.
-
-From the [gap analysis](gap-analysis.md): material assets shared between colliders,
-force fields that follow a spline, convex decomposition (V-HACD, which needs a
-new dependency) and fitting primitives to meshes, a live PVD connection, origin
-shifting for large worlds, a custom allocator, articulation tendons and
-`PxCustomGeometry`.
+Nothing is planned beyond Phase 8. The [gap analysis](gap-analysis.md#later-items-reviewed-2026-11-30)
+lists what was left out and why.
 
 ## Ongoing policy
 

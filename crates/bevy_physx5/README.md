@@ -9,8 +9,9 @@ queries, pair exclusions, contact modification, mesh colliders with material slo
 and height-field holes, six rigid-body joint types with force read-back,
 reduced-coordinate articulations with mimic joints, aggregates, force fields,
 capsule and box character controllers and four-wheel Vehicle2 vehicles, transform
-interpolation and disabled bodies, with a gizmo debug render (feature `debug-render`)
-and a `bevy_picking` backend (feature `picking`). See the
+interpolation and disabled bodies, with a gizmo debug render (feature `debug-render`),
+a `bevy_picking` backend (feature `picking`) and convex decomposition of concave
+meshes (feature `convex-decomposition`). See the
 [roadmap](https://github.com/vhelmer/bevy_physx/blob/master/docs/roadmap.md).
 For upgrades from `bevy_mod_physx` 0.9, see the
 [migration guide](https://github.com/vhelmer/bevy_physx/blob/master/docs/migration-0.9.md).

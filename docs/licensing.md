@@ -22,6 +22,7 @@
 | Component | License | Obligations |
 |---|---|---|
 | NVIDIA PhysX SDK (vendored in `crates/bevy_physx5_sys/physx`, 5.13.0) | Apache-2.0 (`physx/LICENSE.md`, since 5.9.1/5.11). Some bundled parts have their own terms in `physx/THIRD_PARTY_NOTICES.md` where present. | Keep the license and notice files. Ship them with source and binary distributions. Do not use NVIDIA names for endorsement. Check again on every SDK bump. |
+| `parry3d` (optional dependency behind the `convex-decomposition` feature, [ADR 0021](adr/0021-convex-decomposition-with-parry.md)) | Apache-2.0 (Dimforge) | Linked as a crates.io dependency; no code is copied. Its license ships with the crate. |
 | `physx-rs` (if any code is copied or adapted) | MIT OR Apache-2.0 (Embark Studios) | Keep the copyright header in each adapted file and list the files here. |
 
 When code is adapted from another project, record the source URL and license in the

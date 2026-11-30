@@ -107,6 +107,45 @@ Found while implementing 7c, and left out on purpose:
 Kept in Later: material assets shared between colliders, force fields that follow a
 spline, and cloth and destruction (separate gems in O3DE, deformables here).
 
+## Later items reviewed (2026-11-30)
+
+Every item left in Later was reviewed again after Phase 7, with the same rule: an
+item that would mislead users or cost more than it gives is left out.
+
+Planned as [Phase 8](roadmap.md#phase-8-convex-decomposition-and-gpu-deformables):
+
+- **Convex decomposition** with V-HACD from `parry3d`, behind an optional feature
+  ([ADR 0021](adr/0021-convex-decomposition-with-parry.md)). Concave props on
+  dynamic bodies otherwise lose their holes.
+- **SDF colliders, cloth, PBD particles and soft bodies.** All four work only on the
+  GPU in PhysX 5. They give errors in CPU scenes, never silent fallbacks.
+
+Left out, with the reason:
+
+- **CUDA–wgpu interop** for rendering GPU particles without a copy. wgpu has no stable
+  API to import CUDA memory; a copy through the host is fast enough for the particle
+  counts games use.
+- **A live PVD connection.** NVIDIA replaced PVD with OmniPVD, which we already record
+  to files.
+- **Origin shifting** (`PxScene::shiftOrigin`). Bevy has no floating origin, so the
+  ECS transforms would no longer match the scene. Big Space style plugins need their
+  own design first.
+- **Multiple scenes.** One scene per world covers games; separate worlds (sub-apps)
+  already give separate scenes.
+- **Rollback for networking.** PhysX cannot save and restore solver state, so
+  rollback would never be deterministic. Promising it would mislead.
+- **Asynchronous scene queries.** Queries are read-only and already run in parallel
+  systems.
+- **Articulation tendons.** A niche robotics feature with a large API.
+- **`PxCustomGeometry`.** Its callbacks would run Rust code inside PhysX, which
+  ADR 0002 forbids.
+- **Material assets shared between colliders.** `PhysicsMaterial` is already
+  deduplicated by value; an asset would add a second way to do the same thing.
+- **Force fields along a spline.** Game-specific; `ForceField` with a custom system
+  covers it.
+- **Fitting primitives to meshes** and **a custom allocator.** Little benefit for
+  the effort.
+
 ## Out of scope for Phase 6
 
 These remain in [Later and research](roadmap.md#later-and-research):

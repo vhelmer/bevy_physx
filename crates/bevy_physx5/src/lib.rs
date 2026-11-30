@@ -45,6 +45,8 @@ mod contact_rules;
 mod controller;
 #[cfg(feature = "debug-render")]
 mod debug;
+#[cfg(feature = "convex-decomposition")]
+mod decomposition;
 mod diagnostics;
 mod dynamics;
 mod events;
@@ -79,6 +81,10 @@ pub use controller::{
 };
 #[cfg(feature = "debug-render")]
 pub use debug::{PhysicsDebugLine, PhysicsDebugLines, PhysicsDebugPlugin, PhysicsGizmos};
+#[cfg(feature = "convex-decomposition")]
+pub use decomposition::{
+    ConvexDecompositionError, ConvexDecompositionPart, ConvexDecompositionSettings,
+};
 pub use diagnostics::PhysicsDiagnosticsPlugin;
 pub use dynamics::{
     AngularDamping, AngularInertia, Ccd, CenterOfMass, ComputedMass, ConstantForce, ConstantTorque,
@@ -135,6 +141,8 @@ pub mod prelude {
         SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone, TransformInterpolation, Vehicle,
         VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
     };
+    #[cfg(feature = "convex-decomposition")]
+    pub use crate::{ConvexDecompositionPart, ConvexDecompositionSettings};
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
     #[cfg(feature = "picking")]
@@ -516,6 +524,14 @@ impl Plugin for PhysicsPlugin {
                 mesh::cook_meshes
                     .in_set(PhysicsSystems::Prepare)
                     .before(sync::apply_pending_changes),
+            );
+        #[cfg(feature = "convex-decomposition")]
+        app.register_type::<ConvexDecompositionPart>()
+            .register_type::<ConvexDecompositionSettings>()
+            .init_resource::<decomposition::PendingDecompositions>()
+            .add_systems(
+                PreUpdate,
+                decomposition::finish_decompositions.after(mesh::construct_colliders),
             );
     }
 }
