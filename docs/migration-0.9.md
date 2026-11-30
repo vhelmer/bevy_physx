@@ -11,7 +11,7 @@ Replace `bevy_mod_physx` with the `bevy_physx5` alpha for Bevy 0.20.
 ```toml
 [dependencies]
 bevy = "0.20.1"
-bevy_physx5 = "0.10.0-alpha.1"
+bevy_physx5 = "0.10.0-alpha.2"
 ```
 
 Build with Rust 1.97.1 or later, CMake 3.21 or later, and a C++17 compiler.

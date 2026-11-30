@@ -1,5 +1,12 @@
 ## Unreleased
 
+## 0.10.0-alpha.2 - Bevy 0.20 - 2026-11-30
+
+This alpha adds Phases 6 and 7 of the [roadmap](docs/roadmap.md): parity with mature
+PhysX integrations, and the conveniences Bevy users expect from Avian. The
+[gap analysis](docs/gap-analysis.md) lists what was compared and what is left out on
+purpose. GPU simulation of the new features has not been tested yet.
+
 ### Added
 
  - `TransformInterpolation`: smooths the rendered motion of a body between fixed
@@ -52,20 +59,7 @@
  - `CharacterController::radius` and `cylinder_height` moved into `shape`; use
    `CharacterController::capsule`. `CharacterControllerOutput` is no longer `Copy`
  - `PhysicsPlugin` has two new public fields; construct it with `..default()`
- - bridge ABI 15: shape offsets, solver properties, scene settings, convex-core
-   geometry and `bpx_scene_set_actor_enabled`; joints may connect removed actors
- - bridge ABI 16: triangle indices and barycentric coordinates in hits, any-hit
-   queries, batched sweeps and overlaps, point overlap, closest point and
-   penetration
- - bridge ABI 17: controller hits, box controllers, up direction, minimum move
-   distance and convex companions for cylinders and cones
- - bridge ABI 18: material slots, mesh and height-field material indices, holes and
-   material indices in query hits
- - bridge ABI 19: joint flags and force read-back, articulation axis properties,
-   incoming joint forces, mimic joints and their object count
- - bridge ABI 20: aggregates with growing capacity, and their object count
- - bridge ABI 21: mass property read-back and forces at a point
- - bridge ABI 22: springs on joint limits
+ - the bridge ABI is 22 (was 14), and the `bevy_physx5_sys` bindings changed with it
  - `JointLimit` has a new public field, `spring`; construct it with `JointLimit::new`
  - `ArticulationJoint` and `ArticulationJointState` have new public fields; construct
    them with `..default()`

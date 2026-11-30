@@ -4,7 +4,7 @@ members = ["crates/bevy_physx5", "crates/bevy_physx5_sys", "examples"]
 exclude = ["legacy"]
 
 [workspace.package]
-version = "0.10.0-alpha.1"
+version = "0.10.0-alpha.2"
 edition = "2024"
 rust-version = "1.97.1" # follows Bevy's MSRV
 license = "MIT OR Apache-2.0"
@@ -18,7 +18,7 @@ categories = ["game-development", "simulation"]
 
 [workspace.dependencies]
 # Keep the bridge in lockstep with the plugin during the pre-release series.
-bevy_physx5_sys = { path = "crates/bevy_physx5_sys", version = "=0.10.0-alpha.1" }
+bevy_physx5_sys = { path = "crates/bevy_physx5_sys", version = "=0.10.0-alpha.2" }
 bevy = { version = "0.20.1", default-features = false }
 
 [workspace.lints.rust]

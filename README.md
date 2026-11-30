@@ -23,7 +23,7 @@ Add the alpha to a Bevy 0.20 project. Cargo pulls in the matching FFI crate
 and builds the vendored PhysX SDK using the tools listed below.
 
 ```sh
-cargo add bevy_physx5@0.10.0-alpha.1
+cargo add bevy_physx5@0.10.0-alpha.2
 ```
 
 ## Repository layout
