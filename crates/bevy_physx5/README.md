@@ -19,7 +19,7 @@ For upgrades from `bevy_mod_physx` 0.9, see the
 Add the alpha to a Bevy 0.20 project:
 
 ```sh
-cargo add bevy_physx5@0.10.0-alpha.2
+cargo add bevy_physx5@0.10.0-alpha.3
 ```
 
 The vendored SDK build requires CMake 3.21 or newer and a C++17 compiler

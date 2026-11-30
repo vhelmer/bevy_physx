@@ -1,5 +1,12 @@
 ## Unreleased
 
+## 0.10.0-alpha.3 - Bevy 0.20 - 2026-11-30
+
+This alpha adds Phase 8 of the [roadmap](docs/roadmap.md): convex decomposition, SDF
+colliders for dynamic bodies, and the GPU-only cloth, particles and soft bodies. The
+GPU features and the CUDA suite pass on Linux; native Windows GPU runs are still to
+be checked before `0.10.0`.
+
 ### Added
 
 - `ColliderConstructor::ConvexDecomposition`, behind the new optional
@@ -15,9 +22,9 @@
   is logged once ([ADR 0022](docs/adr/0022-sdf-triangle-meshes.md)). The
   `sdf_colliders` example drops rings over pegs.
 - `Cloth`: simulates a render mesh as cloth on the GPU, with `ClothMaterial`, pins to
-  the world or to bodies (`DeformablePin`, `PinTarget`), self-collision and `CollisionLayers`. The mesh
-  follows the simulation after every step. Cloth needs the `gpu` feature and a CUDA
-  scene; elsewhere the entity gets a `PhysicsError`
+  the world or to bodies (`DeformablePin`, `PinTarget`), self-collision and
+  `CollisionLayers`. The mesh follows the simulation after every step. Cloth needs
+  the `gpu` feature and a CUDA scene; elsewhere the entity gets a `PhysicsError`
   ([ADR 0023](docs/adr/0023-gpu-only-features.md)). The `cloth` example shows a
   tablecloth, a hammock and a curtain on a moving rail.
 - `Particles`: fluid and granular PBD particles on the GPU, which push and carry

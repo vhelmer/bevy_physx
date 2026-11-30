@@ -121,9 +121,9 @@ that milestone reaches its exit criteria. The target design is in
   Public plugin items are documented. The
   [API job](api-compatibility.md) builds the docs and checks both crates against
   release tags. The first tag without a pre-release suffix establishes the
-  automatic semver baseline. `0.10.0-alpha.2` ships Phases 6 and 7; `0.10.0`
-  follows once the GPU path passes on Linux and native Windows and the public
-  API has been reviewed.
+  automatic semver baseline. `0.10.0-alpha.2` ships Phases 6 and 7 and
+  `0.10.0-alpha.3` Phase 8; `0.10.0` follows once the GPU path passes on native
+  Windows as it does on Linux, and the public API has been reviewed.
 
 ## Phase 6: Parity with mature integrations
 
