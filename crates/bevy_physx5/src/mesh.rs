@@ -388,7 +388,8 @@ fn cook(
             // distance field needs the closed surface those repeats break up.
             let welded;
             let (vertices, triangles) = if sdf_spacing > 0.0 {
-                welded = weld(vertices, triangles);
+                let (vertices, triangles, _) = weld(vertices, triangles);
+                welded = (vertices, triangles);
                 (&welded.0[..], &welded.1[..])
             } else {
                 (&vertices[..], &triangles[..])
@@ -663,7 +664,7 @@ pub(crate) fn construct_hierarchy_colliders(
 
 /// The vertices and triangles of a triangle-list render mesh with `Float32x3`
 /// positions.
-fn mesh_triangles(mesh: &Mesh) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
+pub(crate) fn mesh_triangles(mesh: &Mesh) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
     let Some(VertexAttributeValues::Float32x3(positions)) =
         mesh.attribute(Mesh::ATTRIBUTE_POSITION)
     else {
@@ -685,7 +686,11 @@ fn mesh_triangles(mesh: &Mesh) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
 /// Merges vertices closer than a millionth-scale tolerance of the mesh size, keeping the
 /// triangle order. Render meshes repeat positions along normal and UV seams, sometimes
 /// with rounding differences, and a signed distance field needs a closed surface.
-fn weld(vertices: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+/// Also returns the welded index of each input vertex.
+pub(crate) fn weld(
+    vertices: &[Vec3],
+    triangles: &[[u32; 3]],
+) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>) {
     let (min, max) = vertices
         .iter()
         .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &v| {
@@ -718,7 +723,7 @@ fn weld(vertices: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<Vec3>, Vec<[u32; 3]>)
         .iter()
         .map(|t| t.map(|i| remap[i as usize]))
         .collect();
-    (unique, triangles)
+    (unique, triangles, remap)
 }
 
 /// Replaces [`ColliderConstructor`]s whose render mesh is loaded with colliders.

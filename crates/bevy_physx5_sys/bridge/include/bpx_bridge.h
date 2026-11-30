@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 23u
+#define BPX_BRIDGE_ABI_VERSION 24u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -139,6 +139,10 @@ typedef struct BpxObjectCounts {
     /* Mimic joints of all articulations. */
     uint32_t mimic_joints;
     uint32_t aggregates;
+    /* Cloths, their pins and their materials. */
+    uint32_t cloths;
+    uint32_t cloth_pins;
+    uint32_t cloth_materials;
 } BpxObjectCounts;
 
 void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCounts* out_counts);
@@ -1177,6 +1181,58 @@ uint32_t bpx_mesh_max_material_index(const BpxMesh* mesh);
 
 /* Releases the caller's reference. */
 void bpx_mesh_release(BpxMesh* mesh);
+
+/*
+ * Cloth: a deformable surface simulated on the GPU. Cloth exists only in CUDA scenes
+ * of builds with GPU support; elsewhere bpx_cloth_create returns
+ * BPX_ERR_GPU_UNAVAILABLE. Like actors, cloth may only change between steps.
+ */
+typedef struct BpxCloth BpxCloth;
+typedef struct BpxClothPin BpxClothPin;
+
+typedef struct BpxClothDesc {
+    /* World-space vertices; triangles share vertices, so the surface is connected. */
+    const BpxVec3* vertices;
+    uint32_t vertex_count;
+    /* Three vertex indices per triangle. */
+    const uint32_t* indices;
+    uint32_t triangle_count;
+    /* Total mass, spread over the vertices by the area around them. */
+    float mass;
+    /* Resistance to stretching and shearing (Young's modulus) and Poisson's ratio,
+     * in [0, 0.5). */
+    float stretch_stiffness;
+    float poissons_ratio;
+    float friction;
+    /* Collision thickness of the surface. */
+    float thickness;
+    float bending_stiffness;
+    /* Damping of stretching and of bending. */
+    float stretch_damping;
+    float bending_damping;
+    /* Damping of the vertices' velocity. */
+    float linear_damping;
+    uint32_t solver_iterations;
+    bool self_collision;
+    BpxFilter filter;
+} BpxClothDesc;
+
+BpxStatus bpx_cloth_create(BpxScene* scene, const BpxClothDesc* desc, BpxCloth** out_cloth);
+
+/* Pins `count` vertices where they were last read (or created): to `body` in its
+ * local frame, or, if `body` is null, to the world. A pin must be released before its
+ * body. */
+BpxStatus bpx_cloth_pin(BpxCloth* cloth, const uint32_t* vertices, uint32_t count, BpxActor* body,
+                        BpxClothPin** out_pin);
+
+void bpx_cloth_pin_release(BpxClothPin* pin);
+
+/* Copies the vertex positions of the last step from the GPU; `count` must equal the
+ * vertex count of the cloth. */
+BpxStatus bpx_cloth_read_positions(BpxCloth* cloth, BpxVec3* out_positions, uint32_t count);
+
+/* Releases the cloth and any pins it still has. */
+void bpx_cloth_release(BpxCloth* cloth);
 
 #ifdef __cplusplus
 } /* extern "C" */

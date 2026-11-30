@@ -14,12 +14,19 @@
   welded before cooking. In CPU scenes they do not collide with height fields, which
   is logged once ([ADR 0022](docs/adr/0022-sdf-triangle-meshes.md)). The
   `sdf_colliders` example drops rings over pegs.
+- `Cloth`: simulates a render mesh as cloth on the GPU, with `ClothMaterial`, pins to
+  the world or to bodies (`ClothPin`), self-collision and `CollisionLayers`. The mesh
+  follows the simulation after every step. Cloth needs the `gpu` feature and a CUDA
+  scene; elsewhere the entity gets a `PhysicsError`
+  ([ADR 0023](docs/adr/0023-gpu-only-features.md)). The `cloth` example shows a
+  tablecloth, a hammock and a curtain on a moving rail.
 
 ### Changed
 
 - `ColliderConstructor` is `#[non_exhaustive]` and no longer implements `Eq`.
-- The bridge ABI is 23 (was 22): `bpx_cook_triangle_mesh` takes an SDF spacing, and
-  `bpx_mesh_has_sdf` is new.
+- The bridge ABI is 24 (was 22): `bpx_cook_triangle_mesh` takes an SDF spacing;
+  `bpx_mesh_has_sdf` and the `bpx_cloth_*` functions are new, and `BpxObjectCounts`
+  counts cloths, their pins and their materials.
 
 ## 0.10.0-alpha.2 - Bevy 0.20 - 2026-11-30
 

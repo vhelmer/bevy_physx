@@ -441,6 +441,7 @@ fn bridge_end_to_end() {
     check_meshes(physics, scene, material, &baseline);
     check_convex_cores_offsets_and_enabling(scene, material);
     check_controllers(physics, scene, material);
+    check_cloth_needs_gpu(physics, scene);
 
     let errors = drain_errors(physics);
     assert!(errors.is_empty(), "unexpected PhysX errors: {errors:?}");
@@ -1328,6 +1329,49 @@ fn check_meshes(
     assert_eq!(counts.convex_meshes, baseline.convex_meshes);
     assert_eq!(counts.triangle_meshes, baseline.triangle_meshes);
     assert_eq!(counts.height_fields, baseline.height_fields);
+}
+
+/// Cloth needs a CUDA scene; this one simulates on the CPU.
+fn check_cloth_needs_gpu(physics: *mut BpxPhysics, scene: *mut BpxScene) {
+    let v = |x, z| BpxVec3 { x, y: 1.0, z };
+    let vertices = [v(0.0, 0.0), v(1.0, 0.0), v(1.0, 1.0), v(0.0, 1.0)];
+    let indices = [0u32, 1, 2, 0, 2, 3];
+    let mut desc = BpxClothDesc {
+        vertices: vertices.as_ptr(),
+        vertex_count: 4,
+        indices: indices.as_ptr(),
+        triangle_count: 2,
+        mass: 1.0,
+        stretch_stiffness: 1e4,
+        poissons_ratio: 0.3,
+        friction: 0.5,
+        thickness: 0.01,
+        bending_stiffness: 0.0,
+        stretch_damping: 0.0,
+        bending_damping: 0.0,
+        linear_damping: 0.0,
+        solver_iterations: 10,
+        self_collision: false,
+        filter: ALL,
+    };
+    let mut cloth = ptr::null_mut();
+    let mut before = BpxObjectCounts::default();
+    let mut after = BpxObjectCounts::default();
+    // SAFETY: the handles are live; `desc` points to valid arrays; `cloth` is valid.
+    unsafe {
+        bpx_physics_object_counts(physics, &mut before);
+        assert_eq!(
+            bpx_cloth_create(scene, &desc, &mut cloth),
+            BPX_ERR_GPU_UNAVAILABLE
+        );
+        desc.mass = -1.0;
+        let invalid = bpx_cloth_create(scene, &desc, &mut cloth);
+        assert!(invalid == BPX_ERR_INVALID_ARGUMENT || invalid == BPX_ERR_GPU_UNAVAILABLE);
+        bpx_physics_object_counts(physics, &mut after);
+    }
+    assert!(cloth.is_null());
+    assert_eq!(format!("{before:?}"), format!("{after:?}"));
+    assert_eq!(after.cloths, 0);
 }
 
 /// Cylinders and cones, shape offsets, solver properties, and removing an actor from

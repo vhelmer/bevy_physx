@@ -21,6 +21,14 @@ fn app() -> App {
     app
 }
 
+/// Settings for meshes cooked ahead of time: CUDA scenes need the extra GPU data.
+fn cooking(app: &App) -> MeshCookingSettings {
+    MeshCookingSettings {
+        gpu: stats(app).gpu_active,
+        ..default()
+    }
+}
+
 fn spawn(app: &mut App, bundle: impl Bundle) -> Entity {
     app.world_mut().spawn(bundle).id()
 }
@@ -662,7 +670,7 @@ fn material_slots_are_validated() {
 #[test]
 fn cooked_meshes_keep_their_material_indices() {
     let mut app = app();
-    let settings = MeshCookingSettings::default();
+    let settings = cooking(&app);
     let bytes = two_strip_mesh([0, 0, 1, 1])
         .cook(settings)
         .unwrap()
@@ -971,7 +979,7 @@ fn sdf_meshes_come_from_render_meshes_and_cooked_files() {
 
     let bytes = torus(1.0, 0.25)
         .with_sdf(0.05)
-        .cook(MeshCookingSettings::default())
+        .cook(cooking(&app))
         .unwrap()
         .to_bytes();
     // SAFETY: the bytes were just encoded by this build.

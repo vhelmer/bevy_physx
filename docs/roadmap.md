@@ -192,15 +192,16 @@ of CPU scenes.
   ([ADR 0022](adr/0022-sdf-triangle-meshes.md)). Contrary to the PhysX header, they
   also work in CPU scenes, so CI tests them; only height fields do not collide with
   them on the CPU.
-- **8c.** The policy for GPU-only features, and cloth (`PxDeformableSurface`) from a
-  render mesh, with attachments to bodies or the world and per-frame read-back into
-  the mesh.
+- **8c.** The policy for GPU-only features ([ADR 0023](adr/0023-gpu-only-features.md)),
+  and cloth (`PxDeformableSurface`) from a render mesh, with pins to bodies or the
+  world and read-back into the mesh after every step. It also works in Direct GPU
+  scenes.
 - **8d.** PBD particles (fluid and granular) with read-back of positions.
 - **8e.** Soft bodies (`PxDeformableVolume`) from a render mesh, with an embedded
   render mesh. It may be cut if it proves out of proportion.
 - **Exit:** each increment has CPU error-path tests in CI, ignored GPU tests with leak
   checks, and an example.
-- **Status (2026-11-30): in progress.** 8a and 8b are done.
+- **Status (2026-11-30): in progress.** 8a, 8b and 8c are done.
 
 ## Later and research
 

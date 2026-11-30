@@ -40,6 +40,7 @@ mod aggregate;
 mod articulation;
 mod backend;
 mod body;
+mod cloth;
 mod collider;
 mod contact_rules;
 mod controller;
@@ -71,6 +72,7 @@ pub use articulation::{
 };
 pub use backend::{BroadPhase, CookedColliderMesh, MeshCookingError, MeshCookingSettings, Solver};
 pub use body::{AngularVelocity, LinearVelocity, RigidBody, RigidBodyDisabled};
+pub use cloth::{Cloth, ClothMaterial, ClothPin, ClothPinTarget};
 pub use collider::{
     Collider, ColliderDensity, ColliderDisabled, ColliderOf, ColliderOffsets, ExcludeFromQueries,
     PhysicsError, QueryOnly, Sensor,
@@ -122,24 +124,25 @@ pub mod prelude {
         ArticulationDrive, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
         ArticulationJointState, ArticulationLink, ArticulationMimicJoint, BroadPhase, Ccd,
         CenterOfMass, CharacterController, CharacterControllerOutput, CharacterHit, CharacterShape,
-        ClosestPoint, Collider, ColliderConstructor, ColliderConstructorHierarchy, ColliderDensity,
-        ColliderDisabled, ColliderMaterials, ColliderMesh, ColliderMeshKind, ColliderOf,
-        ColliderOffsets, CollidingEntities, CollisionEnded, CollisionEvents, CollisionExclusions,
-        CollisionLayers, CollisionStarted, CombineMode, ComputedMass, ConstantForce,
-        ConstantTorque, ContactFriction, ContactModification, ContactsReported, CookedColliderMesh,
-        D6Axis, D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries,
-        FixedJoint, ForceField, ForceFieldKind, ForceFieldMode, GpuMode, GpuReadback, Gravity,
-        GravityScale, JointBroken, JointCollision, JointForce, JointFriction, JointLimit,
-        JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed,
-        MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed, MeshCookingError,
-        MeshCookingSettings, OneWayContact, Penetration, PhysicsAggregate,
-        PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
-        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
-        PrismaticJoint, QueryFilter, QueryOnly, RayCast, RayHit, ReportContacts, RevoluteDrive,
-        RevoluteJoint, RigidBody, RigidBodyDisabled, Sensor, SensorEntered, SensorExited,
-        ShapeCast, ShapeHit, ShapeOverlap, SleepThreshold, Sleeping, Solver, SolverIterations,
-        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone, TransformInterpolation, Vehicle,
-        VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
+        ClosestPoint, Cloth, ClothMaterial, ClothPin, ClothPinTarget, Collider,
+        ColliderConstructor, ColliderConstructorHierarchy, ColliderDensity, ColliderDisabled,
+        ColliderMaterials, ColliderMesh, ColliderMeshKind, ColliderOf, ColliderOffsets,
+        CollidingEntities, CollisionEnded, CollisionEvents, CollisionExclusions, CollisionLayers,
+        CollisionStarted, CombineMode, ComputedMass, ConstantForce, ConstantTorque,
+        ContactFriction, ContactModification, ContactsReported, CookedColliderMesh, D6Axis,
+        D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries, FixedJoint,
+        ForceField, ForceFieldKind, ForceFieldMode, GpuMode, GpuReadback, Gravity, GravityScale,
+        JointBroken, JointCollision, JointForce, JointFriction, JointLimit, JointSpring, LayerMask,
+        LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxContactImpulse,
+        MaxDepenetrationSpeed, MaxLinearSpeed, MeshCookingError, MeshCookingSettings,
+        OneWayContact, Penetration, PhysicsAggregate, PhysicsDiagnosticsPlugin,
+        PhysicsEntityCommands, PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin,
+        PhysicsSchedule, PhysicsStats, PhysicsSystems, PrismaticJoint, QueryFilter, QueryOnly,
+        RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint, RigidBody,
+        RigidBodyDisabled, Sensor, SensorEntered, SensorExited, ShapeCast, ShapeHit, ShapeOverlap,
+        SleepThreshold, Sleeping, Solver, SolverIterations, SpatialQuery, SpeculativeCcd,
+        SphericalJoint, SwingCone, TransformInterpolation, Vehicle, VehicleControls, VehicleState,
+        VehicleWheel, VehicleWheelState,
     };
     #[cfg(feature = "convex-decomposition")]
     pub use crate::{ConvexDecompositionPart, ConvexDecompositionSettings};
@@ -524,6 +527,21 @@ impl Plugin for PhysicsPlugin {
                 mesh::cook_meshes
                     .in_set(PhysicsSystems::Prepare)
                     .before(sync::apply_pending_changes),
+            );
+        // Cloth waits for `Assets<Mesh>`, which may be added after `finish`.
+        app.register_type::<Cloth>()
+            .register_type::<ClothMaterial>()
+            .register_type::<ClothPin>()
+            .register_type::<ClothPinTarget>()
+            .init_resource::<cloth::Cloths>()
+            .add_systems(
+                PhysicsSchedule,
+                (
+                    cloth::reconcile_cloths
+                        .in_set(PhysicsSystems::Prepare)
+                        .after(joint::reconcile_joints),
+                    cloth::read_cloths.in_set(PhysicsSystems::ReadBackend),
+                ),
             );
         #[cfg(feature = "convex-decomposition")]
         app.register_type::<ConvexDecompositionPart>()

@@ -20,6 +20,7 @@ cargo run --release --example cube_stacks
 | `raycast` | `PhysicsPickingPlugin` for hover and click, and a batch of rays with `SpatialQuery` |
 | `mesh_colliders` | Convex hulls, a triangle mesh, a height field and convex decomposition |
 | `sdf_colliders` | Dynamic triangle meshes with signed distance fields: rings dropped over pegs |
+| `cloth` | GPU cloth: a tablecloth, a hammock catching balls and a curtain on a sliding rail. Press `R` to drop more balls. Needs `--features bevy_physx5/gpu` and an NVIDIA GPU. |
 | `articulation` | A swinging fixed-base chain. Press `R` to extend it. |
 | `test_articulation_drives` | Position and velocity drives on articulated arms |
 | `character_controller` | Capsule movement, steps, wall sliding, a cylinder pillar and pushing crates. Move with WASD and jump with J. |

@@ -153,6 +153,8 @@ Rules:
   its state; `ColliderDisabled` detaches the shape. `QueryOnly` and
   `ExcludeFromQueries` set the shape flags when the shape is built, and only
   simulation shapes add mass (ADR 0017).
+- **Cloth** is a component on a render-mesh entity, not a body: it has no
+  `RigidBody`, mass properties or transform sync. See GPU acceleration.
 - **Scene settings.** `PhysicsPlugin::bounce_threshold` and `PhysicsPlugin::pcm` set
   the bounce threshold velocity and persistent contact manifolds when the scene is
   created.
@@ -316,8 +318,14 @@ holds `Res<PhysicsBackend>`, and systems using it run in parallel with each othe
   and pinned host buffers for packed transfers. PhysX disables sleeping and swept
   CCD, and the bridge limits spatial queries to static shapes. See
   [ADR 0010](adr/0010-direct-gpu-readback.md) for the mode's supported operations.
-- Later research: GPU-only features (particles, deformables, SDF colliders) and
-  CUDA–wgpu interop to render simulation buffers without a host round trip.
+- GPU-only features compile in every build and give a `PhysicsError` in CPU scenes
+  ([ADR 0023](adr/0023-gpu-only-features.md)). **Cloth** (`Cloth` on an entity with
+  `Mesh3d`) welds the render mesh into a simulation mesh, creates a
+  `PxDeformableSurface` in world space and pins vertices with deformable attachments.
+  `ReadBackend` copies the positions from the device and writes them, with smooth
+  normals, into the entity's own copy of the mesh. Pins to a body are released with
+  the body and re-created when it exists again. Particles and soft bodies follow the
+  same pattern (Phase 8).
 
 ## Cross-cutting concerns
 

@@ -20,9 +20,11 @@ use bevy_physx5_sys as sys;
 
 mod aggregate;
 mod articulation;
+mod cloth;
 mod controller;
 mod vehicle;
 pub(crate) use articulation::{ArticulationNode, DesiredArticulation, MimicError};
+pub(crate) use cloth::{ClothParams, ClothPinDesc};
 
 /// Parameters for [`Scene::new`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -547,6 +549,9 @@ pub struct Scene {
     aggregates: EntityHashMap<aggregate::NativeAggregate>,
     /// Set when bodies or desired members change.
     aggregates_dirty: bool,
+    cloths: EntityHashMap<cloth::NativeCloth>,
+    /// Set when cloth pins may be created.
+    cloth_pins_dirty: bool,
     /// Mimic joints to create, or to report as waiting.
     dirty_mimics: EntityHashSet,
     joints: EntityHashMap<Joint>,
@@ -642,6 +647,8 @@ impl Scene {
             mimics: EntityHashMap::default(),
             aggregates: EntityHashMap::default(),
             aggregates_dirty: false,
+            cloths: EntityHashMap::default(),
+            cloth_pins_dirty: false,
             dirty_mimics: EntityHashSet::default(),
             joints: EntityHashMap::default(),
             joints_by_body: EntityHashMap::default(),
@@ -900,6 +907,7 @@ impl Scene {
             self.dirty_joints.extend(joints);
         }
         self.aggregates_dirty |= !self.aggregates.is_empty();
+        self.cloth_pins_dirty |= !self.cloths.is_empty();
         Ok(())
     }
 
@@ -919,6 +927,7 @@ impl Scene {
         };
         self.vehicles.remove(&entity);
         self.forget_aggregate_member(entity);
+        self.release_cloth_pins_of(entity);
         if !body.implicit
             && let Some(joints) = self.joints_by_body.get(&entity)
         {
@@ -2077,12 +2086,13 @@ fn drain<T: Default + Clone>(buffer: &mut Vec<T>, mut copy: impl FnMut(*mut T, u
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        // Release joints, articulations and actors (with their shapes), then the
-        // remaining materials and meshes, the scene, and finally physics.
+        // Release joints, cloths, articulations and actors (with their shapes), then
+        // the remaining materials and meshes, the scene, and finally physics.
         for (_, mut joint) in self.joints.drain() {
             joint.release();
         }
         self.joints_by_body.clear();
+        self.release_all_cloths();
         self.release_all_articulations();
         self.release_all_controllers();
         let bodies: Vec<Entity> = self.bodies.keys().copied().collect();

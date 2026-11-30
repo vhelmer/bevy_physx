@@ -27,7 +27,9 @@ The vendored SDK build requires CMake 3.21 or newer and a C++17 compiler
 
 The optional `gpu` feature builds the PhysX GPU module with the CUDA toolkit.
 Set `PhysicsPlugin { gpu_mode: GpuMode::Auto, ..default() }` to prefer CUDA with
-CPU fallback. `PhysicsStats::gpu_active` reports the selected backend.
+CPU fallback. `PhysicsStats::gpu_active` reports the selected backend. `Cloth`
+simulates a render mesh as cloth and works only in such GPU scenes; elsewhere the
+entity gets a `PhysicsError`.
 
 For large scenes of awake rigid bodies, set `gpu_readback: GpuReadback::Direct`
 on that plugin. `PhysicsStats::direct_gpu_active` confirms that PhysX selected
@@ -48,7 +50,7 @@ cargo bench -p bevy_physx5 --features gpu --bench sync -- --gpu
 ```
 
 The script tests CPU fallback and required-mode startup with an intentionally
-missing module, then runs the standard CUDA integration suite and Direct GPU
+missing module, then runs the standard CUDA integration suite, the Direct GPU and the cloth
 tests. Use `scripts/test-gpu.sh --fallback-only` on a host with a toolkit and
 without a working CUDA device. Leave `PHYSX5_GPU_LIBRARY` unset to verify
 automatic module discovery, or set it to the absolute path of the matching

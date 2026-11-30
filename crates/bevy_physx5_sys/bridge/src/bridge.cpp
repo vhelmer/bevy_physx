@@ -30,6 +30,8 @@
 #include <string>
 
 #include "direct_gpu.h"
+#include "extensions/PxCudaHelpersExt.h"
+#include "extensions/PxDeformableSurfaceExt.h"
 #endif
 
 using namespace physx;
@@ -348,9 +350,15 @@ private:
     }
 };
 
+// Moving objects that respond to contacts: dynamic bodies and deformables.
 bool isDynamic(PxFilterObjectAttributes attributes) {
-    return PxGetFilterObjectType(attributes) == PxFilterObjectType::eRIGID_DYNAMIC &&
-           !PxFilterObjectIsKinematic(attributes);
+    switch (PxGetFilterObjectType(attributes)) {
+        case PxFilterObjectType::eRIGID_DYNAMIC: return !PxFilterObjectIsKinematic(attributes);
+        case PxFilterObjectType::eDEFORMABLE_SURFACE:
+        case PxFilterObjectType::eDEFORMABLE_VOLUME:
+        case PxFilterObjectType::ePARTICLESYSTEM: return true;
+        default: return false;
+    }
 }
 
 bool layersInteract(const PxFilterData& a, const PxFilterData& b) {
@@ -400,6 +408,9 @@ PxFilterFlags filterShader(PxFilterObjectAttributes attributes0, PxFilterData da
 std::mutex gPhysicsMutex;
 // Live mimic joints; PxPhysics cannot enumerate articulations to count them.
 std::atomic<uint32_t> gMimicJoints{0};
+// Live cloths and cloth pins, which PxPhysics does not count.
+std::atomic<uint32_t> gCloths{0};
+std::atomic<uint32_t> gClothPins{0};
 BpxPhysics* gPhysics = nullptr;
 char gControllerProxy;
 
@@ -747,6 +758,9 @@ extern "C" void bpx_physics_object_counts(const BpxPhysics* physics, BpxObjectCo
     out_counts->articulations = p.getNbArticulations();
     out_counts->mimic_joints = gMimicJoints.load(std::memory_order_relaxed);
     out_counts->aggregates = p.getNbAggregates();
+    out_counts->cloths = gCloths.load(std::memory_order_relaxed);
+    out_counts->cloth_pins = gClothPins.load(std::memory_order_relaxed);
+    out_counts->cloth_materials = p.getNbDeformableSurfaceMaterials();
 }
 
 extern "C" bool bpx_physics_pop_error(BpxPhysics* physics, BpxErrorReport* out_report) {
@@ -3364,3 +3378,219 @@ extern "C" void bpx_mesh_release(BpxMesh* mesh) {
         field->release();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Cloth
+// ---------------------------------------------------------------------------
+
+#if PX_SUPPORT_GPU_PHYSX
+struct BpxClothPin {
+    BpxCloth* cloth = nullptr;
+    PxDeformableAttachment* attachment = nullptr;
+};
+
+struct BpxCloth {
+    BpxScene* scene = nullptr;
+    PxDeformableSurface* surface = nullptr;
+    PxDeformableSurfaceMaterial* material = nullptr;
+    PxTriangleMesh* mesh = nullptr;
+    PxU32 vertexCount = 0;
+    // Pinned host mirrors. `positions` holds the positions last read from the GPU.
+    PxVec4* positions = nullptr;
+    PxVec4* velocities = nullptr;
+    PxVec4* restPositions = nullptr;
+    std::vector<BpxClothPin*> pins;
+};
+
+namespace {
+bool validClothDesc(const BpxClothDesc& d) {
+    const auto nonNegative = [](float v) { return std::isfinite(v) && v >= 0.0f; };
+    if (d.vertex_count < 3 || d.triangle_count == 0 || d.indices == nullptr || d.vertex_count > 0x000fffff ||
+        !validPoints(d.vertices, d.vertex_count)) {
+        return false;
+    }
+    for (uint64_t i = 0; i < uint64_t{d.triangle_count} * 3; ++i) {
+        if (d.indices[i] >= d.vertex_count) return false;
+    }
+    return isPositive(d.mass) && isPositive(d.stretch_stiffness) && nonNegative(d.poissons_ratio) &&
+           d.poissons_ratio < 0.5f && nonNegative(d.friction) && isPositive(d.thickness) &&
+           nonNegative(d.bending_stiffness) && nonNegative(d.stretch_damping) && nonNegative(d.bending_damping) &&
+           nonNegative(d.linear_damping) && d.solver_iterations >= 1 && d.solver_iterations <= 255;
+}
+
+// Releases whatever parts of `cloth` exist, then the cloth itself.
+void destroyCloth(BpxCloth* cloth) {
+    for (BpxClothPin* pin : cloth->pins) {
+        pin->attachment->release();
+        delete pin;
+        gClothPins.fetch_sub(1, std::memory_order_relaxed);
+    }
+    // The actor releases its exclusive shape, which holds the mesh and material.
+    if (cloth->surface != nullptr) cloth->surface->release();
+    if (cloth->material != nullptr) cloth->material->release();
+    if (cloth->mesh != nullptr) cloth->mesh->release();
+    PxCudaContextManager& cuda = *cloth->scene->cuda;
+    if (cloth->positions != nullptr) PX_EXT_PINNED_MEMORY_FREE(cuda, cloth->positions);
+    if (cloth->velocities != nullptr) PX_EXT_PINNED_MEMORY_FREE(cuda, cloth->velocities);
+    if (cloth->restPositions != nullptr) PX_EXT_PINNED_MEMORY_FREE(cuda, cloth->restPositions);
+    delete cloth;
+}
+}  // namespace
+
+extern "C" BpxStatus bpx_cloth_create(BpxScene* scene, const BpxClothDesc* desc, BpxCloth** out_cloth) {
+    if (scene == nullptr || desc == nullptr || out_cloth == nullptr || !validClothDesc(*desc)) {
+        return BPX_ERR_INVALID_ARGUMENT;
+    }
+    if (scene->cuda == nullptr || !bpx_scene_uses_gpu(scene)) return BPX_ERR_GPU_UNAVAILABLE;
+    PxPhysics& physics = *scene->owner->physics;
+
+    BpxCloth* cloth = new (std::nothrow) BpxCloth();
+    if (cloth == nullptr) return BPX_ERR_CREATION_FAILED;
+    cloth->scene = scene;
+    cloth->vertexCount = desc->vertex_count;
+
+    // Cleaning would merge, drop or reorder vertices; the caller's indices must stay
+    // valid, so the vertices are kept exactly as given.
+    PxTriangleMeshDesc meshDesc;
+    meshDesc.points.count = desc->vertex_count;
+    meshDesc.points.stride = sizeof(BpxVec3);
+    meshDesc.points.data = desc->vertices;
+    meshDesc.triangles.count = desc->triangle_count;
+    meshDesc.triangles.stride = 3 * sizeof(uint32_t);
+    meshDesc.triangles.data = desc->indices;
+    PxCookingParams params = cookingParams(*scene->owner, true);
+    params.meshPreprocessParams |= PxMeshPreprocessingFlag::eDISABLE_CLEAN_MESH;
+    cloth->mesh = PxCreateTriangleMesh(params, meshDesc, physics.getPhysicsInsertionCallback());
+    if (cloth->mesh == nullptr || cloth->mesh->getNbVertices() != desc->vertex_count) {
+        destroyCloth(cloth);
+        return BPX_ERR_CREATION_FAILED;
+    }
+
+    cloth->material = physics.createDeformableSurfaceMaterial(
+        desc->stretch_stiffness, desc->poissons_ratio, desc->friction, desc->thickness, desc->bending_stiffness,
+        desc->stretch_damping, desc->bending_damping);
+    cloth->surface = physics.createDeformableSurface(*scene->cuda);
+    if (cloth->material == nullptr || cloth->surface == nullptr) {
+        destroyCloth(cloth);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    PxShape* shape = physics.createShape(PxTriangleMeshGeometry(cloth->mesh), *cloth->material, true,
+                                         PxShapeFlag::eSIMULATION_SHAPE | PxShapeFlag::eVISUALIZATION);
+    if (shape == nullptr) {
+        destroyCloth(cloth);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    shape->setSimulationFilterData(toFilterData(desc->filter, 0));
+    const bool attached = cloth->surface->attachShape(*shape);
+    // The surface holds its own reference when attached.
+    shape->release();
+    if (!attached) {
+        destroyCloth(cloth);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    cloth->surface->setDeformableBodyFlag(PxDeformableBodyFlag::eDISABLE_SELF_COLLISION, !desc->self_collision);
+    cloth->surface->setSolverIterationCounts(desc->solver_iterations);
+    cloth->surface->setLinearDamping(desc->linear_damping);
+    if (!scene->scene->addActor(*cloth->surface)) {
+        destroyCloth(cloth);
+        return BPX_ERR_CREATION_FAILED;
+    }
+
+    const PxVec3* vertices = reinterpret_cast<const PxVec3*>(desc->vertices);
+    PxDeformableSurfaceExt::allocateAndInitializeHostMirror(*cloth->surface, vertices, nullptr, nullptr, desc->mass,
+                                                            PxTransform(PxIdentity), scene->cuda, cloth->positions,
+                                                            cloth->velocities, cloth->restPositions);
+    if (cloth->positions == nullptr || cloth->velocities == nullptr || cloth->restPositions == nullptr) {
+        destroyCloth(cloth);
+        return BPX_ERR_CREATION_FAILED;
+    }
+    PxDeformableSurfaceExt::distributeMassToVertices(*cloth->surface, desc->mass, cloth->positions);
+    PxDeformableSurfaceExt::copyToDevice(*cloth->surface, PxDeformableSurfaceDataFlag::eALL, cloth->vertexCount,
+                                         cloth->positions, cloth->velocities, cloth->restPositions);
+
+    gCloths.fetch_add(1, std::memory_order_relaxed);
+    *out_cloth = cloth;
+    return BPX_OK;
+}
+
+extern "C" BpxStatus bpx_cloth_pin(BpxCloth* cloth, const uint32_t* vertices, uint32_t count, BpxActor* body,
+                                   BpxClothPin** out_pin) {
+    if (cloth == nullptr || vertices == nullptr || count == 0 || out_pin == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    std::vector<PxVec4> points(count);
+    const PxTransform frame = body != nullptr ? px(body)->getGlobalPose() : PxTransform(PxIdentity);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (vertices[i] >= cloth->vertexCount) return BPX_ERR_INVALID_ARGUMENT;
+        const PxVec3 local = frame.transformInv(cloth->positions[vertices[i]].getXYZ());
+        points[i] = PxVec4(local, 0.0f);
+    }
+
+    PxDeformableAttachmentData data;
+    data.actor[0] = cloth->surface;
+    data.type[0] = PxDeformableAttachmentTargetType::eVERTEX;
+    data.indices[0].data = vertices;
+    data.indices[0].count = count;
+    data.indices[0].stride = sizeof(uint32_t);
+    data.actor[1] = body != nullptr ? px(body) : nullptr;
+    data.type[1] = body != nullptr ? PxDeformableAttachmentTargetType::eRIGID : PxDeformableAttachmentTargetType::eWORLD;
+    data.coords[1].data = points.data();
+    data.coords[1].count = count;
+    data.coords[1].stride = sizeof(PxVec4);
+
+    BpxClothPin* pin = new (std::nothrow) BpxClothPin();
+    if (pin == nullptr) return BPX_ERR_CREATION_FAILED;
+    pin->cloth = cloth;
+    pin->attachment = cloth->scene->owner->physics->createDeformableAttachment(data);
+    if (pin->attachment == nullptr) {
+        delete pin;
+        return BPX_ERR_CREATION_FAILED;
+    }
+    cloth->pins.push_back(pin);
+    gClothPins.fetch_add(1, std::memory_order_relaxed);
+    *out_pin = pin;
+    return BPX_OK;
+}
+
+extern "C" void bpx_cloth_pin_release(BpxClothPin* pin) {
+    if (pin == nullptr) return;
+    auto& pins = pin->cloth->pins;
+    pins.erase(std::remove(pins.begin(), pins.end(), pin), pins.end());
+    pin->attachment->release();
+    delete pin;
+    gClothPins.fetch_sub(1, std::memory_order_relaxed);
+}
+
+extern "C" BpxStatus bpx_cloth_read_positions(BpxCloth* cloth, BpxVec3* out_positions, uint32_t count) {
+    if (cloth == nullptr || out_positions == nullptr || count != cloth->vertexCount) return BPX_ERR_INVALID_ARGUMENT;
+    PxCudaContextManager& manager = *cloth->scene->cuda;
+    {
+        PxScopedCudaLock lock(manager);
+        const PxCUresult result = manager.getCudaContext()->memcpyDtoH(
+            cloth->positions, reinterpret_cast<CUdeviceptr>(cloth->surface->getPositionInvMassBufferD()),
+            sizeof(PxVec4) * count);
+        if (result != 0) return BPX_ERR_GPU_TRANSFER;
+    }
+    for (uint32_t i = 0; i < count; ++i) out_positions[i] = fromPx(cloth->positions[i].getXYZ());
+    return BPX_OK;
+}
+
+extern "C" void bpx_cloth_release(BpxCloth* cloth) {
+    if (cloth == nullptr) return;
+    destroyCloth(cloth);
+    gCloths.fetch_sub(1, std::memory_order_relaxed);
+}
+#else
+extern "C" BpxStatus bpx_cloth_create(BpxScene* scene, const BpxClothDesc* desc, BpxCloth** out_cloth) {
+    if (scene == nullptr || desc == nullptr || out_cloth == nullptr) return BPX_ERR_INVALID_ARGUMENT;
+    return BPX_ERR_GPU_UNAVAILABLE;
+}
+
+extern "C" BpxStatus bpx_cloth_pin(BpxCloth*, const uint32_t*, uint32_t, BpxActor*, BpxClothPin**) {
+    return BPX_ERR_INVALID_ARGUMENT;
+}
+
+extern "C" void bpx_cloth_pin_release(BpxClothPin*) {}
+
+extern "C" BpxStatus bpx_cloth_read_positions(BpxCloth*, BpxVec3*, uint32_t) { return BPX_ERR_INVALID_ARGUMENT; }
+
+extern "C" void bpx_cloth_release(BpxCloth*) {}
+#endif
