@@ -48,6 +48,7 @@ mod debug;
 mod diagnostics;
 mod dynamics;
 mod events;
+mod force_field;
 mod interpolation;
 mod joint;
 mod layers;
@@ -89,6 +90,7 @@ pub use events::{
     CollidingEntities, CollisionEnded, CollisionEvents, CollisionStarted, ContactPoint,
     ContactsReported, ReportContacts, SensorEntered, SensorExited,
 };
+pub use force_field::{ForceField, ForceFieldKind, ForceFieldMode};
 pub use interpolation::TransformInterpolation;
 pub use joint::{
     D6Axis, D6Drive, D6Joint, D6Motion, DistanceJoint, FixedJoint, JointBroken, JointCollision,
@@ -119,18 +121,19 @@ pub mod prelude {
         CollidingEntities, CollisionEnded, CollisionEvents, CollisionExclusions, CollisionLayers,
         CollisionStarted, CombineMode, ConstantForce, ConstantTorque, ContactFriction,
         ContactModification, ContactsReported, CookedColliderMesh, D6Axis, D6Drive, D6Joint,
-        D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries, FixedJoint, GpuMode,
-        GpuReadback, Gravity, GravityScale, JointBroken, JointCollision, JointForce, JointFriction,
-        JointLimit, JointSpring, LayerMask, LinearDamping, LinearVelocity, LockedAxes, Mass,
-        MaxAngularSpeed, MaxContactImpulse, MaxDepenetrationSpeed, MaxLinearSpeed,
-        MeshCookingError, MeshCookingSettings, OneWayContact, Penetration, PhysicsAggregate,
-        PhysicsDiagnosticsPlugin, PhysicsEntityCommands, PhysicsError, PhysicsLayer,
-        PhysicsMaterial, PhysicsPlugin, PhysicsSchedule, PhysicsStats, PhysicsSystems,
-        PrismaticJoint, QueryFilter, QueryOnly, RayCast, RayHit, ReportContacts, RevoluteDrive,
-        RevoluteJoint, RigidBody, RigidBodyDisabled, Sensor, SensorEntered, SensorExited,
-        ShapeCast, ShapeHit, ShapeOverlap, SleepThreshold, Sleeping, Solver, SolverIterations,
-        SpatialQuery, SpeculativeCcd, SphericalJoint, SwingCone, TransformInterpolation, Vehicle,
-        VehicleControls, VehicleState, VehicleWheel, VehicleWheelState,
+        D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries, FixedJoint, ForceField,
+        ForceFieldKind, ForceFieldMode, GpuMode, GpuReadback, Gravity, GravityScale, JointBroken,
+        JointCollision, JointForce, JointFriction, JointLimit, JointSpring, LayerMask,
+        LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxContactImpulse,
+        MaxDepenetrationSpeed, MaxLinearSpeed, MeshCookingError, MeshCookingSettings,
+        OneWayContact, Penetration, PhysicsAggregate, PhysicsDiagnosticsPlugin,
+        PhysicsEntityCommands, PhysicsError, PhysicsLayer, PhysicsMaterial, PhysicsPlugin,
+        PhysicsSchedule, PhysicsStats, PhysicsSystems, PrismaticJoint, QueryFilter, QueryOnly,
+        RayCast, RayHit, ReportContacts, RevoluteDrive, RevoluteJoint, RigidBody,
+        RigidBodyDisabled, Sensor, SensorEntered, SensorExited, ShapeCast, ShapeHit, ShapeOverlap,
+        SleepThreshold, Sleeping, Solver, SolverIterations, SpatialQuery, SpeculativeCcd,
+        SphericalJoint, SwingCone, TransformInterpolation, Vehicle, VehicleControls, VehicleState,
+        VehicleWheel, VehicleWheelState,
     };
     #[cfg(feature = "debug-render")]
     pub use crate::{PhysicsDebugPlugin, PhysicsGizmos};
@@ -326,6 +329,7 @@ impl Plugin for PhysicsPlugin {
             .register_type::<ArticulationJointState>()
             .register_type::<ArticulationMimicJoint>()
             .register_type::<PhysicsAggregate>()
+            .register_type::<ForceField>()
             .register_type::<PhysicsStats>()
             .register_type::<DefaultMaterial>()
             .register_type::<RigidBody>()
@@ -459,6 +463,7 @@ impl Plugin for PhysicsPlugin {
                     sync::write_user_changes,
                     articulation::write_articulation_drives,
                     sync::write_forces,
+                    force_field::apply_force_fields,
                     controller::write_moves,
                     vehicle::write_forces,
                 )

@@ -58,7 +58,7 @@ or it is a notable difference from O3DE; **low** means it is useful but optional
 | Joints | Collision between jointed bodies; joint force read-back | PhysX `eCOLLISION_ENABLED`, `PxConstraint::getForce` | medium | 6g (done) |
 | Articulations | Joint friction, armature and maximum joint velocity; incoming joint force (O3DE force sensors); mimic joints | O3DE `ArticulationLinkConfiguration`, sensors; PhysX `PxArticulationMimicJoint` | medium | 6g (done) |
 | Characters | Ragdolls, and `PxAggregate` for groups of bodies | O3DE `Ragdoll`, `RagdollComponent` | medium | 6h (done) |
-| Gameplay | Force regions (directional, point, drag, damping) and wind | O3DE `ForceRegion`, `WindProvider` | medium | 6i |
+| Gameplay | Force regions (directional, point, drag, damping) and wind | O3DE `ForceRegion`, `WindProvider` | medium | 6i (done; wind is a large directional field) |
 
 ## Out of scope for Phase 6
 

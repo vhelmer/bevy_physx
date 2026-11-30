@@ -87,3 +87,7 @@ path = "contact_rules.rs"
 [[example]]
 name = "ragdoll"
 path = "ragdoll.rs"
+
+[[example]]
+name = "force_fields"
+path = "force_fields.rs"

@@ -7,7 +7,7 @@ primitive and compound colliders, materials, mass, velocities, damping, forces a
 impulses, CCD, sleep and scale, collision layers, sensors, collision events, spatial
 queries, pair exclusions, contact modification, mesh colliders with material slots
 and height-field holes, six rigid-body joint types with force read-back,
-reduced-coordinate articulations with mimic joints, aggregates,
+reduced-coordinate articulations with mimic joints, aggregates, force fields,
 capsule and box character controllers and four-wheel Vehicle2 vehicles, transform
 interpolation and disabled bodies, with a gizmo debug render (feature `debug-render`)
 and a `bevy_picking` backend (feature `picking`). See the

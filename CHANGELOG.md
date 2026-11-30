@@ -23,6 +23,8 @@
    (`ColliderMesh::with_material_indices`), `ColliderMaterials` slots that they
    select, height-field holes (`ColliderMesh::HOLE`), and `material_index` in
    `RayHit` and `ShapeHit`
+ - `ForceField` on a sensor pushes the dynamic bodies inside it with a directional,
+   point, drag or damping field, and the `force_fields` example shows them
  - `PhysicsAggregate` puts the bodies of a hierarchy into one PhysX aggregate, with or
    without collisions between them, and the `ragdoll` example uses it
  - `JointCollision` lets the bodies of a joint collide, and `JointForce` reports the
