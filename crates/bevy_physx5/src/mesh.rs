@@ -31,6 +31,8 @@ pub struct ColliderMesh {
     data: MeshData,
     /// Material indices: one per triangle or height-field cell, or none.
     materials: Vec<u16>,
+    /// The cell size of the signed distance field to cook, if any.
+    sdf: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -57,7 +59,8 @@ enum MeshData {
 pub enum ColliderMeshKind {
     /// The convex hull of the points: cheap, and allowed on every body.
     ConvexHull,
-    /// The exact triangles, hollow inside. Only for static and kinematic bodies.
+    /// The exact triangles, hollow inside. Only for static and kinematic bodies, unless
+    /// cooked with a signed distance field ([`ColliderMesh::with_sdf`]).
     Triangles,
     /// A grid of heights. Only for static and kinematic bodies.
     HeightField,
@@ -72,6 +75,7 @@ impl ColliderMesh {
                 points: points.into(),
             },
             materials: Vec::new(),
+            sdf: None,
         }
     }
 
@@ -84,6 +88,7 @@ impl ColliderMesh {
                 triangles: triangles.into(),
             },
             materials: Vec::new(),
+            sdf: None,
         }
     }
 
@@ -99,7 +104,27 @@ impl ColliderMesh {
                 size,
             },
             materials: Vec::new(),
+            sdf: None,
         }
+    }
+
+    /// The largest number of signed-distance-field cells along any axis of a mesh's
+    /// bounds; see [`with_sdf`](Self::with_sdf).
+    pub const MAX_SDF_CELLS: u32 = bevy_physx5_sys::BPX_SDF_MAX_CELLS;
+
+    /// Also cooks a signed distance field (SDF) for a triangle mesh, with cubic cells
+    /// of size `spacing` in the mesh's own units. Dynamic bodies may then use the
+    /// mesh, which collides as a solid: concave props, containers and gears keep their
+    /// shape instead of becoming convex hulls. Works in CPU and GPU scenes.
+    ///
+    /// The mesh must be closed. A smaller spacing follows fine details more closely,
+    /// takes longer to cook and uses more memory; at most
+    /// [`MAX_SDF_CELLS`](Self::MAX_SDF_CELLS) cells fit along any axis of the mesh's
+    /// bounds. SDF meshes take no material indices and cannot be query shapes. Has no
+    /// effect on other kinds of mesh, which report an error when cooked.
+    pub fn with_sdf(mut self, spacing: f32) -> Self {
+        self.sdf = Some(spacing);
+        self
     }
 
     /// Marks a height-field cell in [`with_material_indices`](Self::with_material_indices)
@@ -163,7 +188,9 @@ impl ColliderMesh {
             return Err(MeshCookingError::InvalidSettings);
         }
         let tolerances = settings.tolerances();
-        if let MeshData::Cooked(cooked) = &self.data {
+        if let MeshData::Cooked(cooked) = &self.data
+            && self.sdf.is_none()
+        {
             cooked.data_for(tolerances, settings.gpu)?;
             return Ok(cooked.clone());
         }
@@ -172,9 +199,15 @@ impl ColliderMesh {
                 "cannot initialize PhysX for mesh cooking: {error}"
             ))
         })?;
-        cook(&physics, &self.data, &self.materials, settings.gpu)
-            .map(|cooked| CookedColliderMesh::new(cooked, settings))
-            .map_err(MeshCookingError::CookingFailed)
+        cook(
+            &physics,
+            &self.data,
+            &self.materials,
+            self.sdf,
+            settings.gpu,
+        )
+        .map(|cooked| CookedColliderMesh::new(cooked, settings))
+        .map_err(MeshCookingError::CookingFailed)
     }
 }
 
@@ -183,6 +216,7 @@ impl From<CookedColliderMesh> for ColliderMesh {
         Self {
             data: MeshData::Cooked(cooked),
             materials: Vec::new(),
+            sdf: None,
         }
     }
 }
@@ -197,6 +231,13 @@ pub enum ColliderConstructor {
     ConvexHull,
     /// Builds a triangle collider from the render mesh's faces.
     Triangles,
+    /// Builds a triangle collider with a signed distance field of the given cell size,
+    /// which dynamic bodies may have; see [`ColliderMesh::with_sdf`]. The render mesh
+    /// must be closed.
+    SdfTriangles {
+        /// The cell size, in the render mesh's units.
+        spacing: f32,
+    },
     /// Splits the render mesh into convex hulls with V-HACD, on a background thread,
     /// and spawns one child collider per hull, marked
     /// [`ConvexDecompositionPart`](crate::ConvexDecompositionPart). The children join
@@ -213,8 +254,10 @@ pub enum ColliderConstructor {
 /// the mesh entity and then its ancestors up to this entity, because glTF puts node
 /// names on the parents of the mesh entities. Without a match, `constructor` applies;
 /// `None` in either place builds no collider. Meshes under a dynamic body get a convex
-/// hull where a triangle collider was asked for, because dynamic bodies cannot have
-/// triangle meshes. The nearest such component above a mesh decides for it.
+/// hull where [`ColliderConstructor::Triangles`] was asked for, because dynamic bodies
+/// cannot have triangle meshes without a signed distance field;
+/// [`ColliderConstructor::SdfTriangles`] keeps the triangles. The nearest such
+/// component above a mesh decides for it.
 ///
 /// The component stays on the entity, so meshes spawned below it later, for example
 /// when a scene finishes loading, get colliders too. Remove it to stop that. Changing
@@ -260,12 +303,18 @@ fn cook(
     physics: &Physics,
     data: &MeshData,
     materials: &[u16],
+    sdf: Option<f32>,
     gpu: bool,
 ) -> Result<CookedMesh, String> {
     let finite = |points: &[Vec3]| points.iter().all(|p| p.is_finite());
     match data {
         MeshData::ConvexHull { .. } | MeshData::Cooked(_) if !materials.is_empty() => {
             Err("only triangle meshes and height fields take material indices".into())
+        }
+        MeshData::ConvexHull { .. } | MeshData::HeightField { .. } | MeshData::Cooked(_)
+            if sdf.is_some() =>
+        {
+            Err("only triangle meshes take a signed distance field".into())
         }
         MeshData::ConvexHull { points } => {
             if points.len() < 4 || !finite(points) {
@@ -308,8 +357,44 @@ fn cook(
             if materials.contains(&ColliderMesh::HOLE) {
                 return Err("only height fields have holes".into());
             }
+            let sdf_spacing = match sdf {
+                None => 0.0,
+                Some(spacing) => {
+                    if !(spacing.is_finite() && spacing > 0.0) {
+                        return Err(format!("the SDF spacing must be positive, got {spacing}"));
+                    }
+                    if !materials.is_empty() {
+                        return Err("meshes with a signed distance field take no material \
+                                    indices"
+                            .into());
+                    }
+                    let (min, max) = vertices
+                        .iter()
+                        .fold((Vec3::MAX, Vec3::MIN), |(min, max), &v| {
+                            (min.min(v), max.max(v))
+                        });
+                    let cells = ((max - min) / spacing).max_element();
+                    if cells > ColliderMesh::MAX_SDF_CELLS as f32 {
+                        return Err(format!(
+                            "the SDF spacing {spacing} needs {cells:.0} cells across the \
+                             mesh; at most {} are allowed",
+                            ColliderMesh::MAX_SDF_CELLS
+                        ));
+                    }
+                    spacing
+                }
+            };
+            // Render meshes repeat positions along seams of normals and UVs. A signed
+            // distance field needs the closed surface those repeats break up.
+            let welded;
+            let (vertices, triangles) = if sdf_spacing > 0.0 {
+                welded = weld(vertices, triangles);
+                (&welded.0[..], &welded.1[..])
+            } else {
+                (&vertices[..], &triangles[..])
+            };
             physics
-                .cook_triangles(vertices, triangles, materials, gpu)
+                .cook_triangles(vertices, triangles, materials, sdf_spacing, gpu)
                 .map(CookedMesh::Triangles)
                 .map_err(|e| format!("cannot cook the triangle mesh: {e}"))
         }
@@ -425,7 +510,16 @@ fn create_mesh(
 ) -> Result<(), String> {
     scene
         .create_mesh(id, data)
-        .map_err(|e| format!("PhysX cannot create the mesh: {e}"))
+        .map_err(|e| format!("PhysX cannot create the mesh: {e}"))?;
+    // CPU contact generation has no triangle-mesh-against-height-field pair.
+    let pair = |a, b| scene.has_mesh_of_kind(a) && scene.has_mesh_of_kind(b);
+    if !scene.uses_gpu() && pair(MeshKind::SdfTriangles, MeshKind::HeightField) {
+        warn_once!(
+            "SDF triangle meshes do not collide with height fields in CPU scenes; \
+             use a triangle mesh for the terrain, or a GPU scene"
+        );
+    }
+    Ok(())
 }
 
 /// Starts cooking new and changed meshes, creates the PhysX meshes of finished tasks,
@@ -460,7 +554,9 @@ pub(crate) fn cook_meshes(
             scene.release_mesh(id);
             continue;
         };
-        if let MeshData::Cooked(cooked) = &asset.data {
+        if let MeshData::Cooked(cooked) = &asset.data
+            && asset.sdf.is_none()
+        {
             let result = cooked
                 .data_for(physics.tolerances, gpu)
                 .map_err(|e| e.to_string())
@@ -468,15 +564,16 @@ pub(crate) fn cook_meshes(
             cooking.record_result(scene, id, result);
             changed.insert(id);
         } else {
-            let (physics, data, materials) = (
+            let (physics, data, materials, sdf) = (
                 Arc::clone(&physics),
                 asset.data.clone(),
                 asset.materials.clone(),
+                asset.sdf,
             );
             cooking.tasks.insert(
                 id,
                 AsyncComputeTaskPool::get()
-                    .spawn(async move { cook(&physics, &data, &materials, gpu) }),
+                    .spawn(async move { cook(&physics, &data, &materials, sdf, gpu) }),
             );
         }
     }
@@ -585,6 +682,45 @@ fn mesh_triangles(mesh: &Mesh) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
     Some((vertices, triangles.to_vec()))
 }
 
+/// Merges vertices closer than a millionth-scale tolerance of the mesh size, keeping the
+/// triangle order. Render meshes repeat positions along normal and UV seams, sometimes
+/// with rounding differences, and a signed distance field needs a closed surface.
+fn weld(vertices: &[Vec3], triangles: &[[u32; 3]]) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let (min, max) = vertices
+        .iter()
+        .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &v| {
+            (lo.min(v), hi.max(v))
+        });
+    let tolerance = (max - min).length().max(f32::MIN_POSITIVE) * 1e-5;
+    let cell = |v: Vec3| ((v - min) / tolerance).floor().as_ivec3();
+    let mut unique: Vec<Vec3> = Vec::with_capacity(vertices.len());
+    let mut grid: HashMap<IVec3, Vec<u32>> = HashMap::default();
+    let remap: Vec<u32> = vertices
+        .iter()
+        .map(|&v| {
+            let c = cell(v);
+            for offset in (0..27).map(|i| IVec3::new(i % 3, i / 3 % 3, i / 9) - IVec3::ONE) {
+                if let Some(found) = grid.get(&(c + offset)).and_then(|indices| {
+                    indices
+                        .iter()
+                        .find(|&&i| unique[i as usize].distance(v) <= tolerance)
+                }) {
+                    return *found;
+                }
+            }
+            unique.push(v);
+            let index = unique.len() as u32 - 1;
+            grid.entry(c).or_default().push(index);
+            index
+        })
+        .collect();
+    let triangles = triangles
+        .iter()
+        .map(|t| t.map(|i| remap[i as usize]))
+        .collect();
+    (unique, triangles)
+}
+
 /// Replaces [`ColliderConstructor`]s whose render mesh is loaded with colliders.
 pub(crate) fn construct_colliders(
     mut commands: Commands,
@@ -604,7 +740,9 @@ pub(crate) fn construct_colliders(
         };
         let kind = match constructor {
             ColliderConstructor::ConvexHull => ColliderMeshKind::ConvexHull,
-            ColliderConstructor::Triangles => ColliderMeshKind::Triangles,
+            ColliderConstructor::Triangles | ColliderConstructor::SdfTriangles { .. } => {
+                ColliderMeshKind::Triangles
+            }
             #[cfg(feature = "convex-decomposition")]
             ColliderConstructor::ConvexDecomposition(settings) => {
                 commands.entity(entity).remove::<ColliderConstructor>();
@@ -630,7 +768,10 @@ pub(crate) fn construct_colliders(
         let mut e = commands.entity(entity);
         e.remove::<ColliderConstructor>();
         match ColliderMesh::from_mesh(mesh, kind) {
-            Some(collider_mesh) => {
+            Some(mut collider_mesh) => {
+                if let ColliderConstructor::SdfTriangles { spacing } = *constructor {
+                    collider_mesh = collider_mesh.with_sdf(spacing);
+                }
                 e.insert(Collider::Mesh(collider_meshes.add(collider_mesh)));
             }
             None => {

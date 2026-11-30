@@ -8,10 +8,18 @@
   marked `ConvexDecompositionPart`. Dynamic bodies keep their holes and hollows.
   `ColliderMesh::convex_decomposition` returns the hulls for offline pipelines
   ([ADR 0021](docs/adr/0021-convex-decomposition-with-parry.md)).
+- Signed distance fields for triangle meshes: `ColliderMesh::with_sdf(spacing)` and
+  `ColliderConstructor::SdfTriangles`. Dynamic bodies may use such meshes, which
+  collide as solids and get a mass, in CPU and GPU scenes. Seams of render meshes are
+  welded before cooking. In CPU scenes they do not collide with height fields, which
+  is logged once ([ADR 0022](docs/adr/0022-sdf-triangle-meshes.md)). The
+  `sdf_colliders` example drops rings over pegs.
 
 ### Changed
 
 - `ColliderConstructor` is `#[non_exhaustive]` and no longer implements `Eq`.
+- The bridge ABI is 23 (was 22): `bpx_cook_triangle_mesh` takes an SDF spacing, and
+  `bpx_mesh_has_sdf` is new.
 
 ## 0.10.0-alpha.2 - Bevy 0.20 - 2026-11-30
 

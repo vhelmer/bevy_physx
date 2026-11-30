@@ -83,7 +83,7 @@ impl Geometry {
         match self {
             Geometry::Mesh { mesh, .. } => meshes
                 .get(mesh)
-                .is_some_and(|m| m.info.kind != MeshKind::Convex),
+                .is_some_and(|m| m.info.kind.is_volumeless()),
             _ => false,
         }
     }
@@ -96,7 +96,17 @@ pub type MeshId = AssetId<ColliderMesh>;
 pub enum MeshKind {
     Convex,
     Triangles,
+    /// A triangle mesh with a signed distance field, which dynamic bodies may have.
+    SdfTriangles,
     HeightField,
+}
+
+impl MeshKind {
+    /// Triangle meshes without a signed distance field and height fields, which only
+    /// static and kinematic bodies may have.
+    pub fn is_volumeless(self) -> bool {
+        matches!(self, MeshKind::Triangles | MeshKind::HeightField)
+    }
 }
 
 /// A mesh ready to be created on the main thread.
@@ -1671,6 +1681,14 @@ impl Scene {
                 let status = unsafe {
                     sys::bpx_mesh_create(physics, kind, bytes.as_ptr(), bytes.len(), &mut raw)
                 };
+                // SAFETY: `raw` is null or the mesh just created.
+                let mesh_kind = if mesh_kind == MeshKind::Triangles
+                    && unsafe { sys::bpx_mesh_has_sdf(raw.cast_const()) }
+                {
+                    MeshKind::SdfTriangles
+                } else {
+                    mesh_kind
+                };
                 let info = MeshInfo {
                     kind: mesh_kind,
                     scale: Vec3::ONE,
@@ -1747,6 +1765,11 @@ impl Scene {
         self.meshes.get(&id).map(|m| m.info)
     }
 
+    /// Whether any created mesh is of `kind`.
+    pub fn has_mesh_of_kind(&self, kind: MeshKind) -> bool {
+        self.meshes.values().any(|m| m.info.kind == kind)
+    }
+
     fn raw_geometry(&self, geometry: &Geometry) -> Result<sys::BpxGeometry, BackendError> {
         let (kind, params, mesh) = match *geometry {
             Geometry::Sphere { radius } => {
@@ -1779,7 +1802,7 @@ impl Scene {
                     .ok_or(BackendError::InvalidArgument)?;
                 let kind = match mesh.info.kind {
                     MeshKind::Convex => sys::BPX_GEOMETRY_CONVEX,
-                    MeshKind::Triangles => sys::BPX_GEOMETRY_TRIANGLE_MESH,
+                    MeshKind::Triangles | MeshKind::SdfTriangles => sys::BPX_GEOMETRY_TRIANGLE_MESH,
                     MeshKind::HeightField => sys::BPX_GEOMETRY_HEIGHT_FIELD,
                 };
                 (kind, scale.to_array(), mesh.raw.as_ptr().cast_const())

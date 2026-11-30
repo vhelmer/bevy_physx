@@ -235,12 +235,14 @@ impl Physics {
     }
 
     /// Cooks a triangle mesh with one material index per triangle, or none if
-    /// `materials` is empty. Thread-safe; problems are also reported as PhysX errors.
+    /// `materials` is empty, and a signed distance field if `sdf_spacing` is positive.
+    /// Thread-safe; problems are also reported as PhysX errors.
     pub fn cook_triangles(
         &self,
         vertices: &[Vec3],
         triangles: &[[u32; 3]],
         materials: &[u16],
+        sdf_spacing: f32,
         gpu: bool,
     ) -> Result<Vec<u8>, BackendError> {
         if !(materials.is_empty() || materials.len() == triangles.len()) {
@@ -269,6 +271,7 @@ impl Physics {
                     triangles.as_ptr().cast(),
                     triangle_count,
                     materials,
+                    sdf_spacing,
                     gpu,
                     out,
                 )

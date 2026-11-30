@@ -117,8 +117,10 @@ Planned as [Phase 8](roadmap.md#phase-8-convex-decomposition-and-gpu-deformables
 - **Convex decomposition** with V-HACD from `parry3d`, behind an optional feature
   ([ADR 0021](adr/0021-convex-decomposition-with-parry.md)). Concave props on
   dynamic bodies otherwise lose their holes.
-- **SDF colliders, cloth, PBD particles and soft bodies.** All four work only on the
-  GPU in PhysX 5. They give errors in CPU scenes, never silent fallbacks.
+- **SDF colliders**, which let dynamic bodies use triangle meshes. They work in CPU
+  and GPU scenes ([ADR 0022](adr/0022-sdf-triangle-meshes.md)).
+- **Cloth, PBD particles and soft bodies.** These work only on the GPU in PhysX 5.
+  They give errors in CPU scenes, never silent fallbacks.
 
 Left out, with the reason:
 

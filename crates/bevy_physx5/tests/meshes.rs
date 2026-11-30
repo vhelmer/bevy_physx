@@ -855,3 +855,201 @@ fn convex_decomposition_reports_bad_meshes_and_survives_despawn() {
     let error = ColliderMesh::convex_decomposition(&[Vec3::NAN; 4], &[[0, 1, 2]], &default());
     assert!(error.is_err());
 }
+
+/// A closed torus around the Y axis with shared vertices, wound outward.
+fn torus(major: f32, minor: f32) -> ColliderMesh {
+    let (n, m) = (48u32, 16u32);
+    let angle = |k: u32, count: u32| k as f32 / count as f32 * std::f32::consts::TAU;
+    let mut vertices = Vec::new();
+    for i in 0..n {
+        for j in 0..m {
+            let (u, v) = (angle(i, n), angle(j, m));
+            let ring = major + minor * v.cos();
+            vertices.push(Vec3::new(ring * u.cos(), minor * v.sin(), ring * u.sin()));
+        }
+    }
+    let index = |i: u32, j: u32| (i % n) * m + j % m;
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        for j in 0..m {
+            let quad = [
+                index(i, j),
+                index(i + 1, j),
+                index(i + 1, j + 1),
+                index(i, j + 1),
+            ];
+            for mut t in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
+                let [a, b, c] = t.map(|k| vertices[k as usize]);
+                let center = Vec3::new(a.x, 0.0, a.z).normalize() * major;
+                if (b - a).cross(c - a).dot(a - center) < 0.0 {
+                    t.swap(1, 2);
+                }
+                triangles.push(t);
+            }
+        }
+    }
+    ColliderMesh::triangles(vertices, triangles)
+}
+
+#[test]
+fn sdf_meshes_give_dynamic_bodies_concave_shapes() {
+    let mut app = app();
+    spawn(&mut app, Collider::half_space(Dir3::Y));
+    let ring_mesh = add(&mut app, torus(1.0, 0.25).with_sdf(0.05));
+    let ring = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::mesh(ring_mesh),
+            Transform::from_xyz(0.0, 1.0, 0.0),
+        ),
+    );
+    wait_for(&mut app, &[ring]);
+    assert!(!has::<PhysicsError>(&app, ring));
+    step(&mut app, 128);
+    let position = translation(&app, ring);
+    assert!((position.y - 0.25).abs() < 0.05, "{position}");
+    assert!(
+        get::<Transform>(&app, ring)
+            .rotation
+            .angle_between(Quat::IDENTITY)
+            < 0.05
+    );
+    // PhysX computes the mass of a closed SDF mesh from its volume, 2 pi^2 R r^2.
+    let volume = 2.0 * std::f32::consts::PI.powi(2) * 0.25f32.powi(2);
+    let mass = get::<ComputedMass>(&app, ring).mass;
+    assert!((mass / volume - 1.0).abs() < 0.1, "{mass} vs {volume}");
+
+    // A ball dropped into the hole reaches the ground; a convex hull would hold it.
+    let ball = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::sphere(0.2),
+            Transform::from_xyz(position.x, 3.0, position.z),
+        ),
+    );
+    step(&mut app, 128);
+    let y = translation(&app, ball).y;
+    assert!((y - 0.2).abs() < 0.05, "{y}");
+
+    // Switching to kinematic and back keeps the collider.
+    app.world_mut()
+        .entity_mut(ring)
+        .insert(RigidBody::Kinematic);
+    step(&mut app, 1);
+    app.world_mut().entity_mut(ring).insert(RigidBody::Dynamic);
+    step(&mut app, 1);
+    assert!(has::<ColliderOf>(&app, ring));
+    assert!(!has::<PhysicsError>(&app, ring));
+    assert_eq!(stats(&app).physx_reports, 0);
+}
+
+#[test]
+fn sdf_meshes_come_from_render_meshes_and_cooked_files() {
+    let mut app = app();
+    spawn(&mut app, Collider::half_space(Dir3::Y));
+    // Bevy's primitive meshes do not share vertices between faces.
+    let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+    let cube = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
+    let sphere = meshes.add(Sphere::new(0.5).mesh().uv(24, 12));
+    let bodies: Vec<Entity> = [cube, sphere]
+        .into_iter()
+        .enumerate()
+        .map(|(i, mesh)| {
+            spawn(
+                &mut app,
+                (
+                    RigidBody::Dynamic,
+                    Mesh3d(mesh),
+                    ColliderConstructor::SdfTriangles { spacing: 0.05 },
+                    Transform::from_xyz(i as f32 * 3.0, 1.0, 0.0),
+                ),
+            )
+        })
+        .collect();
+
+    let bytes = torus(1.0, 0.25)
+        .with_sdf(0.05)
+        .cook(MeshCookingSettings::default())
+        .unwrap()
+        .to_bytes();
+    // SAFETY: the bytes were just encoded by this build.
+    let cooked = unsafe { CookedColliderMesh::from_bytes(&bytes) }.unwrap();
+    assert_eq!(cooked.kind(), ColliderMeshKind::Triangles);
+    let ring_mesh = add(&mut app, cooked.into());
+    let ring = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::mesh(ring_mesh),
+            Transform::from_xyz(-4.0, 1.0, 0.0),
+        ),
+    );
+    for _ in 0..500 {
+        if bodies.iter().all(|&b| has::<Collider>(&app, b)) {
+            break;
+        }
+        step(&mut app, 1);
+    }
+    wait_for(&mut app, &[bodies[0], bodies[1], ring]);
+    step(&mut app, 128);
+    for (body, rest) in [(bodies[0], 0.5), (bodies[1], 0.5), (ring, 0.25)] {
+        assert!(!has::<PhysicsError>(&app, body), "{}", error(&app, body));
+        let y = translation(&app, body).y;
+        assert!((y - rest).abs() < 0.05, "{body}: {y}");
+    }
+    assert_eq!(stats(&app).physx_reports, 0);
+}
+
+#[test]
+fn sdf_settings_are_validated() {
+    let mut app = app();
+    let cases = [
+        (floor_mesh().with_sdf(1e-3), "cells"),
+        (floor_mesh().with_sdf(-1.0), "positive"),
+        (floor_mesh().with_sdf(f32::NAN), "positive"),
+        (
+            ColliderMesh::convex_hull(unit_cube_points()).with_sdf(0.1),
+            "only triangle meshes",
+        ),
+        (two_strip_mesh([0, 0, 1, 1]).with_sdf(0.1), "material"),
+    ];
+    let entities: Vec<(Entity, &str)> = cases
+        .into_iter()
+        .map(|(mesh, expected)| {
+            let mesh = add(&mut app, mesh);
+            (spawn(&mut app, Collider::mesh(mesh)), expected)
+        })
+        .collect();
+    wait_for(
+        &mut app,
+        &entities.iter().map(|&(e, _)| e).collect::<Vec<_>>(),
+    );
+    for (entity, expected) in entities {
+        let message = error(&app, entity);
+        assert!(message.contains(expected), "{message}");
+    }
+    assert_eq!(stats(&app).physx_reports, 0, "rejected before PhysX");
+}
+
+#[test]
+fn sdf_meshes_rest_on_triangle_meshes() {
+    let mut app = app();
+    let floor = add(&mut app, floor_mesh());
+    spawn(&mut app, Collider::mesh(floor));
+    let ring_mesh = add(&mut app, torus(1.0, 0.25).with_sdf(0.05));
+    let ring = spawn(
+        &mut app,
+        (
+            RigidBody::Dynamic,
+            Collider::mesh(ring_mesh),
+            Transform::from_xyz(0.0, 1.0, 0.0),
+        ),
+    );
+    wait_for(&mut app, &[ring]);
+    step(&mut app, 128);
+    let y = translation(&app, ring).y;
+    assert!((y - 0.25).abs() < 0.05, "{y}");
+    assert_eq!(stats(&app).physx_reports, 0);
+}

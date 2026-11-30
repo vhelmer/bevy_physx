@@ -19,6 +19,7 @@ cargo run --release --example cube_stacks
 | `detect_contacts` | Collision events, a sensor and `CollidingEntities` |
 | `raycast` | `PhysicsPickingPlugin` for hover and click, and a batch of rays with `SpatialQuery` |
 | `mesh_colliders` | Convex hulls, a triangle mesh, a height field and convex decomposition |
+| `sdf_colliders` | Dynamic triangle meshes with signed distance fields: rings dropped over pegs |
 | `articulation` | A swinging fixed-base chain. Press `R` to extend it. |
 | `test_articulation_drives` | Position and velocity drives on articulated arms |
 | `character_controller` | Capsule movement, steps, wall sliding, a cylinder pillar and pushing crates. Move with WASD and jump with J. |

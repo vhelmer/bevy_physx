@@ -13,6 +13,7 @@
 #include <deque>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1560,10 +1561,16 @@ void wakeConstrainedActors(const PxRigidActor& actor) {
     }
 }
 
-// Geometry PhysX can compute mass for and simulate on dynamic bodies.
-bool hasVolume(PxGeometryType::Enum type) {
-    return type != PxGeometryType::ePLANE && type != PxGeometryType::eTRIANGLEMESH &&
-           type != PxGeometryType::eHEIGHTFIELD;
+// Geometry PhysX can compute mass for and simulate on dynamic bodies: everything but
+// planes, height fields and triangle meshes without a signed distance field.
+bool hasVolume(const PxGeometry& geometry) {
+    switch (geometry.getType()) {
+        case PxGeometryType::ePLANE:
+        case PxGeometryType::eHEIGHTFIELD: return false;
+        case PxGeometryType::eTRIANGLEMESH:
+            return static_cast<const PxTriangleMeshGeometry&>(geometry).triangleMesh->getSDF() != nullptr;
+        default: return true;
+    }
 }
 }  // namespace
 
@@ -1617,7 +1624,7 @@ extern "C" BpxStatus bpx_actor_set_body_type(BpxActor* actor, uint32_t body_type
                 for (PxU32 start = 0; start < body->getNbShapes(); start += 16) {
                     const PxU32 n = body->getShapes(shapes, 16, start);
                     for (PxU32 i = 0; i < n; ++i) {
-                        if (!hasVolume(shapes[i]->getGeometry().getType())) return BPX_ERR_INVALID_ARGUMENT;
+                        if (!hasVolume(shapes[i]->getGeometry())) return BPX_ERR_INVALID_ARGUMENT;
                     }
                 }
                 body->setRigidBodyFlag(PxRigidBodyFlag::eKINEMATIC, false);
@@ -1704,7 +1711,7 @@ extern "C" BpxStatus bpx_actor_update_mass(BpxActor* actor, const BpxShape* cons
     bool volumeless = false;
     for (PxU32 i = 0; i < total; ++i) {
         if (!all[i]->getFlags().isSet(PxShapeFlag::eSIMULATION_SHAPE)) continue;
-        volumeless |= !hasVolume(all[i]->getGeometry().getType());
+        volumeless |= !hasVolume(all[i]->getGeometry());
         PxReal density = 1.0f;
         for (uint32_t j = 0; j < count; ++j) {
             if (reinterpret_cast<const PxShape*>(shapes[j]) == all[i]) {
@@ -2686,11 +2693,6 @@ bool makeGeometry(const BpxGeometry& g, PxGeometryHolder& out) {
     }
 }
 
-// Geometry that only static and kinematic actors may use.
-bool needsStaticOrKinematic(uint32_t kind) {
-    return kind == BPX_GEOMETRY_TRIANGLE_MESH || kind == BPX_GEOMETRY_HEIGHT_FIELD;
-}
-
 }  // namespace
 
 extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc* desc, BpxShape** out_shape) {
@@ -2718,7 +2720,7 @@ extern "C" BpxStatus bpx_actor_attach_shape(BpxActor* actor, const BpxShapeDesc*
     if (desc->geometry.kind == BPX_GEOMETRY_PLANE && rigid.getConcreteType() != PxConcreteType::eRIGID_STATIC) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
-    if (needsStaticOrKinematic(desc->geometry.kind)) {
+    if (!hasVolume(geometry.any())) {
         const PxRigidBody* body = rigid.is<PxRigidBody>();
         if (body != nullptr && !isKinematic(*body)) return BPX_ERR_INVALID_ARGUMENT;
     }
@@ -2956,8 +2958,8 @@ bool validRay(const BpxRay& ray) {
 
 // Geometry for sweeps and overlaps, which PhysX does not support for planes.
 bool queryGeometry(const BpxGeometry* g, BpxTransform pose, PxGeometryHolder& out) {
-    return g != nullptr && g->kind != BPX_GEOMETRY_PLANE && !needsStaticOrKinematic(g->kind) && isValid(pose) &&
-           makeGeometry(*g, out);
+    return g != nullptr && g->kind != BPX_GEOMETRY_PLANE && g->kind != BPX_GEOMETRY_TRIANGLE_MESH &&
+           g->kind != BPX_GEOMETRY_HEIGHT_FIELD && isValid(pose) && makeGeometry(*g, out);
 }
 
 }  // namespace
@@ -3229,9 +3231,10 @@ extern "C" BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* p
 extern "C" BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const BpxVec3* vertices,
                                             uint32_t vertex_count, const uint32_t* indices,
                                             uint32_t triangle_count, const uint16_t* material_indices,
-                                            bool gpu, BpxBytes* out) {
+                                            float sdf_spacing, bool gpu, BpxBytes* out) {
     if (physics == nullptr || out == nullptr || vertex_count < 3 || triangle_count == 0 || indices == nullptr ||
-        !validPoints(vertices, vertex_count)) {
+        !validPoints(vertices, vertex_count) || !std::isfinite(sdf_spacing) || sdf_spacing < 0.0f ||
+        (sdf_spacing > 0.0f && material_indices != nullptr)) {
         return BPX_ERR_INVALID_ARGUMENT;
     }
     for (uint64_t i = 0; i < uint64_t{triangle_count} * 3; ++i) {
@@ -3248,6 +3251,19 @@ extern "C" BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const Bpx
     if (material_indices != nullptr) {
         desc.materialIndices.stride = sizeof(PxMaterialTableIndex);
         desc.materialIndices.data = material_indices;
+    }
+    PxSDFDesc sdf;
+    if (sdf_spacing > 0.0f) {
+        PxBounds3 bounds = PxBounds3::empty();
+        for (uint32_t i = 0; i < vertex_count; ++i) bounds.include(toPx(vertices[i]));
+        const PxVec3 cells = bounds.getDimensions() / sdf_spacing;
+        if (cells.maxElement() > float(BPX_SDF_MAX_CELLS)) return BPX_ERR_INVALID_ARGUMENT;
+        // Values from the PhysX SDF snippets: sparse 6^3 subgrids with 16-bit samples.
+        sdf.spacing = sdf_spacing;
+        sdf.subgridSize = 6;
+        sdf.bitsPerSubgridPixel = PxSdfBitsPerSubgridPixel::e16_BIT_PER_PIXEL;
+        sdf.numThreadsForSdfConstruction = PxMax(1u, PxU32(std::thread::hardware_concurrency()));
+        desc.sdfDesc = &sdf;
     }
     PxDefaultMemoryOutputStream stream;
     PxTriangleMeshCookingResult::Enum result;
@@ -3329,6 +3345,12 @@ extern "C" uint32_t bpx_mesh_max_material_index(const BpxMesh* mesh) {
         }
     }
     return highest;
+}
+
+extern "C" bool bpx_mesh_has_sdf(const BpxMesh* mesh) {
+    if (mesh == nullptr) return false;
+    const PxTriangleMesh* triangles = reinterpret_cast<const PxBase*>(mesh)->is<PxTriangleMesh>();
+    return triangles != nullptr && triangles->getSDF() != nullptr;
 }
 
 extern "C" void bpx_mesh_release(BpxMesh* mesh) {

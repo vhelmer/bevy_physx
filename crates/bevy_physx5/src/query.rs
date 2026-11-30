@@ -270,7 +270,7 @@ fn query_shape(
         return None;
     }
     match geometry(shape, Vec3::ONE, |id| scene.mesh_info(id)) {
-        Ok(shape) if shape.volumeless => {
+        Ok(shape) if shape.triangles => {
             warn_once!("only convex meshes can be used as query shapes");
             None
         }

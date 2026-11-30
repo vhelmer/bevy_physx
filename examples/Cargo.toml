@@ -65,6 +65,10 @@ name = "mesh_colliders"
 path = "mesh_colliders.rs"
 
 [[example]]
+name = "sdf_colliders"
+path = "sdf_colliders.rs"
+
+[[example]]
 name = "articulation"
 path = "articulation.rs"
 

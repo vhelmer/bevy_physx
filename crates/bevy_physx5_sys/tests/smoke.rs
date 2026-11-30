@@ -993,6 +993,7 @@ fn check_meshes(
             indices.as_ptr(),
             2,
             ptr::null(),
+            0.0,
             false,
             out,
         )
@@ -1161,6 +1162,7 @@ fn check_meshes(
             indices.as_ptr(),
             2,
             slots.as_ptr(),
+            0.0,
             false,
             out,
         )
@@ -1244,6 +1246,66 @@ fn check_meshes(
     assert_eq!(hits[2].material_index, 1, "{:?}", hits[2]);
     assert_eq!(hits[3].flags & BPX_HIT_FOUND, 0, "the hole: {:?}", hits[3]);
     assert_eq!(hits[4].material_index, 0, "{:?}", hits[4]);
+
+    // A closed cube cooked with a signed distance field.
+    let cube_indices = [
+        0u32, 6, 2, 0, 4, 6, 1, 3, 7, 1, 7, 5, 0, 1, 5, 0, 5, 4, 2, 7, 3, 2, 6, 7, 0, 3, 1, 0, 2,
+        3, 4, 5, 7, 4, 7, 6,
+    ];
+    let cook_cube = |spacing: f32, materials: *const u16, out| {
+        // SAFETY: `physics` is live; 8 vertices, 12 triangles, and `materials` is
+        // null or has 12 entries.
+        unsafe {
+            bpx_cook_triangle_mesh(
+                physics,
+                corners.as_ptr(),
+                8,
+                cube_indices.as_ptr(),
+                12,
+                materials,
+                spacing,
+                false,
+                out,
+            )
+        }
+    };
+    let sdf_bytes = cook(|out| cook_cube(0.05, ptr::null(), out));
+    let mut empty = BpxBytes {
+        data: ptr::null_mut(),
+        len: 0,
+    };
+    let twelve = [0u16; 12];
+    for (spacing, materials) in [
+        (-1.0, ptr::null()),
+        (f32::NAN, ptr::null()),
+        (1e-4, ptr::null()),
+        (0.05, twelve.as_ptr()),
+    ] {
+        assert_eq!(
+            cook_cube(spacing, materials, &mut empty),
+            BPX_ERR_INVALID_ARGUMENT,
+            "spacing {spacing}"
+        );
+    }
+    let mut sdf_mesh = ptr::null_mut();
+    // SAFETY: `physics` is live; the inputs and out-pointer are valid.
+    unsafe {
+        assert_ok(
+            bpx_mesh_create(
+                physics,
+                BPX_MESH_TRIANGLES,
+                sdf_bytes.as_ptr(),
+                sdf_bytes.len(),
+                &mut sdf_mesh,
+            ),
+            "SDF mesh",
+        );
+        assert!(bpx_mesh_has_sdf(sdf_mesh));
+        assert!(!bpx_mesh_has_sdf(triangles));
+        assert!(!bpx_mesh_has_sdf(convex));
+        assert!(!bpx_mesh_has_sdf(ptr::null()));
+        bpx_mesh_release(sdf_mesh);
+    }
 
     // Shapes keep their meshes alive after the creator's references are released.
     // SAFETY: each reference and actor is released once.

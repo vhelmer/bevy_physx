@@ -5,7 +5,7 @@ NVIDIA PhysX 5 physics for the [Bevy](https://bevy.org) game engine.
 **Early development.** The crate supports rigid bodies (dynamic, kinematic, static),
 primitive and compound colliders, materials, mass, velocities, damping, forces and
 impulses, CCD, sleep and scale, collision layers, sensors, collision events, spatial
-queries, pair exclusions, contact modification, mesh colliders with material slots
+queries, pair exclusions, contact modification, mesh colliders with material slots, signed distance fields
 and height-field holes, six rigid-body joint types with force read-back,
 reduced-coordinate articulations with mimic joints, aggregates, force fields,
 capsule and box character controllers and four-wheel Vehicle2 vehicles, transform

@@ -226,8 +226,11 @@ pub(crate) struct ShapeGeometry {
     /// Maps the PhysX convention onto the collider's: capsules along Y, half-spaces
     /// along their normal, height fields centered.
     pub pose: Isometry3d,
-    /// A triangle mesh or height field, which dynamic bodies cannot have.
+    /// A triangle mesh without a signed distance field or a height field, which
+    /// dynamic bodies cannot have.
     pub volumeless: bool,
+    /// A triangle mesh or height field, which cannot be a query shape.
+    pub triangles: bool,
     /// Scale that could not be represented exactly.
     pub warning: Option<&'static str>,
 }
@@ -255,8 +258,8 @@ pub(crate) fn shape_desc(
     let shape = geometry(collider, scale, mesh_info)?;
     if shape.volumeless && body_kind == RigidBody::Dynamic {
         return Err(
-            "triangle-mesh and height-field colliders can only belong to static \
-                    or kinematic bodies"
+            "height fields, and triangle meshes without a signed distance field \
+             (`ColliderMesh::with_sdf`), can only belong to static or kinematic bodies"
                 .to_string()
                 .into(),
         );
@@ -299,6 +302,7 @@ pub(crate) fn geometry(
     let scale = scale.abs();
     let mut warning = None;
     let mut volumeless = false;
+    let mut triangles = false;
     let uniform = |a: f32, b: f32| (a - b).abs() <= 1e-4 * a.max(b);
     let rotated = |rotation| Isometry3d::from_rotation(rotation);
 
@@ -381,7 +385,8 @@ pub(crate) fn geometry(
             positive("mesh scale x", mesh_scale.x)?;
             positive("mesh scale y", mesh_scale.y)?;
             positive("mesh scale z", mesh_scale.z)?;
-            volumeless = info.kind != MeshKind::Convex;
+            volumeless = info.kind.is_volumeless();
+            triangles = info.kind != MeshKind::Convex;
             (
                 Geometry::Mesh {
                     mesh: id,
@@ -395,6 +400,7 @@ pub(crate) fn geometry(
         geometry,
         pose,
         volumeless,
+        triangles,
         warning,
     })
 }
@@ -525,6 +531,11 @@ mod tests {
             "{dynamic:?}"
         );
         assert!(with(triangles, RigidBody::Kinematic, Transform::IDENTITY).is_ok());
+        let sdf = MeshInfo {
+            kind: MeshKind::SdfTriangles,
+            ..triangles
+        };
+        assert!(with(sdf, RigidBody::Dynamic, Transform::IDENTITY).is_ok());
 
         // A height field's spacing and centering offset scale with the entity.
         let field = MeshInfo {

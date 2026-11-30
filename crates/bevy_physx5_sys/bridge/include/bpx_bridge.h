@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 /* Incremented on every incompatible change of this header. */
-#define BPX_BRIDGE_ABI_VERSION 22u
+#define BPX_BRIDGE_ABI_VERSION 23u
 
 /* ------------------------------------------------------------------------- */
 /* Basic types                                                               */
@@ -906,7 +906,7 @@ BpxStatus bpx_articulation_mimic_release(BpxArticulationMimic* mimic);
 #define BPX_GEOMETRY_PLANE 3u   /* plane x = 0 with normal +X; static actors only */
 /* `mesh` is a convex mesh; params[0..3] = scale */
 #define BPX_GEOMETRY_CONVEX 4u
-/* `mesh` is a triangle mesh; params[0..3] = scale; static and kinematic actors only */
+/* `mesh` is a triangle mesh; params[0..3] = scale; static and kinematic actors only, unless the mesh has a signed distance field */
 #define BPX_GEOMETRY_TRIANGLE_MESH 5u
 /* `mesh` is a height field; params[0..3] = row (X), height (Y) and column (Z) scale;
  * static and kinematic actors only */
@@ -1142,9 +1142,17 @@ BpxStatus bpx_cook_convex(const BpxPhysics* physics, const BpxVec3* points, uint
 
 /* Cooks a triangle mesh; `indices` holds three vertex indices per triangle. */
 /* `material_indices`, if not null, holds one material index per triangle. */
+/* A positive `sdf_spacing` also cooks a signed distance field with cells of that size,
+ * which lets dynamic bodies use the mesh. It takes no material indices, and the field
+ * may have at most BPX_SDF_MAX_CELLS cells along each axis of the mesh bounds. */
 BpxStatus bpx_cook_triangle_mesh(const BpxPhysics* physics, const BpxVec3* vertices, uint32_t vertex_count,
                                 const uint32_t* indices, uint32_t triangle_count,
-                                const uint16_t* material_indices, bool gpu, BpxBytes* out);
+                                const uint16_t* material_indices, float sdf_spacing, bool gpu, BpxBytes* out);
+
+#define BPX_SDF_MAX_CELLS 256u
+
+/* Whether `mesh` is a triangle mesh with a signed distance field. */
+bool bpx_mesh_has_sdf(const BpxMesh* mesh);
 
 #define BPX_MESH_CONVEX 0u
 #define BPX_MESH_TRIANGLES 1u
