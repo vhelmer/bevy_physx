@@ -354,6 +354,85 @@ fn collider_constructors_build_colliders_from_render_meshes() {
     assert!((translation(&app, cube).y - 0.5).abs() < 0.02);
 }
 
+/// The kind of mesh collider `entity` was given, if any.
+fn built_kind(app: &App, entity: Entity) -> Option<ColliderMeshKind> {
+    let Collider::Mesh(handle) = app.world().get::<Collider>(entity)? else {
+        return None;
+    };
+    let meshes = app.world().resource::<Assets<ColliderMesh>>();
+    meshes.get(handle).map(ColliderMesh::kind)
+}
+
+#[test]
+fn hierarchy_constructors_build_colliders_for_a_whole_scene() {
+    let mut app = app();
+    let cube = app
+        .world_mut()
+        .resource_mut::<Assets<Mesh>>()
+        .add(Cuboid::new(1.0, 1.0, 1.0));
+    let mesh = |app: &mut App, name: &str, parent: Entity| {
+        spawn(
+            app,
+            (
+                Name::new(name.to_owned()),
+                Mesh3d(cube.clone()),
+                ChildOf(parent),
+            ),
+        )
+    };
+    let level = spawn(
+        &mut app,
+        ColliderConstructorHierarchy::new(ColliderConstructor::Triangles)
+            .with_constructor_for("Crate", ColliderConstructor::ConvexHull)
+            .without_collider_for("Decoration"),
+    );
+    let floor = mesh(&mut app, "Floor", level);
+    // glTF names the node, which is the parent of the mesh entity.
+    let crate_node = spawn(&mut app, (Name::new("Crate"), ChildOf(level)));
+    let crate_mesh = mesh(&mut app, "Crate.0", crate_node);
+    let decoration = mesh(&mut app, "Decoration", level);
+    // A dynamic body cannot have triangles, so it gets a hull.
+    let barrel = spawn(&mut app, (RigidBody::Dynamic, ChildOf(level)));
+    let barrel_mesh = mesh(&mut app, "Barrel", barrel);
+    // A nested hierarchy decides for its own meshes.
+    let props = spawn(
+        &mut app,
+        (ColliderConstructorHierarchy::default(), ChildOf(level)),
+    );
+    let prop = mesh(&mut app, "Prop", props);
+    // A mesh that already has a collider keeps it.
+    let ball = spawn(
+        &mut app,
+        (Mesh3d(cube.clone()), Collider::sphere(0.5), ChildOf(level)),
+    );
+    step(&mut app, 1);
+    assert_eq!(built_kind(&app, floor), Some(ColliderMeshKind::Triangles));
+    assert_eq!(
+        built_kind(&app, crate_mesh),
+        Some(ColliderMeshKind::ConvexHull)
+    );
+    assert_eq!(
+        built_kind(&app, barrel_mesh),
+        Some(ColliderMeshKind::ConvexHull)
+    );
+    assert!(!has::<Collider>(&app, decoration));
+    assert!(!has::<Collider>(&app, prop));
+    assert!(matches!(
+        get::<Collider>(&app, ball),
+        Collider::Sphere { .. }
+    ));
+
+    // Meshes spawned later, as when a scene finishes loading, get colliders too.
+    let late = mesh(&mut app, "Late", crate_node);
+    step(&mut app, 1);
+    assert_eq!(built_kind(&app, late), Some(ColliderMeshKind::ConvexHull));
+    wait_for(&mut app, &[floor, crate_mesh, barrel_mesh, late]);
+    for entity in [floor, crate_mesh, barrel_mesh, late] {
+        assert!(!has::<PhysicsError>(&app, entity), "{entity}");
+    }
+    assert!(has::<ColliderConstructorHierarchy>(&app, level));
+}
+
 #[test]
 fn ray_hits_on_meshes_report_the_triangle() {
     let mut app = app();

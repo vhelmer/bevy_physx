@@ -170,7 +170,7 @@ deliberately not planned, and why.
   properties, and colliders from Bevy primitives. No FFI changes.
 - **7c.** Soft joint limits on revolute, prismatic, spherical and D6 joints.
 - **Exit:** each increment has headless tests; the ragdoll example uses soft limits.
-- **Status (2026-11-30): planned.**
+- **Status (2026-11-30): in progress.** 7a is done.
 
 ## Later and research
 

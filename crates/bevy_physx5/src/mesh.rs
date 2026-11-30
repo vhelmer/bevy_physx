@@ -205,6 +205,56 @@ pub enum ColliderConstructor {
     Triangles,
 }
 
+/// Builds colliders for the render meshes in an entity's hierarchy, such as a glTF
+/// scene: every descendant with a [`Mesh3d`] and no collider gets a
+/// [`ColliderConstructor`], and so does the entity itself.
+///
+/// A mesh's constructor comes from the first [`Name`] found in `by_name`, looking at
+/// the mesh entity and then its ancestors up to this entity, because glTF puts node
+/// names on the parents of the mesh entities. Without a match, `constructor` applies;
+/// `None` in either place builds no collider. Meshes under a dynamic body get a convex
+/// hull where a triangle collider was asked for, because dynamic bodies cannot have
+/// triangle meshes. The nearest such component above a mesh decides for it.
+///
+/// The component stays on the entity, so meshes spawned below it later, for example
+/// when a scene finishes loading, get colliders too. Remove it to stop that. Changing
+/// it builds colliders for the meshes that have none yet; it does not rebuild existing
+/// colliders.
+#[derive(Component, Reflect, Debug, Clone, Default, PartialEq)]
+#[reflect(Component, Debug, Default, PartialEq)]
+pub struct ColliderConstructorHierarchy {
+    /// The constructor for meshes without an entry in `by_name`.
+    pub constructor: Option<ColliderConstructor>,
+    /// Constructors by entity name. `None` builds no collider for that mesh.
+    pub by_name: HashMap<String, Option<ColliderConstructor>>,
+}
+
+impl ColliderConstructorHierarchy {
+    /// Builds colliders with `constructor` for every mesh in the hierarchy.
+    pub fn new(constructor: ColliderConstructor) -> Self {
+        Self {
+            constructor: Some(constructor),
+            by_name: HashMap::default(),
+        }
+    }
+
+    /// Uses `constructor` for the meshes named `name` or below an entity of that name.
+    pub fn with_constructor_for(
+        mut self,
+        name: impl Into<String>,
+        constructor: ColliderConstructor,
+    ) -> Self {
+        self.by_name.insert(name.into(), Some(constructor));
+        self
+    }
+
+    /// Builds no collider for the meshes named `name` or below an entity of that name.
+    pub fn without_collider_for(mut self, name: impl Into<String>) -> Self {
+        self.by_name.insert(name.into(), None);
+        self
+    }
+}
+
 /// Validates the data and cooks it. Runs on a task pool thread.
 fn cook(
     physics: &Physics,
@@ -452,6 +502,65 @@ pub(crate) fn cook_meshes(
         {
             pending.mark_collider(entity);
         }
+    }
+}
+
+/// Gives the meshes below each [`ColliderConstructorHierarchy`] their
+/// [`ColliderConstructor`]: all of them when the component is added or changed, and
+/// new meshes as they appear.
+#[allow(clippy::type_complexity)]
+pub(crate) fn construct_hierarchy_colliders(
+    mut commands: Commands,
+    roots: Query<(Entity, Ref<ColliderConstructorHierarchy>)>,
+    new_meshes: Query<Entity, Added<Mesh3d>>,
+    parents: Query<&ChildOf>,
+    children: Query<&Children>,
+    candidates: Query<
+        (),
+        (
+            With<Mesh3d>,
+            Without<Collider>,
+            Without<ColliderConstructor>,
+        ),
+    >,
+    names: Query<&Name>,
+    bodies: Query<&crate::RigidBody>,
+    mut seen: Local<HashSet<Entity>>,
+) {
+    if roots.is_empty() {
+        return;
+    }
+    seen.clear();
+    let mut meshes: Vec<Entity> = new_meshes.iter().collect();
+    for (root, hierarchy) in &roots {
+        if hierarchy.is_changed() {
+            meshes.push(root);
+            meshes.extend(children.iter_descendants(root));
+        }
+    }
+    for mesh in meshes {
+        if !seen.insert(mesh) || !candidates.contains(mesh) {
+            continue;
+        }
+        // The entity and its ancestors, nearest first.
+        let lineage = || std::iter::once(mesh).chain(parents.iter_ancestors(mesh));
+        let Some((root, hierarchy)) = lineage().find_map(|e| roots.get(e).ok()) else {
+            continue;
+        };
+        let named = lineage()
+            .take_while(|&e| e != root)
+            .chain([root])
+            .filter_map(|e| names.get(e).ok())
+            .find_map(|name| hierarchy.by_name.get(name.as_str()));
+        let Some(mut constructor) = named.copied().unwrap_or(hierarchy.constructor) else {
+            continue;
+        };
+        let body = lineage().find_map(|e| bodies.get(e).ok());
+        if constructor == ColliderConstructor::Triangles && body == Some(&crate::RigidBody::Dynamic)
+        {
+            constructor = ColliderConstructor::ConvexHull;
+        }
+        commands.entity(mesh).insert(constructor);
     }
 }
 

@@ -23,6 +23,9 @@
    (`ColliderMesh::with_material_indices`), `ColliderMaterials` slots that they
    select, height-field holes (`ColliderMesh::HOLE`), and `material_index` in
    `RayHit` and `ShapeHit`
+ - `ColliderConstructorHierarchy` builds colliders for every render mesh in a
+   hierarchy, such as a glTF scene, with per-name overrides; meshes under a dynamic
+   body get convex hulls instead of triangle meshes
  - `ForceField` on a sensor pushes the dynamic bodies inside it with a directional,
    point, drag or damping field, and the `force_fields` example shows them
  - `PhysicsAggregate` puts the bodies of a hierarchy into one PhysX aggregate, with or

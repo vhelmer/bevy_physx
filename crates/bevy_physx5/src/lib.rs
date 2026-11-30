@@ -99,7 +99,7 @@ pub use joint::{
 };
 pub use layers::{CollisionLayers, LayerMask, PhysicsLayer};
 pub use material::{ColliderMaterials, CombineMode, DefaultMaterial, PhysicsMaterial};
-pub use mesh::{ColliderConstructor, ColliderMesh, ColliderMeshKind};
+pub use mesh::{ColliderConstructor, ColliderConstructorHierarchy, ColliderMesh, ColliderMeshKind};
 #[cfg(feature = "picking")]
 pub use picking::{PhysicsPickingCamera, PhysicsPickingPlugin, PhysicsPickingSettings};
 pub use query::{
@@ -116,14 +116,14 @@ pub mod prelude {
         ArticulationDrive, ArticulationJoint, ArticulationJointDrives, ArticulationJointKind,
         ArticulationJointState, ArticulationLink, ArticulationMimicJoint, BroadPhase, Ccd,
         CenterOfMass, CharacterController, CharacterControllerOutput, CharacterHit, CharacterShape,
-        ClosestPoint, Collider, ColliderConstructor, ColliderDensity, ColliderDisabled,
-        ColliderMaterials, ColliderMesh, ColliderMeshKind, ColliderOf, ColliderOffsets,
-        CollidingEntities, CollisionEnded, CollisionEvents, CollisionExclusions, CollisionLayers,
-        CollisionStarted, CombineMode, ConstantForce, ConstantTorque, ContactFriction,
-        ContactModification, ContactsReported, CookedColliderMesh, D6Axis, D6Drive, D6Joint,
-        D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries, FixedJoint, ForceField,
-        ForceFieldKind, ForceFieldMode, GpuMode, GpuReadback, Gravity, GravityScale, JointBroken,
-        JointCollision, JointForce, JointFriction, JointLimit, JointSpring, LayerMask,
+        ClosestPoint, Collider, ColliderConstructor, ColliderConstructorHierarchy, ColliderDensity,
+        ColliderDisabled, ColliderMaterials, ColliderMesh, ColliderMeshKind, ColliderOf,
+        ColliderOffsets, CollidingEntities, CollisionEnded, CollisionEvents, CollisionExclusions,
+        CollisionLayers, CollisionStarted, CombineMode, ConstantForce, ConstantTorque,
+        ContactFriction, ContactModification, ContactsReported, CookedColliderMesh, D6Axis,
+        D6Drive, D6Joint, D6Motion, DefaultMaterial, DistanceJoint, ExcludeFromQueries, FixedJoint,
+        ForceField, ForceFieldKind, ForceFieldMode, GpuMode, GpuReadback, Gravity, GravityScale,
+        JointBroken, JointCollision, JointForce, JointFriction, JointLimit, JointSpring, LayerMask,
         LinearDamping, LinearVelocity, LockedAxes, Mass, MaxAngularSpeed, MaxContactImpulse,
         MaxDepenetrationSpeed, MaxLinearSpeed, MeshCookingError, MeshCookingSettings,
         OneWayContact, Penetration, PhysicsAggregate, PhysicsDiagnosticsPlugin,
@@ -498,10 +498,18 @@ impl Plugin for PhysicsPlugin {
         }
         app.init_asset::<ColliderMesh>()
             .register_type::<ColliderConstructor>()
+            .register_type::<ColliderConstructorHierarchy>()
             .register_type::<ColliderMeshKind>()
             .register_type::<MeshCookingSettings>()
             .init_resource::<mesh::MeshCooking>()
-            .add_systems(PreUpdate, mesh::construct_colliders)
+            .add_systems(
+                PreUpdate,
+                (
+                    mesh::construct_hierarchy_colliders,
+                    mesh::construct_colliders,
+                )
+                    .chain(),
+            )
             .add_systems(
                 PhysicsSchedule,
                 mesh::cook_meshes

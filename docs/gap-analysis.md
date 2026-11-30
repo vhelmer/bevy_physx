@@ -68,7 +68,7 @@ that Bevy users expect from Avian.
 
 | Area | Gap | Reference | Priority | Increment |
 |---|---|---|---|---|
-| Colliders | Colliders for a whole spawned scene, such as a glTF level, from one component | Avian `ColliderConstructorHierarchy` | high | 7a |
+| Colliders | Colliders for a whole spawned scene, such as a glTF level, from one component | Avian `ColliderConstructorHierarchy` | high | 7a (done) |
 | Dynamics | Forces and impulses at a world point | Avian `apply_impulse_at_point`; PhysX `PxRigidBodyExt::addForceAtPos` | high | 7b |
 | Dynamics | Reading the mass, centre of mass and inertia that PhysX computed from density | Avian `ComputedMass`, `ComputedCenterOfMass` | medium | 7b |
 | Colliders | Colliders from Bevy primitives (`Collider::from(Cuboid)`) | Avian | low | 7b |
