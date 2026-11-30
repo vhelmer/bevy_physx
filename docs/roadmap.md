@@ -157,6 +157,21 @@ priorities.
   character speed is not added, because game code supplies the displacement
   ([ADR 0018](adr/0018-character-hits-and-companions.md)).
 
+## Phase 7: Bevy ergonomics
+
+The [review after Phase 6](gap-analysis.md#review-after-phase-6-2026-11-30) found
+the gaps that Bevy users coming from Avian will notice first. It also lists what is
+deliberately not planned, and why.
+
+- **7a.** Colliders for a whole spawned scene from one component, for glTF levels.
+  Dynamic bodies get convex hulls, because PhysX rejects triangle meshes on them;
+  unsupported meshes log and are skipped.
+- **7b.** Forces and impulses at a world point, read-back of the computed mass
+  properties, and colliders from Bevy primitives. No FFI changes.
+- **7c.** Soft joint limits on revolute, prismatic, spherical and D6 joints.
+- **Exit:** each increment has headless tests; the ragdoll example uses soft limits.
+- **Status (2026-11-30): planned.**
+
 ## Later and research
 
 GPU particles (PBD) and deformables, SDF colliders, CUDA–wgpu interop, asynchronous
@@ -164,7 +179,8 @@ scene queries (O3DE `QuerySceneAsyncBatch`; `SpatialQuery` systems already run i
 parallel), multiple scenes, scene query and simulation separation for networking or
 rollback.
 
-From the [gap analysis](gap-analysis.md): convex decomposition (V-HACD, which needs a
+From the [gap analysis](gap-analysis.md): material assets shared between colliders,
+force fields that follow a spline, convex decomposition (V-HACD, which needs a
 new dependency) and fitting primitives to meshes, a live PVD connection, origin
 shifting for large worlds, a custom allocator, articulation tendons and
 `PxCustomGeometry`.

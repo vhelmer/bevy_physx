@@ -60,6 +60,41 @@ or it is a notable difference from O3DE; **low** means it is useful but optional
 | Characters | Ragdolls, and `PxAggregate` for groups of bodies | O3DE `Ragdoll`, `RagdollComponent` | medium | 6h (done) |
 | Gameplay | Force regions (directional, point, drag, damping) and wind | O3DE `ForceRegion`, `WindProvider` | medium | 6i (done; wind is a large directional field) |
 
+## Review after Phase 6 (2026-11-30)
+
+A second pass against O3DE and Avian, at commit `b018e79`, after Phase 6. Physics
+coverage now matches the O3DE PhysX gem. The remaining gaps are mostly ergonomics
+that Bevy users expect from Avian.
+
+| Area | Gap | Reference | Priority | Increment |
+|---|---|---|---|---|
+| Colliders | Colliders for a whole spawned scene, such as a glTF level, from one component | Avian `ColliderConstructorHierarchy` | high | 7a |
+| Dynamics | Forces and impulses at a world point | Avian `apply_impulse_at_point`; PhysX `PxRigidBodyExt::addForceAtPos` | high | 7b |
+| Dynamics | Reading the mass, centre of mass and inertia that PhysX computed from density | Avian `ComputedMass`, `ComputedCenterOfMass` | medium | 7b |
+| Colliders | Colliders from Bevy primitives (`Collider::from(Cuboid)`) | Avian | low | 7b |
+| Joints | Soft limits (stiffness, damping, restitution) on revolute, prismatic, spherical and D6 joints | O3DE joint limits; PhysX `PxJointLimitParameters` | medium | 7c |
+
+Deliberately not planned. Each would cost time or add confusion without enough
+benefit:
+
+- **An AABB component per collider.** It would copy every shape's bounds every step,
+  even when nothing reads them. A query on demand is cheaper, if users ask for one.
+- **A persistent contact list** (Avian `Collisions`). Copying every contact each step
+  costs time even when unused. Collision events, `CollidingEntities` and contact
+  reporting already cover the use cases.
+- **Transform extrapolation.** It overshoots on impacts. Interpolation (6b) is the
+  safe default.
+- **A body-to-colliders relationship.** `ColliderOf` is maintained by physics, and
+  making it a Bevy relationship would change lifecycle code for a convenience that a
+  query already gives.
+- **`JointDisabled`.** Removing the joint component does the same.
+- **Disabling sleep per body.** `SleepThreshold(0.0)` already does it.
+- **Dominance groups.** Rarely needed; one-way contacts and contact modification
+  (ADR 0013) cover the common cases.
+
+Kept in Later: material assets shared between colliders, force fields that follow a
+spline, and cloth and destruction (separate gems in O3DE, deformables here).
+
 ## Out of scope for Phase 6
 
 These remain in [Later and research](roadmap.md#later-and-research):
